@@ -128,7 +128,153 @@ def get_object_info(name):
     return info
 
 
+def get_context_hints():
+    """Analyze the current scene and return warnings, suggestions, and tips.
+
+    Call this before starting work to understand the scene state and avoid
+    common mistakes. Returns render engine limitations, object issues,
+    and actionable suggestions.
+    """
+    scene = bpy.context.scene
+    engine = scene.render.engine
+    warnings = []
+    suggestions = []
+    info = {}
+
+    # --- Render engine info ---
+    engine_notes = {
+        "CYCLES": {
+            "name": "Cycles",
+            "supports": ["ray-traced reflections", "caustics", "true SSS", "displacement", "volume rendering"],
+            "notes": "Full path tracer. Slower but physically accurate.",
+        },
+        "BLENDER_EEVEE_NEXT": {
+            "name": "EEVEE",
+            "supports": ["screen-space reflections", "bloom", "ambient occlusion"],
+            "limitations": [
+                "No true caustics — use Cycles for glass with caustic patterns",
+                "SSS is approximated — may look different from Cycles",
+                "Transparency requires blend mode setup",
+                "Shadow quality limited compared to Cycles",
+            ],
+            "notes": "Real-time engine. Fast preview, good for stylized work.",
+        },
+        "BLENDER_EEVEE": {
+            "name": "EEVEE (Legacy)",
+            "supports": ["screen-space reflections", "bloom", "ambient occlusion"],
+            "limitations": [
+                "No true caustics",
+                "SSS is approximated",
+                "Transparency requires blend mode: ALPHA_HASHED or ALPHA_BLEND",
+            ],
+            "notes": "Legacy EEVEE. Consider upgrading to EEVEE Next (Blender 4.0+).",
+        },
+        "BLENDER_WORKBENCH": {
+            "name": "Workbench",
+            "limitations": ["No PBR materials", "No volumetrics", "For modeling preview only"],
+            "notes": "Not suitable for final renders.",
+        },
+    }
+    info["render_engine"] = engine_notes.get(engine, {"name": engine})
+
+    # --- Object issues ---
+    object_warnings = []
+    for obj in scene.objects:
+        issues = []
+
+        # Unapplied transforms
+        s = obj.scale
+        if abs(s.x - 1) > 0.001 or abs(s.y - 1) > 0.001 or abs(s.z - 1) > 0.001:
+            issues.append(f"unapplied scale ({s.x:.2f}, {s.y:.2f}, {s.z:.2f})")
+
+        # Negative scale
+        if s.x < 0 or s.y < 0 or s.z < 0:
+            issues.append("negative scale (normals may be flipped)")
+
+        # Mesh without materials
+        if obj.type == 'MESH' and len(obj.material_slots) == 0:
+            issues.append("no material assigned")
+
+        # Mesh without UV
+        if obj.type == 'MESH' and obj.data and len(obj.data.uv_layers) == 0:
+            mesh_verts = len(obj.data.vertices)
+            if mesh_verts > 3:  # Skip trivial meshes
+                issues.append("no UV map")
+
+        if issues:
+            object_warnings.append({
+                "object": obj.name,
+                "type": obj.type,
+                "issues": issues,
+            })
+
+    if object_warnings:
+        warnings.extend(object_warnings)
+
+    # --- Scene-level suggestions ---
+    mesh_objects = [o for o in scene.objects if o.type == 'MESH']
+    light_objects = [o for o in scene.objects if o.type == 'LIGHT']
+    camera_objects = [o for o in scene.objects if o.type == 'CAMERA']
+
+    if not light_objects:
+        suggestions.append("No lights in scene. Use create_three_point_lighting() or create_light() for illumination.")
+
+    if not camera_objects:
+        suggestions.append("No camera in scene. Add one with create_camera() before rendering.")
+    elif scene.camera is None:
+        suggestions.append("No active camera set. Use set_active_camera() to assign one.")
+
+    # Materials using Cycles-only features in EEVEE
+    if engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+        for mat in bpy.data.materials:
+            if not mat.use_nodes or not mat.node_tree:
+                continue
+            for node in mat.node_tree.nodes:
+                if node.type == 'BSDF_PRINCIPLED':
+                    # Check displacement
+                    pass
+                if node.type == 'DISPLACEMENT' or node.type == 'VECTOR_DISPLACEMENT':
+                    suggestions.append(
+                        f"Material '{mat.name}' uses displacement nodes — "
+                        "these only work in Cycles. Switch render engine or use bump instead."
+                    )
+                    break
+
+    # High sample count warning
+    if engine == 'CYCLES' and hasattr(scene, 'cycles'):
+        if scene.cycles.samples > 512:
+            suggestions.append(
+                f"Cycles samples set to {scene.cycles.samples}. "
+                "For preview, 64-128 samples with denoising is usually sufficient."
+            )
+
+    # Unused data blocks
+    unused_materials = sum(1 for m in bpy.data.materials if m.users == 0)
+    unused_images = sum(1 for i in bpy.data.images if i.users == 0)
+    if unused_materials + unused_images > 5:
+        suggestions.append(
+            f"{unused_materials} unused materials and {unused_images} unused images. "
+            "Use cleanup_scene() to purge orphan data."
+        )
+
+    return {
+        "status": "success",
+        "render_engine": info["render_engine"],
+        "scene_stats": {
+            "mesh_objects": len(mesh_objects),
+            "lights": len(light_objects),
+            "cameras": len(camera_objects),
+            "materials": len(bpy.data.materials),
+        },
+        "object_warnings": warnings,
+        "suggestions": suggestions,
+        "warning_count": len(warnings),
+        "suggestion_count": len(suggestions),
+    }
+
+
 HANDLERS = {
     "get_scene_info": get_scene_info,
     "get_object_info": get_object_info,
+    "get_context_hints": get_context_hints,
 }

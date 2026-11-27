@@ -23,12 +23,19 @@ _last_error = ""
 _running = False
 _modal_alive_time = 0.0  # last time a timer tick ran (kept name for compat)
 
+# Activity log — ring buffer of recent commands
+_MAX_LOG_ENTRIES = 50
+_activity_log = []  # list of {"time": str, "command": str, "status": str, "duration_ms": int}
+_session_stats = {"total": 0, "ok": 0, "error": 0, "start_time": 0.0}
+
 
 def get_server_state():
     return {
         "running": _running,
         "port": PORT,
         "last_error": _last_error,
+        "activity_log": list(_activity_log),
+        "stats": dict(_session_stats),
     }
 
 
@@ -102,7 +109,14 @@ def _process_queue():
                 _log(f"Skipping stale command: {cmd_name}")
                 return _TIMER_INTERVAL
 
+    t0 = time.time()
+    status = "ok"
     try:
+        # Create undo checkpoint so user can Ctrl+Z each AI action
+        try:
+            bpy.ops.ed.undo_push(message=f"BM Pro: {cmd_name}")
+        except Exception:
+            pass  # May fail in some contexts — non-critical
         result = dispatch_command(cmd)
         response = {"status": "ok", "result": result}
         _log(f"Command OK: {cmd_name}")
@@ -114,12 +128,25 @@ def _process_queue():
         )
         error_msg = str(e)
         _last_error = error_msg
+        status = "error"
         response = {
             "status": "error",
             "message": error_msg,
             "hint": hint,
             "traceback": traceback.format_exc(),
         }
+
+    duration_ms = int((time.time() - t0) * 1000)
+    _activity_log.append({
+        "time": time.strftime("%H:%M:%S"),
+        "command": cmd_name,
+        "status": status,
+        "duration_ms": duration_ms,
+    })
+    if len(_activity_log) > _MAX_LOG_ENTRIES:
+        _activity_log.pop(0)
+    _session_stats["total"] += 1
+    _session_stats["ok" if status == "ok" else "error"] += 1
 
     if request_id:
         with _results_lock:
@@ -310,6 +337,8 @@ def start(context):
     _running = True
     _last_error = ""
     _modal_alive_time = time.time()
+    _activity_log.clear()
+    _session_stats.update({"total": 0, "ok": 0, "error": 0, "start_time": time.time()})
 
     # Clear queues and pending results
     while not _command_queue.empty():

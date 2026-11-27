@@ -65,12 +65,28 @@ def unwrap_uv(object_name, method="SMART_PROJECT", angle_limit=66.0, island_marg
 
     bpy.ops.object.mode_set(mode='OBJECT')
 
-    return {
+    warnings = []
+    scale = obj.scale
+    if abs(scale.x - 1) > 0.001 or abs(scale.y - 1) > 0.001 or abs(scale.z - 1) > 0.001:
+        warnings.append(
+            "Object has unapplied scale — UV islands may be distorted. "
+            "Consider calling apply_all_transforms() first."
+        )
+    ngon_count = sum(1 for p in obj.data.polygons if len(p.vertices) > 4)
+    if ngon_count > 0 and method != "SMART_PROJECT":
+        warnings.append(
+            f"Mesh has {ngon_count} ngons — SMART_PROJECT handles these better than {method}."
+        )
+
+    result = {
         "status": "success",
         "object": object_name,
         "method": method,
-        "message": f"UV unwrap completed using {method}"
+        "message": f"UV unwrap completed using {method}",
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samples=16, margin=16):

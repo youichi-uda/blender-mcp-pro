@@ -15,6 +15,10 @@ from . import (
     batch,
     assets,
     rigging,
+    rig_diagnostics,
+    scene_utils,
+    workflows,
+    primitives,
 )
 
 _MODULES = [
@@ -34,6 +38,10 @@ _MODULES = [
     batch,
     assets,
     rigging,
+    rig_diagnostics,
+    scene_utils,
+    workflows,
+    primitives,
 ]
 
 _REGISTRY = {}

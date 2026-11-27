@@ -58,11 +58,32 @@ def add_modifier(object_name, type, name=None, **params):
                 "message": f"Failed to set param '{param_name}': {str(e)}",
             }
 
-    return {
+    # Pre-flight warnings
+    warnings = []
+    scale = obj.scale
+    if abs(scale.x - 1) > 0.001 or abs(scale.y - 1) > 0.001 or abs(scale.z - 1) > 0.001:
+        warnings.append(
+            f"Object has unapplied scale ({scale.x:.2f}, {scale.y:.2f}, {scale.z:.2f}). "
+            "Modifiers like Bevel/Solidify will produce uneven results. "
+            "Consider calling apply_all_transforms() first."
+        )
+
+    if type == "BOOLEAN" and "object" not in params:
+        warnings.append("BOOLEAN modifier requires an 'object' parameter for the cutter mesh.")
+
+    if type == "MIRROR":
+        existing_mirrors = [m for m in obj.modifiers if m.type == 'MIRROR' and m.name != modifier.name]
+        if existing_mirrors:
+            warnings.append("Object already has a Mirror modifier. Multiple mirrors may cause unexpected results.")
+
+    result = {
         "status": "ok",
         "modifier_name": modifier.name,
         "type": modifier.type,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def set_modifier_param(object_name, modifier_name, param, value):

@@ -516,6 +516,196 @@ def remove_geometry_node(node_group_name, node_name):
     }
 
 
+def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, scale_min=0.8, scale_max=1.2, align_to_normal=True):
+    """Create a complete scatter/distribute setup using Geometry Nodes.
+
+    Distributes instances of instance_object on the surface of object_name.
+
+    Args:
+        object_name: Target mesh to scatter on.
+        instance_object: Object to use as instances.
+        density: Points per unit area (higher = more instances).
+        seed: Random seed for distribution.
+        scale_min: Minimum random scale factor.
+        scale_max: Maximum random scale factor.
+        align_to_normal: If True, instances align to surface normal.
+    """
+    obj = bpy.data.objects.get(object_name)
+    if not obj:
+        return {"status": "error", "message": f"Object '{object_name}' not found"}
+
+    inst_obj = bpy.data.objects.get(instance_object)
+    if not inst_obj:
+        return {"status": "error", "message": f"Instance object '{instance_object}' not found"}
+
+    # Create node group
+    ng = bpy.data.node_groups.new(name=f"Scatter_{instance_object}", type='GeometryNodeTree')
+
+    # Create sockets
+    try:
+        ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        density_socket = ng.interface.new_socket(name="Density", in_out='INPUT', socket_type='NodeSocketFloat')
+        density_socket.default_value = density
+        seed_socket = ng.interface.new_socket(name="Seed", in_out='INPUT', socket_type='NodeSocketInt')
+        seed_socket.default_value = seed
+    except AttributeError:
+        ng.inputs.new('NodeSocketGeometry', 'Geometry')
+        ng.outputs.new('NodeSocketGeometry', 'Geometry')
+        inp = ng.inputs.new('NodeSocketFloat', 'Density')
+        inp.default_value = density
+        inp = ng.inputs.new('NodeSocketInt', 'Seed')
+        inp.default_value = seed
+
+    # Create nodes
+    group_in = ng.nodes.new('NodeGroupInput')
+    group_in.location = (-600, 0)
+
+    group_out = ng.nodes.new('NodeGroupOutput')
+    group_out.location = (600, 0)
+
+    distribute = ng.nodes.new('GeometryNodeDistributePointsOnFaces')
+    distribute.location = (-200, 0)
+    distribute.distribute_method = 'POISSON'
+
+    instance_on = ng.nodes.new('GeometryNodeInstanceOnPoints')
+    instance_on.location = (100, 0)
+
+    obj_info = ng.nodes.new('GeometryNodeObjectInfo')
+    obj_info.location = (-200, -200)
+    obj_info.inputs[0].default_value = inst_obj
+    obj_info.transform_space = 'RELATIVE'
+
+    join = ng.nodes.new('GeometryNodeJoinGeometry')
+    join.location = (350, 0)
+
+    # Random scale
+    random_val = ng.nodes.new('FunctionNodeRandomValue')
+    random_val.location = (-200, -400)
+    random_val.data_type = 'FLOAT'
+    random_val.inputs[2].default_value = scale_min  # Min
+    random_val.inputs[3].default_value = scale_max  # Max
+
+    # Connect nodes
+    # POISSON mode inputs: 0=Mesh, 1=Selection, 2=Distance Min, 3=Density Max, 4=Density, 5=Density Factor, 6=Seed
+    ng.links.new(group_in.outputs[0], distribute.inputs[0])   # Geometry -> Mesh
+    ng.links.new(group_in.outputs[1], distribute.inputs[3])   # Density param -> Density Max
+    ng.links.new(group_in.outputs[2], distribute.inputs[6])   # Seed param -> Seed
+
+    ng.links.new(distribute.outputs['Points'], instance_on.inputs['Points'])
+    ng.links.new(obj_info.outputs['Geometry'], instance_on.inputs['Instance'])
+    ng.links.new(random_val.outputs[1], instance_on.inputs['Scale'])
+
+    if align_to_normal:
+        ng.links.new(distribute.outputs['Normal'], instance_on.inputs['Rotation'])
+
+    ng.links.new(group_in.outputs[0], join.inputs['Geometry'])  # Original geometry
+    ng.links.new(instance_on.outputs['Instances'], join.inputs['Geometry'])
+
+    ng.links.new(join.outputs['Geometry'], group_out.inputs[0])
+
+    # Add modifier to object
+    modifier = obj.modifiers.new(name="Scatter", type='NODES')
+    modifier.node_group = ng
+
+    return {
+        "status": "ok",
+        "object": object_name,
+        "instance_object": instance_object,
+        "modifier_name": modifier.name,
+        "node_group_name": ng.name,
+        "density": density,
+        "seed": seed,
+    }
+
+
+def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align_to_curve=True):
+    """Create an array of instances along a curve using Geometry Nodes.
+
+    Args:
+        object_name: Object to instance along the curve.
+        curve_name: Curve object to distribute along.
+        count: Number of instances.
+        scale: Scale factor for each instance.
+        align_to_curve: If True, instances rotate to follow the curve tangent.
+    """
+    obj = bpy.data.objects.get(object_name)
+    if not obj:
+        return {"status": "error", "message": f"Object '{object_name}' not found"}
+
+    curve_obj = bpy.data.objects.get(curve_name)
+    if not curve_obj:
+        return {"status": "error", "message": f"Curve object '{curve_name}' not found"}
+
+    # Create node group
+    ng = bpy.data.node_groups.new(name=f"ArrayAlongCurve_{object_name}", type='GeometryNodeTree')
+
+    try:
+        ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        count_socket = ng.interface.new_socket(name="Count", in_out='INPUT', socket_type='NodeSocketInt')
+        count_socket.default_value = count
+        scale_socket = ng.interface.new_socket(name="Scale", in_out='INPUT', socket_type='NodeSocketFloat')
+        scale_socket.default_value = scale
+    except AttributeError:
+        ng.inputs.new('NodeSocketGeometry', 'Geometry')
+        ng.outputs.new('NodeSocketGeometry', 'Geometry')
+        inp = ng.inputs.new('NodeSocketInt', 'Count')
+        inp.default_value = count
+        inp = ng.inputs.new('NodeSocketFloat', 'Scale')
+        inp.default_value = scale
+
+    # Create nodes
+    group_in = ng.nodes.new('NodeGroupInput')
+    group_in.location = (-600, 0)
+
+    group_out = ng.nodes.new('NodeGroupOutput')
+    group_out.location = (600, 0)
+
+    curve_to_points = ng.nodes.new('GeometryNodeCurveToPoints')
+    curve_to_points.location = (-200, 0)
+    curve_to_points.mode = 'COUNT'
+
+    curve_info = ng.nodes.new('GeometryNodeObjectInfo')
+    curve_info.location = (-400, 200)
+    curve_info.inputs[0].default_value = curve_obj
+    curve_info.transform_space = 'RELATIVE'
+
+    instance_on = ng.nodes.new('GeometryNodeInstanceOnPoints')
+    instance_on.location = (200, 0)
+
+    src_info = ng.nodes.new('GeometryNodeObjectInfo')
+    src_info.location = (-200, -300)
+    src_info.inputs[0].default_value = obj
+    src_info.transform_space = 'RELATIVE'
+
+    # Connect
+    ng.links.new(curve_info.outputs['Geometry'], curve_to_points.inputs['Curve'])
+    ng.links.new(group_in.outputs[1], curve_to_points.inputs['Count'])  # Count param
+
+    ng.links.new(curve_to_points.outputs['Points'], instance_on.inputs['Points'])
+    ng.links.new(src_info.outputs['Geometry'], instance_on.inputs['Instance'])
+    ng.links.new(group_in.outputs[2], instance_on.inputs['Scale'])  # Scale param
+
+    if align_to_curve:
+        ng.links.new(curve_to_points.outputs['Rotation'], instance_on.inputs['Rotation'])
+
+    ng.links.new(instance_on.outputs['Instances'], group_out.inputs[0])
+
+    # Add modifier to a new empty or the curve itself
+    modifier = curve_obj.modifiers.new(name="ArrayAlongCurve", type='NODES')
+    modifier.node_group = ng
+
+    return {
+        "status": "ok",
+        "object": object_name,
+        "curve": curve_name,
+        "modifier_name": modifier.name,
+        "node_group_name": ng.name,
+        "count": count,
+    }
+
+
 HANDLERS = {
     "get_geometry_nodes_status": get_geometry_nodes_status,
     "get_node_group_info": get_node_group_info,
@@ -529,4 +719,6 @@ HANDLERS = {
     "get_gn_node_tree": get_gn_node_tree,
     "apply_geometry_nodes": apply_geometry_nodes,
     "remove_geometry_node": remove_geometry_node,
+    "create_scatter_setup": create_scatter_setup,
+    "create_array_along_curve": create_array_along_curve,
 }
