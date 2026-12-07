@@ -273,8 +273,58 @@ def get_context_hints():
     }
 
 
+def save_blend_copy(path, overwrite=False):
+    """Save a copy of the open file to `path`; the open file and its path stay as they are."""
+    import os
+
+    if not path:
+        raise ValueError("path is required")
+    path = os.path.abspath(bpy.path.abspath(path))
+    if not path.lower().endswith(".blend"):
+        raise ValueError(f"path must end with .blend: {path}")
+    if os.path.exists(path) and not overwrite:
+        raise ValueError(f"File already exists (pass overwrite=True to replace it): {path}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=path, copy=True, check_existing=False)
+    if not os.path.isfile(path):
+        raise RuntimeError(f"Blender reported success but no file was written: {path}")
+    return {
+        "saved": path,
+        "size_bytes": os.path.getsize(path),
+        "current_file": bpy.data.filepath,
+        "current_file_dirty": bpy.data.is_dirty,
+    }
+
+
+def open_blend(path, discard_unsaved=False):
+    """Open a .blend file, replacing the current one. Refuses if unsaved changes would be lost."""
+    import os
+
+    if not path:
+        raise ValueError("path is required")
+    path = os.path.abspath(bpy.path.abspath(path))
+    if not os.path.isfile(path):
+        raise ValueError(f"File not found: {path}")
+    if not path.lower().endswith(".blend"):
+        raise ValueError(f"Not a .blend file: {path}")
+    if bpy.data.is_dirty and not discard_unsaved:
+        raise RuntimeError(
+            "The current file has unsaved changes. Save it (or save_blend_copy), "
+            "or pass discard_unsaved=True to drop them.")
+    bpy.ops.wm.open_mainfile(filepath=path, load_ui=False)
+    scene = bpy.context.scene
+    return {
+        "opened": bpy.data.filepath,
+        "scene": scene.name if scene else None,
+        "object_count": len(bpy.data.objects),
+        "objects": [o.name for o in list(bpy.data.objects)[:50]],
+    }
+
+
 HANDLERS = {
     "get_scene_info": get_scene_info,
     "get_object_info": get_object_info,
     "get_context_hints": get_context_hints,
+    "save_blend_copy": save_blend_copy,
+    "open_blend": open_blend,
 }
