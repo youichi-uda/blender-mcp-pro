@@ -6,6 +6,30 @@ Provides functions to create, inspect, and manipulate Geometry Nodes modifiers a
 import bpy
 
 
+def _sock(sockets, name):
+    """Return the enabled socket called `name` (some nodes have one socket per data type)."""
+    found = [s for s in sockets if s.name == name]
+    enabled = [s for s in found if getattr(s, "enabled", True)]
+    if not (enabled or found):
+        raise KeyError(f"socket '{name}' not found; available: {[s.name for s in sockets]}")
+    return (enabled or found)[0]
+
+
+def _set_modifier_input(modifier, identifier, value):
+    """Set a Geometry Nodes modifier input value (Blender 4.x and 5.2+).
+
+    Blender 5.2 removed ID-property access on the modifier (mod["Socket_2"]
+    raises "id properties not supported for this type"); the value lives at
+    mod.properties.inputs.<identifier>.value instead.
+    """
+    props = getattr(modifier, "properties", None)
+    if props is not None and hasattr(props, "inputs"):
+        getattr(props.inputs, identifier).value = value
+    else:
+        modifier[identifier] = value
+    modifier.id_data.update_tag()
+
+
 def get_geometry_nodes_status(object_name):
     """Check if an object has Geometry Nodes modifiers and return their info."""
     obj = bpy.data.objects.get(object_name)
@@ -296,11 +320,29 @@ def add_gn_group_input(node_group_name, input_name, input_type, default_value=No
         except Exception:
             pass
 
-    return {
+    # Modifiers that already use this group keep the value the socket had when
+    # it was created (0 / empty), not the default set just now. Push the
+    # default into them so the new input takes effect.
+    updated = []
+    identifier = getattr(new_input, "identifier", None)
+    if default_value is not None and identifier and hasattr(new_input, "default_value"):
+        for o in bpy.data.objects:
+            for m in o.modifiers:
+                if m.type == 'NODES' and m.node_group == node_group:
+                    try:
+                        _set_modifier_input(m, identifier, new_input.default_value)
+                        updated.append(f"{o.name}/{m.name}")
+                    except Exception:
+                        pass
+
+    result = {
         "status": "ok",
         "input_name": input_name,
         "socket_type": socket_type,
     }
+    if updated:
+        result["modifiers_updated"] = updated
+    return result
 
 
 def add_gn_group_output(node_group_name, output_name, output_type):
@@ -573,36 +615,47 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
 
     obj_info = ng.nodes.new('GeometryNodeObjectInfo')
     obj_info.location = (-200, -200)
-    obj_info.inputs[0].default_value = inst_obj
-    obj_info.transform_space = 'RELATIVE'
+    _sock(obj_info.inputs, 'Object').default_value = inst_obj
+    # ORIGINAL: use the instance mesh as-is. RELATIVE would add the instance
+    # object's own offset (relative to the target) to every copy.
+    obj_info.transform_space = 'ORIGINAL'
 
     join = ng.nodes.new('GeometryNodeJoinGeometry')
     join.location = (350, 0)
 
-    # Random scale
+    # Random scale. Set data_type first: Random Value has one Min/Max socket
+    # pair per data type, and only the active one is enabled (indices differ
+    # between Blender versions, so sockets are looked up by name).
     random_val = ng.nodes.new('FunctionNodeRandomValue')
     random_val.location = (-200, -400)
     random_val.data_type = 'FLOAT'
-    random_val.inputs[2].default_value = scale_min  # Min
-    random_val.inputs[3].default_value = scale_max  # Max
+    _sock(random_val.inputs, 'Min').default_value = float(scale_min)
+    _sock(random_val.inputs, 'Max').default_value = float(scale_max)
 
-    # Connect nodes
-    # POISSON mode inputs: 0=Mesh, 1=Selection, 2=Distance Min, 3=Density Max, 4=Density, 5=Density Factor, 6=Seed
-    ng.links.new(group_in.outputs[0], distribute.inputs[0])   # Geometry -> Mesh
-    ng.links.new(group_in.outputs[1], distribute.inputs[3])   # Density param -> Density Max
-    ng.links.new(group_in.outputs[2], distribute.inputs[6])   # Seed param -> Seed
+    # Connect nodes (by socket name, enabled sockets only)
+    ng.links.new(_sock(group_in.outputs, 'Geometry'), _sock(distribute.inputs, 'Mesh'))
+    ng.links.new(_sock(group_in.outputs, 'Density'), _sock(distribute.inputs, 'Density Max'))
+    ng.links.new(_sock(group_in.outputs, 'Seed'), _sock(distribute.inputs, 'Seed'))
+    ng.links.new(_sock(group_in.outputs, 'Seed'), _sock(random_val.inputs, 'Seed'))
 
-    ng.links.new(distribute.outputs['Points'], instance_on.inputs['Points'])
-    ng.links.new(obj_info.outputs['Geometry'], instance_on.inputs['Instance'])
-    ng.links.new(random_val.outputs[1], instance_on.inputs['Scale'])
+    ng.links.new(_sock(distribute.outputs, 'Points'), _sock(instance_on.inputs, 'Points'))
+    ng.links.new(_sock(obj_info.outputs, 'Geometry'), _sock(instance_on.inputs, 'Instance'))
+    ng.links.new(_sock(random_val.outputs, 'Value'), _sock(instance_on.inputs, 'Scale'))
 
     if align_to_normal:
-        ng.links.new(distribute.outputs['Normal'], instance_on.inputs['Rotation'])
+        # Normal is a vector; Instance on Points.Rotation is a rotation.
+        # Align Rotation to Vector turns the normal into a rotation whose Z
+        # axis follows the surface.
+        align = ng.nodes.new('FunctionNodeAlignRotationToVector')
+        align.location = (-200, -600)
+        align.axis = 'Z'
+        ng.links.new(_sock(distribute.outputs, 'Normal'), _sock(align.inputs, 'Vector'))
+        ng.links.new(_sock(align.outputs, 'Rotation'), _sock(instance_on.inputs, 'Rotation'))
 
-    ng.links.new(group_in.outputs[0], join.inputs['Geometry'])  # Original geometry
-    ng.links.new(instance_on.outputs['Instances'], join.inputs['Geometry'])
+    ng.links.new(_sock(group_in.outputs, 'Geometry'), _sock(join.inputs, 'Geometry'))  # Original geometry
+    ng.links.new(_sock(instance_on.outputs, 'Instances'), _sock(join.inputs, 'Geometry'))
 
-    ng.links.new(join.outputs['Geometry'], group_out.inputs[0])
+    ng.links.new(_sock(join.outputs, 'Geometry'), _sock(group_out.inputs, 'Geometry'))
 
     # Add modifier to object
     modifier = obj.modifiers.new(name="Scatter", type='NODES')
@@ -666,44 +719,55 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
     curve_to_points.location = (-200, 0)
     curve_to_points.mode = 'COUNT'
 
-    curve_info = ng.nodes.new('GeometryNodeObjectInfo')
-    curve_info.location = (-400, 200)
-    curve_info.inputs[0].default_value = curve_obj
-    curve_info.transform_space = 'RELATIVE'
-
     instance_on = ng.nodes.new('GeometryNodeInstanceOnPoints')
     instance_on.location = (200, 0)
 
     src_info = ng.nodes.new('GeometryNodeObjectInfo')
     src_info.location = (-200, -300)
-    src_info.inputs[0].default_value = obj
-    src_info.transform_space = 'RELATIVE'
+    _sock(src_info.inputs, 'Object').default_value = obj
+    # ORIGINAL: each copy is the object's own mesh, placed only by the curve
+    # points. RELATIVE would also add the object's offset from the curve.
+    src_info.transform_space = 'ORIGINAL'
 
-    # Connect
-    ng.links.new(curve_info.outputs['Geometry'], curve_to_points.inputs['Curve'])
-    ng.links.new(group_in.outputs[1], curve_to_points.inputs['Count'])  # Count param
+    # Connect. The modifier lives on the curve, so the curve geometry comes
+    # from Group Input. (v1.3.5 read the curve through an Object Info node
+    # that pointed at the curve itself: a dependency cycle that evaluated to
+    # zero instances.)
+    ng.links.new(_sock(group_in.outputs, 'Geometry'), _sock(curve_to_points.inputs, 'Curve'))
+    ng.links.new(_sock(group_in.outputs, 'Count'), _sock(curve_to_points.inputs, 'Count'))
 
-    ng.links.new(curve_to_points.outputs['Points'], instance_on.inputs['Points'])
-    ng.links.new(src_info.outputs['Geometry'], instance_on.inputs['Instance'])
-    ng.links.new(group_in.outputs[2], instance_on.inputs['Scale'])  # Scale param
+    ng.links.new(_sock(curve_to_points.outputs, 'Points'), _sock(instance_on.inputs, 'Points'))
+    ng.links.new(_sock(src_info.outputs, 'Geometry'), _sock(instance_on.inputs, 'Instance'))
+    ng.links.new(_sock(group_in.outputs, 'Scale'), _sock(instance_on.inputs, 'Scale'))
 
     if align_to_curve:
-        ng.links.new(curve_to_points.outputs['Rotation'], instance_on.inputs['Rotation'])
+        ng.links.new(_sock(curve_to_points.outputs, 'Rotation'), _sock(instance_on.inputs, 'Rotation'))
 
-    ng.links.new(instance_on.outputs['Instances'], group_out.inputs[0])
+    ng.links.new(_sock(instance_on.outputs, 'Instances'), _sock(group_out.inputs, 'Geometry'))
 
-    # Add modifier to a new empty or the curve itself
     modifier = curve_obj.modifiers.new(name="ArrayAlongCurve", type='NODES')
     modifier.node_group = ng
 
-    return {
+    curve_obj.update_tag()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    instances = sum(
+        1 for inst in depsgraph.object_instances
+        if inst.is_instance and inst.parent and inst.parent.original == curve_obj
+    )
+
+    result = {
         "status": "ok",
         "object": object_name,
         "curve": curve_name,
         "modifier_name": modifier.name,
         "node_group_name": ng.name,
         "count": count,
+        "instances": instances,
+        "hint": f"The modifier is on '{curve_name}'. '{object_name}' itself stays where it is; hide it if only the copies should show.",
     }
+    if instances == 0:
+        result["warnings"] = ["The curve evaluated to zero instances. Check that it is a CURVE object with at least one spline."]
+    return result
 
 
 HANDLERS = {

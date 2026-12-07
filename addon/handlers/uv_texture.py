@@ -129,14 +129,23 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
 
-    # Create a new image for baking
+    # Image for baking: reuse the one from an earlier bake of the same object
+    # and type when the size matches, so repeated calls do not pile up images.
     image_name = f"{object_name}_{bake_type}_bake"
-    bake_image = bpy.data.images.new(
-        name=image_name,
-        width=resolution,
-        height=resolution,
-        alpha=True
-    )
+    bake_image = bpy.data.images.get(image_name)
+    if bake_image is not None and tuple(bake_image.size) != (resolution, resolution):
+        bpy.data.images.remove(bake_image)
+        bake_image = None
+    if bake_image is None:
+        bake_image = bpy.data.images.new(
+            name=image_name,
+            width=resolution,
+            height=resolution,
+            alpha=True
+        )
+    # Data maps must not be colour-managed: sRGB would bend normals and AO.
+    data_map = bake_type in ("NORMAL", "AO", "ROUGHNESS", "SHADOW")
+    bake_image.colorspace_settings.name = "Non-Color" if data_map else "sRGB"
 
     # Ensure the object has a material
     if len(obj.data.materials) == 0:
@@ -153,9 +162,13 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
             mat.use_nodes = True
 
         nodes = mat.node_tree.nodes
-        tex_node = nodes.new(type='ShaderNodeTexImage')
+        # Reuse the BakeTarget node from an earlier call instead of adding a new one
+        tex_node = nodes.get("BakeTarget")
+        if tex_node is None or tex_node.bl_idname != 'ShaderNodeTexImage':
+            tex_node = nodes.new(type='ShaderNodeTexImage')
+            tex_node.name = "BakeTarget"
+            tex_node.label = "BakeTarget"
         tex_node.image = bake_image
-        tex_node.name = "BakeTarget"
         # Set as active node for baking
         nodes.active = tex_node
 
@@ -176,10 +189,12 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
             output_dir = os.path.expanduser("~")
         output_path = os.path.join(output_dir, f"{image_name}.png")
 
-    # Save the baked image
+    # Save the baked image. image.save() writes the pixels as baked;
+    # save_render() would run them through the scene's view transform
+    # (AgX/Filmic), which shifts normal-map and AO values.
     bake_image.filepath_raw = output_path
     bake_image.file_format = 'PNG'
-    bake_image.save_render(output_path)
+    bake_image.save()
 
     # Restore original render engine
     bpy.context.scene.render.engine = original_engine

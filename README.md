@@ -210,9 +210,30 @@ Some MCP clients — notably **VS Code GitHub Copilot Chat** — ignore the `not
 
 Claude Desktop and Claude Code handle `list_changed` correctly and do not need this flag.
 
+## Agent Skills (included in the download)
+
+The download has a `skills/` folder with 12 Agent Skills (SKILL.md files). Skills-aware agents such as Claude Code load only each skill's one-line description (about 40 tokens), and read the full steps only when a task needs them. Each skill names the Pro tools to enable for the job, and includes a tested bpy recipe for when the MCP server is not connected.
+
+Skills: modifier stack, shader nodes, Geometry Nodes scatter, array along a curve, rig doctor, armature skinning and IK, UV and baking, glTF export, camera framing, three-point lighting, keyframes and NLA, and exact-size modeling.
+
+**Claude Code: as a plugin (recommended).** `skills/` is a plugin folder:
+
+```bash
+# try it for one session
+claude --plugin-dir "<download>/skills"
+# or install it: add the folder as a local marketplace, then install
+/plugin marketplace add "<download>/skills"
+/plugin install blender-mcp-pro-skills@blender-mcp-pro
+```
+
+**Claude Code: plain skills.** Copy the folders in `skills/skills/` (`blender-*`) to `~/.claude/skills/` (all projects) or `<project>/.claude/skills/`.
+
+**Claude Desktop / claude.ai.** Zip one skill folder (the zip's top level must be the `blender-...` folder) and upload it under Skills. Code execution must be on. The recipes run inside Blender, so the agent sends the recipe's code through `execute_python`.
+
 ## License
 
 - **Blender Addon** (`addon/`) — MIT License
+- **Agent Skills** (`skills/`) — `blender-gltf-export`, `blender-keyframes` and `blender-modifier-stack` are MIT. The other nine are for use by Blender MCP Pro customers and may not be redistributed.
 - **MCP Server** — Proprietary. Distributed via [Gumroad](https://y1uda.gumroad.com/l/bmp) and [itch.io](https://y1uda.itch.io/blender-mcp-pro).
 
 ## Author
