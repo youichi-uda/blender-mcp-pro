@@ -210,6 +210,42 @@ Some MCP clients — notably **VS Code GitHub Copilot Chat** — ignore the `not
 
 Claude Desktop and Claude Code handle `list_changed` correctly and do not need this flag.
 
+## MCP Pro Gate (optional safe & lean mode)
+
+MCP Pro Gate is **off by default**: nothing changes unless you turn it on. It runs inside the MCP server (`server/mcp_pro_gate.py`, no extra packages), and you turn it on per server with the `env` block of your MCP client config:
+
+| `MCP_PRO_GATE` | What it does |
+|---|---|
+| `1` | **Guard.** Checks the code sent to `execute_python` before it reaches Blender, applies your tool rules, and writes an audit log of every call. |
+| `lean` | Guard, plus **lean mode**: the client sees only the core tools. `execute_python` is hidden, so the model uses the dedicated tools, and the tool list costs far fewer input tokens. Categories still work through `enable_tools(category)`. `BLENDER_MCP_PRO_EAGER` is ignored in lean mode. |
+
+```json
+"env": {
+  "MCP_PRO_GATE": "1"
+}
+```
+
+**What the code check blocks by default:** imports outside an allowlist (`bpy`, `bmesh`, `mathutils`, `math`, `numpy`, `json`, …), starting processes (`os.system`, `subprocess`), network access (`socket`, `urllib`, `bpy.ops.wm.url_open`), writing files (`open(..., "w")`, `os.remove`, `shutil`, `bpy.ops.wm.save_as_mainfile`, exporters), reading files (`open()`, `os.listdir`, `bpy.data.images.load`), environment variables (`os.environ`), code that stays installed (`bpy.app.handlers`, timers, add-on install, preferences), `exec`/`eval`, dunder tricks such as `().__class__.__subclasses__()`, and `getattr` with a computed name. A blocked call returns an error that names the rule and the line, and nothing reaches Blender. The dedicated tools (`save_blend_copy`, `export_scene`, `render_image`, …) are not affected.
+
+**Rules file.** Print the built-in rules as a template, save it as `~/.mcp-pro-gate/blender.json` (or point `MCP_PRO_GATE_RULES` at another file), and edit it:
+
+```bash
+python <path>/server/mcp_pro_gate.py preset blender > ~/.mcp-pro-gate/blender.json
+```
+
+- `"code": {"allow": ["file_read", "file_write"]}` lifts whole categories (`process`, `network`, `file_write`, `file_read`, `secrets`, `persistence`, `dynamic_code`, `introspection`, `dynamic_attr`, `import`). The Agent Skills' recipes read and write files, so allow `file_read` and `file_write` if you run them through `execute_python` with the guard on.
+- `"allow_imports"`, `"allow_names"` (for example `"os.listdir"`) and `"deny_names"` fine-tune it.
+- `"tools"`: rules per tool, first match wins, for example `{"match": "download_*", "action": "deny"}`. `"ask"` asks you to approve the call in your MCP client (MCP elicitation). Clients without an approval prompt get a refusal instead. By default the gate asks before `open_blend` with `discard_unsaved: true` and before `save_blend_copy` with `overwrite: true`.
+- `"paths": {"roots": ["D:/work"]}` keeps every file-path argument of the tools inside those folders. Blend-relative paths (`//renders/`) are allowed.
+- `"lean_visible"`: the tools lean mode shows.
+- `"enabled": true` in the file turns the gate on without the env variable, and `MCP_PRO_GATE=0` turns it off again.
+
+Check a script without Blender: `python <path>/server/mcp_pro_gate.py check my_script.py`.
+
+**Audit log:** one JSON line per call in `~/.mcp-pro-gate/audit/blender/YYYY-MM-DD.jsonl`, with the tool, the arguments, the outcome (ok / denied / error), the reasons and the time taken. Code is stored as a SHA-256 hash plus its first 500 characters. API keys, tokens and secret values from the server's environment variables are redacted.
+
+**Limits.** This is a guard rail, not a sandbox. A static check of Python can be evaded by someone who sets out to do it, so for untrusted prompts use lean mode, which removes `execute_python` altogether. The Blender add-on's socket (localhost:9877) is not covered by the gate. Do not open that port to other machines.
+
 ## Agent Skills (included in the download)
 
 The download has a `skills/` folder with 12 Agent Skills (SKILL.md files). Skills-aware agents such as Claude Code load only each skill's one-line description (about 40 tokens), and read the full steps only when a task needs them. Each skill names the Pro tools to enable for the job, and includes a tested bpy recipe for when the MCP server is not connected.
