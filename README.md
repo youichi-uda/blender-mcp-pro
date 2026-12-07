@@ -233,7 +233,14 @@ MCP Pro Gate is **off by default**: nothing changes unless you turn it on. It ru
 python <path>/server/mcp_pro_gate.py preset blender > ~/.mcp-pro-gate/blender.json
 ```
 
-- `"code": {"allow": ["file_read", "file_write"]}` lifts whole categories (`process`, `network`, `file_write`, `file_read`, `secrets`, `persistence`, `dynamic_code`, `introspection`, `dynamic_attr`, `import`). The Agent Skills' recipes read and write files, so allow `file_read` and `file_write` if you run them through `execute_python` with the guard on.
+- **Using the Agent Skills with the guard on:** start from the `skills` profile and name your work folder:
+
+  ```bash
+  python <path>/server/mcp_pro_gate.py preset blender --profile skills --work-dir "D:/work" > ~/.mcp-pro-gate/blender.json
+  ```
+
+  The profile lets the recipes read and write files, but every path written in the code must be inside `paths.roots` (your work folders) or blend-relative (`//`). `exec(open(r"<SKILL_DIR>/scripts/….py").read())` runs only for scripts inside the Skills folders (`exec_dirs`: the download's `skills/`, `~/.claude/plugins`, `~/.claude/skills`), and the gate checks the script's contents with the same rules. Everything else stays blocked. You can also set `MCP_PRO_GATE_PROFILE=skills` in `env`.
+- `"code": {"allow": ["file_read", "file_write"]}` lifts whole categories (`process`, `network`, `file_write`, `file_read`, `secrets`, `persistence`, `dynamic_code`, `introspection`, `dynamic_attr`, `import`).
 - `"allow_imports"`, `"allow_names"` (for example `"os.listdir"`) and `"deny_names"` fine-tune it.
 - `"tools"`: rules per tool, first match wins, for example `{"match": "download_*", "action": "deny"}`. `"ask"` asks you to approve the call in your MCP client (MCP elicitation). Clients without an approval prompt get a refusal instead. By default the gate asks before `open_blend` with `discard_unsaved: true` and before `save_blend_copy` with `overwrite: true`.
 - `"paths": {"roots": ["D:/work"]}` keeps every file-path argument of the tools inside those folders. Blend-relative paths (`//renders/`) are allowed.
