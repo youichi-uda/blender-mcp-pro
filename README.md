@@ -30,7 +30,9 @@ After extracting the downloaded ZIP you should see:
 
 ```
 blender_mcp_pro.zip   <- the Blender addon (install this in Blender)
+blender-mcp-pro.mcpb  <- Claude Desktop extension (optional one-click server install)
 server/               <- the MCP server (Python)
+skills/               <- Agent Skills (see below)
 README.md
 ```
 
@@ -100,6 +102,8 @@ Add the following to your MCP client config. Replace `<path>` with the actual pa
 #### Claude Desktop (`claude_desktop_config.json`)
 
 Same shape as above — pick the itch.io or Gumroad variant depending on where you purchased.
+
+**Or install the extension:** double-click `blender-mcp-pro.mcpb` from the download to install it in Claude Desktop. Claude Desktop installs Python and the server's dependencies itself, so you can skip step 1 and the config file. The install screen asks for anything the server needs and has an optional MCP Pro Gate field. You still install the Blender addon (step 2).
 
 #### Cursor / Windsurf
 
@@ -255,9 +259,9 @@ Check a script without Blender: `python <path>/server/mcp_pro_gate.py check my_s
 
 ## Agent Skills (included in the download)
 
-The download has a `skills/` folder with 12 Agent Skills (SKILL.md files). Skills-aware agents such as Claude Code load only each skill's one-line description (about 40 tokens), and read the full steps only when a task needs them. Each skill names the Pro tools to enable for the job, and includes a tested bpy recipe for when the MCP server is not connected.
+The download has a `skills/` folder with 13 Agent Skills (SKILL.md files). Skills-aware agents such as Claude Code load only each skill's one-line description (about 40 tokens), and read the full steps only when a task needs them. Each skill names the Pro tools to enable for the job, and includes a tested bpy recipe for when the MCP server is not connected.
 
-Skills: modifier stack, shader nodes, Geometry Nodes scatter, array along a curve, rig doctor, armature skinning and IK, UV and baking, glTF export, camera framing, three-point lighting, keyframes and NLA, and exact-size modeling.
+Skills: modifier stack, shader nodes, Geometry Nodes scatter, array along a curve, rig doctor, armature skinning and IK, UV and baking, glTF export, low-poly game assets, camera framing, three-point lighting, keyframes and NLA, and exact-size modeling.
 
 **Claude Code: as a plugin (recommended).** `skills/` is a plugin folder:
 
@@ -276,7 +280,7 @@ claude --plugin-dir "<download>/skills"
 ## License
 
 - **Blender Addon** (`addon/`) — MIT License
-- **Agent Skills** (`skills/`) — all 12 skills are MIT. They are also published free as the Claude plugin [bpy-recipes](https://github.com/abyo-software/bpy-recipes).
+- **Agent Skills** (`skills/`) — all 13 skills are MIT. They are also published free as the Claude plugin [bpy-recipes](https://github.com/abyo-software/bpy-recipes).
 - **MCP Server** — Proprietary. Distributed via [Gumroad](https://y1uda.gumroad.com/l/bmp) and [itch.io](https://y1uda.itch.io/blender-mcp-pro).
 
 ## Author
