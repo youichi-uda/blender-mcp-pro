@@ -2,7 +2,7 @@
 
 Control Blender entirely from AI assistants (Claude Code, Claude Desktop, Cursor, Windsurf) via MCP.
 
-**129 tools across 17 categories** — Scene management, materials, shader nodes, lights, modifiers, animation, geometry nodes (with scatter/array templates), camera, rendering, import/export, UV/texture, batch processing, asset integration (Poly Haven, Sketchfab), rigging, rig diagnostics, scene utilities, workflow presets, and code execution.
+**134 tools across 17 categories** — Scene management, materials, shader nodes, lights, modifiers, animation, geometry nodes (with scatter/array templates), camera, rendering, import/export, UV/texture, batch processing, asset integration (Poly Haven, Sketchfab), rigging, rig diagnostics, scene utilities, workflow presets, and code execution.
 
 ## Pricing
 
@@ -172,7 +172,7 @@ Blender
 |----------|-------------|
 | Scene & Objects | Create, transform, delete objects, manage collections |
 | Materials | Principled BSDF material setup |
-| Shader Nodes | Full node tree control |
+| Shader Nodes | Full node tree control, active node (bake target), Color Ramp stops |
 | Lights | Point/Sun/Spot/Area, three-point lighting |
 | Modifiers | 22 modifier types (SubSurf, Bevel, Boolean, Array...) |
 | Animation | Keyframes, interpolation, actions, NLA |
@@ -183,7 +183,7 @@ Blender
 | UV & Texture | 7 unwrap methods, texture baking |
 | Batch Processing | Multi-camera render, turntable |
 | Assets | Poly Haven, Sketchfab integration |
-| Rigging | Armature, bones, vertex groups, constraints |
+| Rigging | Armature, bones, vertex groups, bone constraints (add/update/remove/list, IK and limit settings) |
 | Rig Diagnostics | Rig health check, bone naming fix, weight normalization, bone mirroring |
 | Scene Utilities | Scene cleanup, batch rename, apply transforms, mesh analysis |
 | Workflows | One-command PBR material, studio render setup, export preparation |
