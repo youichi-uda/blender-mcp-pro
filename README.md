@@ -276,7 +276,7 @@ claude --plugin-dir "<download>/skills"
 ## License
 
 - **Blender Addon** (`addon/`) — MIT License
-- **Agent Skills** (`skills/`) — `blender-gltf-export`, `blender-keyframes` and `blender-modifier-stack` are MIT. The other nine are for use by Blender MCP Pro customers and may not be redistributed.
+- **Agent Skills** (`skills/`) — all 12 skills are MIT. They are also published free as the Claude plugin [bpy-recipes](https://github.com/abyo-software/bpy-recipes).
 - **MCP Server** — Proprietary. Distributed via [Gumroad](https://y1uda.gumroad.com/l/bmp) and [itch.io](https://y1uda.itch.io/blender-mcp-pro).
 
 ## Author
