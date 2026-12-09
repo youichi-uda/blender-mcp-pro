@@ -214,6 +214,10 @@ Some MCP clients — notably **VS Code GitHub Copilot Chat** — ignore the `not
 
 Claude Desktop and Claude Code handle `list_changed` correctly and do not need this flag.
 
+## Screenshots and renders
+
+`get_viewport_screenshot` and `render_image` return an image the model can see: a JSON text item with the metadata (`filepath`, size, mime type) and an MCP image item with the thumbnail. The full-size file stays at `filepath`. Since 1.4.0 the JSON text no longer contains `image_base64`; scripts that read it can use the image item, or set `BLENDER_MCP_PRO_IMAGE_JSON=1` in the server `env` block to keep `image_base64` in the JSON as well.
+
 ## MCP Pro Gate (optional safe & lean mode)
 
 MCP Pro Gate is **off by default**: nothing changes unless you turn it on. It runs inside the MCP server (`server/mcp_pro_gate.py`, no extra packages), and you turn it on per server with the `env` block of your MCP client config:
