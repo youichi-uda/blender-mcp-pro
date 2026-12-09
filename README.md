@@ -22,7 +22,7 @@ Control Blender entirely from AI assistants (Claude Code, Claude Desktop, Cursor
 
 - **Blender 4.0+** (5.0 recommended)
 - **Python 3.10+** (for the MCP server)
-- MCP-compatible client (Claude Code / Claude Desktop / Cursor / Windsurf)
+- MCP-compatible client (Claude Code / Claude Desktop / Cursor / Windsurf / OpenAI Codex CLI)
 
 ## Installation
 
@@ -109,6 +109,28 @@ Same shape as above — pick the itch.io or Gumroad variant depending on where y
 
 Add `server/server.py` in your MCP settings. itch.io customers don't need any environment variables; Gumroad customers should set `BLENDER_MCP_PRO_LICENSE`.
 
+#### OpenAI Codex CLI (`~/.codex/config.toml`)
+
+Tested with Codex CLI 0.155.1 and Blender 5.2, over stdio and Streamable HTTP.
+
+```toml
+[mcp_servers.blender-mcp-pro]
+command = "python"
+args = ["<path>/server/server.py"]
+default_tools_approval_mode = "approve"
+
+[mcp_servers.blender-mcp-pro.env]
+BLENDER_MCP_PRO_EAGER = "1"
+# BLENDER_MCP_PRO_LICENSE = "YOUR-LICENSE-KEY"   # Gumroad only
+```
+
+For the Streamable HTTP server (see below), use `url = "http://127.0.0.1:8000/mcp/"` instead of `command` / `args`, and set `BLENDER_MCP_PRO_EAGER=1` in the environment of the `server.py` process.
+
+Known limitations with Codex CLI:
+
+- **Codex does not pick up tools added by `enable_tools()`.** The call succeeds, but the new tools do not appear in Codex's tool list during the session, so only the 18 core tools stay callable. Set `BLENDER_MCP_PRO_EAGER=1` (as above) so all tools are registered at startup; see [Eager mode](#eager-mode-for-clients-without-toolslist_changed-support).
+- **`codex exec` refuses MCP tool calls without approval.** In non-interactive runs every call fails with `MCP tool call requires approval, but approval policy is never` unless the server has `default_tools_approval_mode = "approve"`. That setting runs every Blender MCP Pro tool without asking, including `execute_python`. Leave it out if you want to approve calls yourself.
+
 ## Updating
 
 When a new version is released:
@@ -194,7 +216,7 @@ Only 18 core tools are loaded initially. Use `list_tool_categories()` to see all
 
 ### Eager mode (for clients without `tools/list_changed` support)
 
-Some MCP clients — notably **VS Code GitHub Copilot Chat** — ignore the `notifications/tools/list_changed` message that `enable_tools()` sends, so newly activated tools never become visible in the tool picker. If you hit this, launch the server with `BLENDER_MCP_PRO_EAGER=1` to pre-register every category at startup:
+Some MCP clients — notably **VS Code GitHub Copilot Chat** and **OpenAI Codex CLI** — ignore the `notifications/tools/list_changed` message that `enable_tools()` sends, so newly activated tools never become visible in the tool picker. If you hit this, launch the server with `BLENDER_MCP_PRO_EAGER=1` to pre-register every category at startup:
 
 ```json
 {
@@ -212,7 +234,7 @@ Some MCP clients — notably **VS Code GitHub Copilot Chat** — ignore the `not
 
 (Gumroad customers: also include `"BLENDER_MCP_PRO_LICENSE": "YOUR-LICENSE-KEY"` in the `env` block.)
 
-Claude Desktop and Claude Code handle `list_changed` correctly and do not need this flag.
+Claude Desktop and Claude Code handle `list_changed` correctly and do not need this flag. OpenAI Codex CLI needs it (see the Codex CLI section above).
 
 ## Screenshots and renders
 
