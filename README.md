@@ -24,6 +24,8 @@ Control Blender entirely from AI assistants (Claude Code, Claude Desktop, Cursor
 - **Python 3.10+** (for the MCP server)
 - MCP-compatible client (Claude Code / Claude Desktop / Cursor / Windsurf / OpenAI Codex CLI)
 
+**Platforms:** Windows, macOS and Linux. Verified on Linux (Ubuntu 26.04, official Blender 5.3.1 linux-x64 tarball, X11): add-on installed from `blender_mcp_pro.zip`, 57 tools called live through the MCP server (scene, materials, shader nodes, lights, modifiers, animation, geometry nodes, camera, Cycles and EEVEE renders, viewport screenshot, GLB/FBX/OBJ export and import, rigging, .blend save and open), and the test suite passes. Snap, Flatpak and Steam builds of Blender and Wayland sessions are untested.
+
 ## Installation
 
 After extracting the downloaded ZIP you should see:
@@ -47,6 +49,21 @@ pip install -r requirements.txt
 > `requirements.txt`). MCP SDK 2.x is not compatible. If the server fails to
 > start with `No module named 'mcp.server.fastmcp'`, run:
 > `pip install "mcp[cli]>=1.2.0,<2"`
+
+> **Linux:** recent distributions (Ubuntu 23.04 and later, Debian 12, Fedora) refuse a
+> system-wide `pip install` (`externally-managed-environment`) and have no `python`
+> command, only `python3`. Use a virtual environment and point your client at its Python:
+>
+> ```bash
+> cd server
+> python3 -m venv .venv
+> .venv/bin/pip install -r requirements.txt
+> ```
+>
+> If `python3 -m venv` says `ensurepip is not available`, install it first
+> (`sudo apt install python3-venv` on Ubuntu/Debian).
+> Then use `"command": "<path>/server/.venv/bin/python"` in the configs below.
+> Blender keeps add-ons installed from disk in `~/.config/blender/<version>/scripts/addons/`.
 
 ### 2. Install the Blender addon
 
