@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Blender MCP Pro",
     "author": "BlenderMCPPro",
-    "version": (1, 4, 0),
+    "version": (1, 4, 1),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > BM Pro",
     "description": "Professional MCP server for controlling Blender from AI assistants",
