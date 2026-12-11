@@ -15,6 +15,49 @@ def _sock(sockets, name):
     return (enabled or found)[0]
 
 
+def _scalar_kind(socket):
+    """Return 'INT', 'FLOAT', 'BOOL' or None for a node / interface socket.
+
+    Decided from the socket's own type, not from its index: node sockets carry
+    `type` ('INT', 'VALUE', 'BOOLEAN'); 4.x+ interface sockets carry
+    `socket_type` ('NodeSocketInt', ...); 3.x interface sockets carry
+    `bl_socket_idname`. Falls back to the Python type of the current default.
+    """
+    stype = getattr(socket, "type", None)
+    if stype in ("INT", "VALUE", "BOOLEAN"):
+        return {"INT": "INT", "VALUE": "FLOAT", "BOOLEAN": "BOOL"}[stype]
+    idname = getattr(socket, "socket_type", None) or getattr(socket, "bl_socket_idname", None) or ""
+    for prefix, kind in (("NodeSocketInt", "INT"), ("NodeSocketFloat", "FLOAT"), ("NodeSocketBool", "BOOL")):
+        if idname.startswith(prefix):
+            return kind
+    current = getattr(socket, "default_value", None)
+    if isinstance(current, bool):
+        return "BOOL"
+    if isinstance(current, int):
+        return "INT"
+    if isinstance(current, float):
+        return "FLOAT"
+    return None
+
+
+def _set_default(socket, value):
+    """Set socket.default_value, coercing scalars to the socket's type.
+
+    MCP/JSON clients often send whole numbers as floats (seed=3.0). Blender
+    5.2 rejects a float on an int socket ("expected an int type, not float"),
+    so ints get int(round(value)), floats get float(value), bools bool(value).
+    """
+    kind = _scalar_kind(socket)
+    if kind and isinstance(value, (int, float)):
+        if kind == "INT":
+            value = int(round(value))
+        elif kind == "FLOAT":
+            value = float(value)
+        elif kind == "BOOL":
+            value = bool(value)
+    socket.default_value = value
+
+
 def _set_modifier_input(modifier, identifier, value):
     """Set a Geometry Nodes modifier input value (Blender 4.x and 5.2+).
 
@@ -262,14 +305,8 @@ def set_gn_node_input(node_group_name, node_name, input_name, value):
     try:
         if isinstance(value, (list, tuple)):
             socket.default_value = type(socket.default_value)(value)
-        elif isinstance(value, bool):
-            socket.default_value = value
-        elif isinstance(value, float):
-            socket.default_value = value
-        elif isinstance(value, int):
-            socket.default_value = value
         else:
-            socket.default_value = value
+            _set_default(socket, value)
     except Exception as e:
         return {"status": "error", "message": f"Failed to set value: {str(e)}"}
 
@@ -316,7 +353,7 @@ def add_gn_group_input(node_group_name, input_name, input_type, default_value=No
             if isinstance(default_value, (list, tuple)):
                 new_input.default_value = type(new_input.default_value)(default_value)
             else:
-                new_input.default_value = default_value
+                _set_default(new_input, default_value)
         except Exception:
             pass
 
@@ -588,16 +625,16 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
         ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
         ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
         density_socket = ng.interface.new_socket(name="Density", in_out='INPUT', socket_type='NodeSocketFloat')
-        density_socket.default_value = density
+        _set_default(density_socket, density)
         seed_socket = ng.interface.new_socket(name="Seed", in_out='INPUT', socket_type='NodeSocketInt')
-        seed_socket.default_value = seed
+        _set_default(seed_socket, seed)
     except AttributeError:
         ng.inputs.new('NodeSocketGeometry', 'Geometry')
         ng.outputs.new('NodeSocketGeometry', 'Geometry')
         inp = ng.inputs.new('NodeSocketFloat', 'Density')
-        inp.default_value = density
+        _set_default(inp, density)
         inp = ng.inputs.new('NodeSocketInt', 'Seed')
-        inp.default_value = seed
+        _set_default(inp, seed)
 
     # Create nodes
     group_in = ng.nodes.new('NodeGroupInput')
@@ -629,8 +666,8 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
     random_val = ng.nodes.new('FunctionNodeRandomValue')
     random_val.location = (-200, -400)
     random_val.data_type = 'FLOAT'
-    _sock(random_val.inputs, 'Min').default_value = float(scale_min)
-    _sock(random_val.inputs, 'Max').default_value = float(scale_max)
+    _set_default(_sock(random_val.inputs, 'Min'), scale_min)
+    _set_default(_sock(random_val.inputs, 'Max'), scale_max)
 
     # Connect nodes (by socket name, enabled sockets only)
     ng.links.new(_sock(group_in.outputs, 'Geometry'), _sock(distribute.inputs, 'Mesh'))
@@ -697,16 +734,16 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
         ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
         ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
         count_socket = ng.interface.new_socket(name="Count", in_out='INPUT', socket_type='NodeSocketInt')
-        count_socket.default_value = count
+        _set_default(count_socket, count)
         scale_socket = ng.interface.new_socket(name="Scale", in_out='INPUT', socket_type='NodeSocketFloat')
-        scale_socket.default_value = scale
+        _set_default(scale_socket, scale)
     except AttributeError:
         ng.inputs.new('NodeSocketGeometry', 'Geometry')
         ng.outputs.new('NodeSocketGeometry', 'Geometry')
         inp = ng.inputs.new('NodeSocketInt', 'Count')
-        inp.default_value = count
+        _set_default(inp, count)
         inp = ng.inputs.new('NodeSocketFloat', 'Scale')
-        inp.default_value = scale
+        _set_default(inp, scale)
 
     # Create nodes
     group_in = ng.nodes.new('NodeGroupInput')
