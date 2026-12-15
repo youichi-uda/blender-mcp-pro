@@ -101,10 +101,13 @@ def _curve_groups(action):
     return [(None, action.fcurves)]
 
 
+_QUOTED = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""       # a name in a data path
+
+
 def _reads_place(target, whole_object):
     """Data-blocks a driver target depends on; custom properties of the data-block itself do not count."""
     path = "" if whole_object else target.data_path
-    if target.id is None or re.fullmatch(r"""\[(["']).*?\1\](\[\d+\])?""", path):
+    if target.id is None or re.fullmatch(rf"\[{_QUOTED}\](\[\d+\])?", path):
         return []
     found = [target.id]
     for i, character in enumerate(path):        # parent.location, objects["A"].location, ...
@@ -130,7 +133,8 @@ class _Motion:
     nothing to do with any of it are certain to stay in place.
     """
 
-    def __init__(self):
+    def __init__(self, objects):
+        """objects: the ones to apply. Only they and what is parented to them is looked at."""
         self._used = {}         # data-block -> (reason, how to apply by hand): read by a constraint or driver
         self._find_constraint_targets()
         self._find_driver_inputs()
@@ -141,8 +145,11 @@ class _Motion:
                     self._made_for.setdefault(slot.name_display, []).append((slot, action))
         self._bones = None      # names of bones that actions without a user move
         self._why = {}
+        objects = set(objects)
         for obj in bpy.data.objects:
-            why = self._moves(obj)
+            if obj not in objects and not any(parent in objects for parent in _parents(obj)):
+                continue
+            why = self._involved(obj)
             if not why:
                 continue
             self._why[obj] = why
@@ -178,8 +185,12 @@ class _Motion:
                                 self._used.setdefault(used, (f"a driver of '{block.name}' reads '{used.name}'",
                                                              f"remove that driver from '{block.name}', {_AGAIN}"))
 
-    def _moves(self, obj):
-        """(reason, how to apply by hand) if the transform of the object itself is involved."""
+    def of(self, obj):
+        """(reason, how to apply by hand), or None if the transforms can go into the mesh."""
+        return self._why.get(obj)
+
+    def _involved(self, obj):
+        """The reason for the object itself."""
         animation, clear = obj.animation_data, f"remove the animation of '{obj.name}', {_AGAIN}"
         if animation:
             if animation.action:
@@ -203,7 +214,9 @@ class _Motion:
             if not slot.users():
                 return (f"action '{action.name}' was made for '{obj.name}' and is not assigned now",
                         "delete that action if it is not needed, and call this again")
-        return None
+        if getattr(obj.data, "animation_data", None):
+            return f"the data of '{obj.name}' is animated", f"remove the animation of that data, {_AGAIN}"
+        return self._posed(obj) if obj.type == 'ARMATURE' else None
 
     def _loose_bones(self):
         if self._bones is None:
@@ -213,28 +226,26 @@ class _Motion:
                     if slot.users() if slot else _real_users(action):
                         continue
                     for curve in curves:
-                        bone = re.match(r'pose\.bones\["(.*?)"\]', curve.data_path)
+                        bone = re.match(rf"pose\.bones\[{_QUOTED}\]", curve.data_path)
                         if bone:
-                            self._bones.setdefault(bone[1], action.name)
+                            self._bones.setdefault(bpy.utils.unescape_identifier(bone[1][1:-1]), action.name)
         return self._bones
 
-    def of(self, obj):
-        """(reason, how to apply by hand), or None if the transforms can go into the mesh."""
-        if obj in self._why:
-            return self._why[obj]
-        if getattr(obj.data, "animation_data", None):
-            return f"the data of '{obj.name}' is animated", f"remove the animation of that data, {_AGAIN}"
-        if obj.type == 'ARMATURE':
-            if any(len(bone.constraints) for bone in obj.pose.bones):
-                return f"bones of '{obj.name}' have constraints", f"remove the bone constraints, {_AGAIN}"
-            if any(abs(a - b) > 1e-6 for bone in obj.pose.bones
-                   for x, y in zip(bone.matrix_basis, Matrix.Identity(4)) for a, b in zip(x, y)):
-                return (f"'{obj.name}' is posed",
-                        "clear the pose (Pose > Clear Transform > All) or apply it as rest pose, and call this again")
-            loose = next((bone.name for bone in obj.pose.bones if bone.name in self._loose_bones()), None)
-            if loose:
-                return (f"action '{self._loose_bones()[loose]}' moves a bone named '{loose}' and is not assigned now",
-                        "delete that action if it is not needed, and call this again")
+    def _posed(self, obj):
+        """The reason for the bones of an armature."""
+        if obj.pose is None:
+            return (f"Blender has not built the pose of '{obj.name}'",
+                    "link it to the current view layer and call this again")
+        if any(len(bone.constraints) for bone in obj.pose.bones):
+            return f"bones of '{obj.name}' have constraints", f"remove the bone constraints, {_AGAIN}"
+        if any(abs(a - b) > 1e-6 for bone in obj.pose.bones
+               for x, y in zip(bone.matrix_basis, Matrix.Identity(4)) for a, b in zip(x, y)):
+            return (f"'{obj.name}' is posed",
+                    "clear the pose (Pose > Clear Transform > All) or apply it as rest pose, and call this again")
+        loose = next((bone.name for bone in obj.pose.bones if bone.name in self._loose_bones()), None)
+        if loose:
+            return (f"action '{self._loose_bones()[loose]}' moves a bone named '{loose}' and is not assigned now",
+                    "delete that action if it is not needed, and call this again")
         return None
 
 
@@ -244,7 +255,7 @@ def _shape_modifiers(obj):
 
 
 def _shapes():
-    """{mesh object with such modifiers: numbers that describe its evaluated shape in the world}"""
+    """{mesh object with such modifiers: positions of its evaluated vertices in the world}"""
     found, graph = {}, None
     for obj in bpy.context.view_layer.objects:
         if obj.type != 'MESH' or not _shape_modifiers(obj):
@@ -253,8 +264,8 @@ def _shapes():
         evaluated = obj.evaluated_get(graph)
         points = np.empty(len(evaluated.data.vertices) * 3, np.float32)
         evaluated.data.vertices.foreach_get("co", points)
-        points = points.reshape(-1, 3) @ np.array(evaluated.matrix_world.to_3x3()).T + np.array(evaluated.matrix_world.translation)
-        found[obj] = (len(points), np.concatenate((points.min(0), points.max(0), points.mean(0))) if len(points) else np.zeros(9))
+        turn, place = np.array(evaluated.matrix_world.to_3x3(), np.float32), np.array(evaluated.matrix_world.translation, np.float32)
+        found[obj] = points.reshape(-1, 3) @ turn.T + place
     return found
 
 
@@ -301,7 +312,7 @@ class AppliedTransforms:
 
     def warnings(self):
         """What was left as it is, with the reason (at most ten messages), and shapes that changed."""
-        messages = [f"'{name}' keeps its {' and '.join(', '.join(kinds).rsplit(', ', 1))}, because {reason}. "
+        messages = [f"'{name}' keeps its {' and '.join(', '.join(kinds or ['transforms']).rsplit(', ', 1))}, because {reason}. "
                     f"The export still puts it in the right place. By hand: {how}" for name, (kinds, reason, how) in list(self.kept.items())[:10]]
         if len(self.kept) > 10:
             messages.append(f"{len(self.kept) - 10} more objects keep their transforms for reasons like these: "
@@ -375,7 +386,8 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
         else:
             levels.setdefault(len(_parents(obj)), []).append(obj)
 
-    motion = _Motion()
+    bpy.context.view_layer.update()     # a new armature has no pose before this
+    motion = _Motion(o for members in levels.values() for o in members)
     still = {o for members in levels.values() for o in members if not motion.of(o)}
 
     def check(obj):
@@ -394,11 +406,9 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 moving.add(obj)
                 check(obj)
 
-    if moving:
-        bpy.context.view_layer.update()
-    shapes = _shapes() if moving else {}
     holders = {}
     try:
+        shapes = _shapes() if moving else {}
         for _level, members in sorted(levels.items()):
             todo = [o for o in members if o in still and _has_transform(o, location, rotation, scale)]
             for obj in todo:    # first all copies: each one makes Blender rebuild its dependency graph
@@ -444,20 +454,23 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 for obj, world in kept:
                     if obj.type == 'MESH':
                         obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
+        if state.applied and shapes:
+            bpy.context.view_layer.update()
+            for obj, after in _shapes().items():
+                before = shapes.get(obj, after)
+                if before.shape != after.shape or np.abs(before - after).max(initial=0) > 1e-4 * max(1, np.abs(after).max(initial=0)):
+                    state.reshaped[obj.name] = _shape_modifiers(obj)
+    except TransformError:
+        state.rollback()
+        raise
     except Exception as e:
         state.rollback()
         raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip().rstrip('.')}.") from e
     for obj in (o for members in levels.values() for o in members if o not in still):
         kinds = [kind for i, kind in enumerate(("location", "rotation", "scale"))
                  if (location, rotation, scale)[i] and _has_transform(obj, *(i == n for n in range(3)))]
-        if kinds:
+        if kinds or any(abs(a - b) > 1e-6 for x, y in zip(obj.matrix_local, Matrix.Identity(4)) for a, b in zip(x, y)):
             state.kept[obj.name] = kinds, *motion.of(obj)
-    if state.applied and shapes:
-        bpy.context.view_layer.update()
-        for obj, (count, after) in _shapes().items():
-            before = shapes.get(obj, (count, after))
-            if before[0] != count or np.abs(before[1] - after).max() > 1e-4 * max(1, np.abs(after).max()):
-                state.reshaped[obj.name] = _shape_modifiers(obj)
     return state
 
 
