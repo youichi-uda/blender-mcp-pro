@@ -582,17 +582,17 @@ def is_export_triangulate(mod):
     return mod.type == 'TRIANGULATE' and re.fullmatch(r"Export_Triangulate(\.\d+)?", mod.name) is not None
 
 
-def _gltf_scope(objects, use_selection):
+def _gltf_scope(objects, use_selection, one_scene=False):
     """{object: [(scene, view layer)]} for the objects and everything else Blender's glTF exporter writes with them.
 
-    It also writes the contents of collection instances and all other scenes
-    (with use_selection: what is selected there). The exporter goes through
+    It also writes the contents of collection instances and, without one_scene,
+    all other scenes (with use_selection: what is selected there). The exporter goes through
     the scenes in order; Blender keeps the name of the active view layer when
     it switches, or takes the first one of the scene.
     """
     current, name = bpy.context.scene, bpy.context.view_layer.name
     scope = {obj: [(current, bpy.context.view_layer)] for obj in objects}
-    for scene in bpy.data.scenes:
+    for scene in bpy.data.scenes if not one_scene else ():
         layer = scene.view_layers.get(name) or scene.view_layers[0]
         name = layer.name
         if (scene, layer) == (current, bpy.context.view_layer):
@@ -975,7 +975,7 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
 
     bpy.context.view_layer.update()
     with _at_frame_0():
-        scope = _gltf_scope(objects, kwargs.get("use_selection", False))
+        scope = _gltf_scope(objects, kwargs.get("use_selection", False), kwargs.get("use_active_scene", False))
         export_apply, bake, warnings = modifier_plan(scope, apply_modifiers)
         modified = [o for o in scope if live_modifiers(o)]
         baked = set(bake)
