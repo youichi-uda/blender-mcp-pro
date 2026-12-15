@@ -9,6 +9,7 @@ import base64
 import contextlib
 import os
 import tempfile
+import time
 
 import bpy
 
@@ -101,6 +102,25 @@ def output_settings_kept(scene):
                 setattr(settings, name, value)
 
 
+def camera_markers(scene):
+    """[(marker, camera)]: markers on the timeline that switch the camera, also when one picture is rendered."""
+    return [(marker, marker.camera) for marker in scene.timeline_markers if marker.camera]
+
+
+@contextlib.contextmanager
+def own_camera(scene):
+    """Let the caller choose scene.camera for each picture; afterwards everything is as before."""
+    active, markers = scene.camera, camera_markers(scene)
+    try:
+        for marker, _camera in markers:
+            marker.camera = None
+        yield
+    finally:
+        for marker, camera in markers:
+            marker.camera = camera
+        scene.camera = active
+
+
 def set_samples(scene, samples, warnings):
     """Set the render samples of the current engine. Returns what it has now."""
     engine = scene.render.engine
@@ -168,11 +188,12 @@ class Frame:
 def render_still(scene, path, format):
     """Render one picture. Returns the path of the file Blender wrote."""
     places = [path, path + EXTENSIONS.get(format, ""), path + ".tif"]
-    before = {place: os.stat(place).st_mtime_ns for place in places if os.path.isfile(place)}
+    before = {place: os.stat(place).st_mtime for place in places if os.path.isfile(place)}
     set_file_format(scene, format)
     scene.render.filepath = path
     result = bpy.ops.render.render(write_still=True)
-    written = [p for p in places if os.path.isfile(p) and os.stat(p).st_mtime_ns != before.get(p)]
+    # Some drives count time in steps of 2 s
+    written = [p for p in places if os.path.isfile(p) and (os.stat(p).st_mtime != before.get(p) or time.time() - os.stat(p).st_mtime < 3)]
     if result != {"FINISHED"} or not written:
         raise RuntimeError(f"Render did not complete successfully: there is no new file at {path}")
     return written[0]

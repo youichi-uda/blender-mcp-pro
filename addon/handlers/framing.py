@@ -4,18 +4,18 @@ import bpy
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
-_NO_SIZE = {'EMPTY', 'LIGHT', 'CAMERA', 'SPEAKER', 'LIGHT_PROBE', 'ARMATURE'}
+from . import checks
 
 
 def world_corners(obj):
-    """Bounding box corners in world space. An object without geometry (empty, armature) counts its children."""
+    """Bounding box corners in world space. An empty or armature stands for its children."""
     bpy.context.view_layer.update()
-    for members in ([obj], obj.children_recursive):
-        corners = [o.matrix_world @ Vector(corner) for o in members
-                   if o.type not in _NO_SIZE and any(o.dimensions) for corner in o.bound_box]
-        if corners:
-            return corners
-    raise ValueError(f"Object '{obj.name}' has no geometry, and neither have its children.")
+    corners = [] if obj.type == 'ARMATURE' else checks.world_corners(obj)
+    if not corners:
+        corners = [corner for child in obj.children_recursive for corner in checks.world_corners(child)]
+    if not corners:
+        raise ValueError(f"Object '{obj.name}' has no geometry, and neither have its children.")
+    return corners
 
 
 def center_and_size(corners):

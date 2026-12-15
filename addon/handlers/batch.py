@@ -66,18 +66,14 @@ def batch_render(camera_names, output_dir, format="PNG", resolution_x=1920, reso
 
     os.makedirs(folder, exist_ok=True)
     rendered = []
-    active = scene.camera
-    with render.output_settings_kept(scene):
+    with render.output_settings_kept(scene), render.own_camera(scene):
         frame.apply(scene)
-        try:
-            for camera, name in _file_names(cameras).items():
-                scene.camera = camera
-                try:
-                    rendered.append(render.render_still(scene, os.path.join(folder, name + render.EXTENSIONS[format]), format))
-                except RuntimeError as e:
-                    errors.append(f"{camera.name}: {str(e).strip()}")
-        finally:
-            scene.camera = active
+        for camera, name in _file_names(cameras).items():
+            scene.camera = camera
+            try:
+                rendered.append(render.render_still(scene, os.path.join(folder, name + render.EXTENSIONS[format]), format))
+            except RuntimeError as e:
+                errors.append(f"{camera.name}: {str(e).strip()}")
 
     reply = {
         "status": "success" if rendered else "error",
@@ -150,7 +146,7 @@ def render_turntable(object_name, frames=36, output_dir="//turntable/", format="
                 return False
         return True
 
-    with render.output_settings_kept(scene):
+    with render.output_settings_kept(scene), render.own_camera(scene):
         try:
             scene.collection.objects.link(camera)
             scene.camera = camera
@@ -172,7 +168,6 @@ def render_turntable(object_name, frames=36, output_dir="//turntable/", format="
                 path = os.path.join(folder, f"frame_{i:04d}{render.EXTENSIONS[format]}")
                 rendered.append(render.render_still(scene, path, format))
         finally:
-            scene.camera = active
             bpy.data.objects.remove(camera, do_unlink=True)
             bpy.data.cameras.remove(data)
 

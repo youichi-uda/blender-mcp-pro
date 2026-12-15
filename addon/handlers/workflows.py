@@ -298,6 +298,10 @@ def setup_studio_render(
     if subject_name is not None and not 1 <= max_dim <= 4:
         warnings.append(f"The lights have the energy for a subject of about 2 m, and this one is {max_dim:.3g} m. For the same brightness "
                         f"multiply the energy of the three lights by {(max_dim / 2) ** 2:.3g}.")
+    markers = [str(marker.frame) for marker, _camera in render.camera_markers(scene)]
+    if markers:
+        warnings.append(f"Timeline markers (frame {', '.join(markers[:10])}) switch to other cameras. Remove their cameras to render "
+                        "with the studio camera.")
     created_objects = []
 
     # --- Create lights ---

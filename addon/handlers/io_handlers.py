@@ -3,6 +3,8 @@ Blender addon handler for import/export operations.
 """
 
 import os
+import time
+
 import bpy
 
 from . import checks, export_utils
@@ -271,7 +273,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
             options = old_options if operator in _OLD_EXPORTERS else options
             _operator(operator)(filepath=path, **({selected_only: True} if by_name else {}), **options)
     after = _stamp(path)
-    if after is None or after == before:
+    if after is None or after == before and time.time() - after[0] / 1e9 > 3:    # some drives count time in steps of 2 s
         raise RuntimeError(f"Blender wrote no file at {path}")
 
     reply["warnings"] += _left_out_warnings(left_out)
