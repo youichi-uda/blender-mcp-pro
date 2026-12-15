@@ -8,11 +8,15 @@ directly into Blender scenes.
 import bpy
 import json
 import os
+import re
+import shutil
 import tempfile
 import urllib.request
 import urllib.parse
 import urllib.error
 import zipfile
+
+from . import checks
 
 
 # ---------------------------------------------------------------------------
@@ -47,16 +51,79 @@ def _fetch_json(url, headers=None, method="GET", data=None, timeout=_DEFAULT_TIM
 
 
 def _download_file(url, dest_path, timeout=_DEFAULT_TIMEOUT):
-    """Download a file from *url* to *dest_path*. Returns True on success."""
+    """Download *url* to *dest_path*. Raises ValueError and leaves no file when it fails."""
     try:
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "BlenderMCPPro/1.0")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            with open(dest_path, "wb") as fh:
-                fh.write(resp.read())
-        return True
+            data = resp.read()
+        if not data:
+            raise ValueError("the answer was empty")
+        with open(dest_path, "wb") as fh:
+            fh.write(data)
+    except Exception as exc:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        raise ValueError(f"{os.path.basename(urllib.parse.urlsplit(url).path)}: {exc}") from exc
+
+
+def _load_image(url, prefix, extension):
+    """Download an image into the temporary folder and load it. The file stays: the image refers to it."""
+    handle, path = tempfile.mkstemp(suffix=extension, prefix=prefix)
+    os.close(handle)
+    _download_file(url, path, timeout=120)
+    image = bpy.data.images.load(path)
+    if image.size[0] == 0:
+        bpy.data.images.remove(image)
+        os.remove(path)
+        raise ValueError(f"{os.path.basename(urllib.parse.urlsplit(url).path)}: the answer is not an image")
+    return image
+
+
+def _temp_note(images):
+    return (f"The image files are in the temporary folder: {', '.join(i.filepath for i in images)}. "
+            "Pack them into the .blend file or move them, or they can be lost when the folder is cleaned.")
+
+
+_IMPORT_DATA = ("objects", "meshes", "materials", "images", "node_groups", "armatures", "actions", "collections",
+                "cameras", "lights", "curves", "textures")
+
+
+def _import_gltf(path):
+    """Import a .gltf/.glb and return the names of the new objects; a failed import leaves nothing behind."""
+    before = {name: set(getattr(bpy.data, name)) for name in _IMPORT_DATA}
+    view_layer = bpy.context.view_layer
+    active = view_layer.objects.active
+    selected = [o for o in view_layer.objects if o.select_get()]
+    mode = active.mode if active else 'OBJECT'
+
+    def restore():
+        for o in view_layer.objects:
+            o.select_set(o in selected)
+        view_layer.objects.active = active
+        if mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode=mode)
+
+    if mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    try:
+        bpy.ops.import_scene.gltf(filepath=path)
+        new_objects = sorted(o.name for o in set(bpy.data.objects) - before["objects"])
+        if not new_objects:
+            raise ValueError("the file holds no objects")
     except Exception:
-        return False
+        for name, known in before.items():
+            for item in set(getattr(bpy.data, name)) - known:
+                getattr(bpy.data, name).remove(item)
+        restore()
+        raise
+    # The downloaded files are deleted afterwards
+    for image in set(bpy.data.images) - before["images"]:
+        if image.packed_file is None and image.source == 'FILE':
+            image.pack()
+    if mode != 'OBJECT':
+        restore()
+    return new_objects
 
 
 # ---------------------------------------------------------------------------
@@ -64,8 +131,44 @@ def _download_file(url, dest_path, timeout=_DEFAULT_TIMEOUT):
 # ---------------------------------------------------------------------------
 
 def get_polyhaven_status():
-    """Return availability status for Poly Haven."""
+    """Ask the Poly Haven API whether it answers."""
+    result = _fetch_json("https://api.polyhaven.com/types", timeout=10)
+    if isinstance(result, dict) and "error" in result:
+        return {"available": False, "service": "Poly Haven", "reason": result["error"]}
     return {"available": True, "service": "Poly Haven"}
+
+
+_ASSET_TYPES = ("hdris", "textures", "models")
+
+
+def _asset_type(value, *more):
+    if value not in _ASSET_TYPES + more:
+        raise ValueError(f"asset_type must be one of {', '.join(_ASSET_TYPES + more)}, got {value!r}.")
+    return value
+
+
+def _pick_file(section, resolution, formats):
+    """Choose a file from a section of the API's answer: (url entry, format, resolution) or (None, None, None).
+
+    The API nests files as section[resolution][format]. Without the resolution that was asked for, the nearest one.
+    """
+    found = {}
+    for outer, inner in (section.items() if isinstance(section, dict) else ()):
+        for key, entry in (inner.items() if isinstance(inner, dict) else ()):
+            if isinstance(entry, dict) and entry.get("url"):
+                res, fmt = (outer, key) if re.fullmatch(r"\d+k", outer) else (key, outer)
+                if re.fullmatch(r"\d+k", res) and fmt in formats:
+                    found[(int(res[:-1]), fmt)] = entry
+    if not found:
+        return None, None, None
+    asked = int(resolution[:-1])
+    size = min((r for r, _f in found), key=lambda r: (abs(r - asked), r))
+    fmt = next(f for f in formats if (size, f) in found)
+    return found[(size, fmt)], fmt, f"{size}k"
+
+
+def _resolution_note(asked, got, what):
+    return None if asked == got else f"{what} is not available in {asked}; {got} was used."
 
 
 def get_polyhaven_categories(asset_type):
@@ -76,7 +179,7 @@ def get_polyhaven_categories(asset_type):
     asset_type : str
         One of ``"hdris"``, ``"textures"``, ``"models"``.
     """
-    url = f"https://api.polyhaven.com/categories/{asset_type}"
+    url = f"https://api.polyhaven.com/categories/{_asset_type(asset_type)}"
     result = _fetch_json(url)
     if isinstance(result, dict) and "error" in result:
         return result
@@ -95,24 +198,28 @@ def search_polyhaven_assets(query=None, asset_type="all", categories=None):
         Substring to match against asset names.
     asset_type : str
         Asset type filter (``"hdris"``, ``"textures"``, ``"models"``, or ``"all"``).
-    categories : str or None
-        Comma-separated category names to filter by.
+    categories : list, str or None
+        Category names (a list, or comma-separated) to filter by: any of them.
 
     Returns
     -------
     list[dict]
-        Up to 20 results with keys ``id``, ``name``, ``type``, ``categories``.
+        Up to 20 results with keys ``id``, ``name``, ``type`` (the number of the API: 0 HDRI,
+        1 texture, 2 model), ``asset_type``, ``categories``.
     """
+    _asset_type(asset_type, "all")
+    if isinstance(categories, str):
+        categories = categories.split(",")
+    category_set = {checks.text("category", c).strip().lower() for c in categories or []}
     url = f"https://api.polyhaven.com/assets?t={asset_type}"
     result = _fetch_json(url)
     if isinstance(result, dict) and "error" in result:
         return result
 
-    assets = []
-    category_set = None
-    if categories:
-        category_set = {c.strip().lower() for c in categories.split(",")}
+    if not isinstance(result, dict):
+        return {"error": "Poly Haven sent an answer that is not a list of assets"}
 
+    assets = []
     for asset_id, info in result.items():
         name = info.get("name", asset_id)
 
@@ -131,6 +238,7 @@ def search_polyhaven_assets(query=None, asset_type="all", categories=None):
             "id": asset_id,
             "name": name,
             "type": info.get("type", asset_type),
+            "asset_type": dict(enumerate(_ASSET_TYPES)).get(info.get("type"), asset_type),
             "categories": asset_cats,
         })
 
@@ -157,10 +265,16 @@ def download_polyhaven_asset(asset_id, asset_type, resolution="1k"):
     dict
         Confirmation with details of what was added or an error message.
     """
-    files_url = f"https://api.polyhaven.com/files/{asset_id}"
+    _asset_type(asset_type)
+    checks.text("asset_id", asset_id)
+    if not isinstance(resolution, str) or not re.fullmatch(r"[1-9]\d*k", resolution):
+        raise ValueError(f"resolution must be like '1k', '2k' or '4k', got {resolution!r}.")
+    files_url = f"https://api.polyhaven.com/files/{urllib.parse.quote(asset_id, safe='')}"
     files_data = _fetch_json(files_url)
     if isinstance(files_data, dict) and "error" in files_data:
         return files_data
+    if not isinstance(files_data, dict):
+        return {"error": f"Poly Haven sent an answer without files for '{asset_id}'"}
 
     try:
         if asset_type == "hdris":
@@ -177,31 +291,20 @@ def download_polyhaven_asset(asset_id, asset_type, resolution="1k"):
 
 def _import_polyhaven_hdri(asset_id, files_data, resolution):
     """Download an HDRI and set it as the world environment texture."""
-    hdri_formats = files_data.get("hdri", {})
-    # Prefer EXR, fall back to HDR
-    fmt = "exr" if "exr" in hdri_formats else next(iter(hdri_formats), None)
-    if fmt is None:
-        return {"error": "No HDRI file formats available."}
+    entry, fmt, got = _pick_file(files_data.get("hdri"), resolution, ("exr", "hdr"))
+    if entry is None:
+        return {"error": f"'{asset_id}' has no HDRI files."}
+    try:
+        img = _load_image(entry["url"], f"ph_{asset_id}_", "." + fmt)
+    except ValueError as exc:
+        return {"error": f"Failed to download HDRI file: {exc}"}
 
-    res_data = hdri_formats[fmt].get(resolution) or hdri_formats[fmt].get(
-        next(iter(hdri_formats[fmt]))
-    )
-    download_url = res_data.get("url")
-    if not download_url:
-        return {"error": "Could not determine HDRI download URL."}
-
-    ext = ".exr" if fmt == "exr" else ".hdr"
-    tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False, prefix=f"ph_{asset_id}_")
-    tmp.close()
-
-    if not _download_file(download_url, tmp.name, timeout=120):
-        return {"error": "Failed to download HDRI file."}
-
-    img = bpy.data.images.load(tmp.name)
-    world = bpy.data.worlds.get("World")
-    if world is None:
+    # A world that was made by hand, or that another scene uses, stays as it is.
+    scene = bpy.context.scene
+    world = scene.world
+    if world is None or world.users > 1 + world.use_fake_user or (world.node_tree and len(world.node_tree.nodes) > 2):
         world = bpy.data.worlds.new("World")
-    bpy.context.scene.world = world
+        scene.world = world
     world.use_nodes = True
     tree = world.node_tree
     tree.nodes.clear()
@@ -213,13 +316,15 @@ def _import_polyhaven_hdri(asset_id, files_data, resolution):
     tree.links.new(env_node.outputs["Color"], bg_node.inputs["Color"])
     tree.links.new(bg_node.outputs["Background"], output_node.inputs["Surface"])
 
-    return {
+    return checks.with_warnings({
         "success": True,
         "asset_id": asset_id,
         "type": "hdri",
-        "resolution": resolution,
+        "resolution": got,
+        "world": world.name,
+        "image": img.name,
         "message": f"HDRI '{asset_id}' set as world environment.",
-    }
+    }, [_resolution_note(resolution, got, f"'{asset_id}'"), _temp_note([img])])
 
 
 def _import_polyhaven_texture(asset_id, files_data, resolution):
@@ -228,31 +333,22 @@ def _import_polyhaven_texture(asset_id, files_data, resolution):
     nor_section = files_data.get("nor_gl") or files_data.get("Normal", {})
     rough_section = files_data.get("Rough") or files_data.get("rough", {})
 
-    def _get_url(section, res):
-        for fmt in ("jpg", "png", "exr"):
-            entry = section.get(fmt, {}).get(res)
-            if entry and "url" in entry:
-                return entry["url"], fmt
-        # Fall back to first available resolution / format
-        for fmt in section:
-            for r in section[fmt]:
-                entry = section[fmt][r]
-                if isinstance(entry, dict) and "url" in entry:
-                    return entry["url"], fmt
-        return None, None
-
-    downloaded = {}
+    downloaded, used, warnings = {}, {}, []
     for map_name, section in [("diffuse", tex_section), ("normal", nor_section), ("roughness", rough_section)]:
-        url, fmt = _get_url(section, resolution)
-        if url:
-            ext = f".{fmt}" if fmt else ".png"
-            tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False, prefix=f"ph_{asset_id}_{map_name}_")
-            tmp.close()
-            if _download_file(url, tmp.name, timeout=120):
-                downloaded[map_name] = tmp.name
+        entry, fmt, got = _pick_file(section, resolution, ("jpg", "png", "exr"))
+        if entry is None:
+            warnings.append(f"'{asset_id}' has no {map_name} map.")
+            continue
+        try:
+            downloaded[map_name] = _load_image(entry["url"], f"ph_{asset_id}_{map_name}_", "." + fmt)
+        except ValueError as exc:
+            warnings.append(f"The {map_name} map could not be downloaded: {exc}")
+            continue
+        used[map_name] = got
+        warnings.append(_resolution_note(resolution, got, f"The {map_name} map"))
 
     if not downloaded:
-        return {"error": "No texture maps could be downloaded."}
+        return {"error": f"No texture maps could be downloaded. {' '.join(w for w in warnings if w)}"}
 
     mat = bpy.data.materials.new(name=f"PH_{asset_id}")
     mat.use_nodes = True
@@ -267,63 +363,68 @@ def _import_polyhaven_texture(asset_id, files_data, resolution):
 
     if "diffuse" in downloaded:
         tex_node = nodes.new(type="ShaderNodeTexImage")
-        tex_node.image = bpy.data.images.load(downloaded["diffuse"])
+        tex_node.image = downloaded["diffuse"]
         links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
 
     if "roughness" in downloaded:
         rough_node = nodes.new(type="ShaderNodeTexImage")
-        rough_node.image = bpy.data.images.load(downloaded["roughness"])
+        rough_node.image = downloaded["roughness"]
         rough_node.image.colorspace_settings.name = "Non-Color"
         links.new(rough_node.outputs["Color"], bsdf.inputs["Roughness"])
 
     if "normal" in downloaded:
         nor_img_node = nodes.new(type="ShaderNodeTexImage")
-        nor_img_node.image = bpy.data.images.load(downloaded["normal"])
+        nor_img_node.image = downloaded["normal"]
         nor_img_node.image.colorspace_settings.name = "Non-Color"
         nor_map_node = nodes.new(type="ShaderNodeNormalMap")
         links.new(nor_img_node.outputs["Color"], nor_map_node.inputs["Color"])
         links.new(nor_map_node.outputs["Normal"], bsdf.inputs["Normal"])
 
-    return {
+    warnings.append(_temp_note(downloaded.values()))
+    return checks.with_warnings({
         "success": True,
         "asset_id": asset_id,
         "type": "texture",
-        "resolution": resolution,
+        "resolution": next(iter(used.values())),
         "material_name": mat.name,
         "maps_downloaded": list(downloaded.keys()),
         "message": f"Material '{mat.name}' created with maps: {', '.join(downloaded.keys())}.",
-    }
+    }, warnings)
 
 
 def _import_polyhaven_model(asset_id, files_data, resolution):
     """Download a GLTF model and import it into the scene."""
-    gltf_data = files_data.get("gltf", {})
-    res_entry = gltf_data.get(resolution) or gltf_data.get(next(iter(gltf_data), ""), {})
-    download_url = None
-    if isinstance(res_entry, dict):
-        download_url = res_entry.get("url")
-    if not download_url:
-        return {"error": "Could not find a GLTF download URL for this model."}
+    entry, _fmt, got = _pick_file(files_data.get("gltf"), resolution, ("gltf", "glb"))
+    if entry is None:
+        return {"error": f"'{asset_id}' has no GLTF files."}
 
-    tmp = tempfile.NamedTemporaryFile(suffix=".glb", delete=False, prefix=f"ph_{asset_id}_")
-    tmp.close()
+    # A .gltf comes with the files it refers to (mesh data, textures) under "include".
+    files = {os.path.basename(urllib.parse.urlsplit(entry["url"]).path) or "model.glb": entry["url"]}
+    main = next(iter(files))
+    files.update({name: part.get("url") for name, part in (entry.get("include") or {}).items()})
+    tmp_dir = tempfile.mkdtemp(prefix="ph_model_")
+    try:
+        for name, url in files.items():
+            path = os.path.realpath(os.path.join(tmp_dir, name))
+            if os.path.commonpath([path, os.path.realpath(tmp_dir)]) != os.path.realpath(tmp_dir):
+                return {"error": f"The model names a file outside its folder: {name}"}
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                _download_file(url, path, timeout=180)
+            except ValueError as exc:
+                return {"error": f"Failed to download model file: {exc}"}
+        new_objects = _import_gltf(os.path.join(tmp_dir, main))
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    if not _download_file(download_url, tmp.name, timeout=180):
-        return {"error": "Failed to download model file."}
-
-    before = set(o.name for o in bpy.data.objects)
-    bpy.ops.import_scene.gltf(filepath=tmp.name)
-    after = set(o.name for o in bpy.data.objects)
-    new_objects = sorted(after - before)
-
-    return {
+    return checks.with_warnings({
         "success": True,
         "asset_id": asset_id,
         "type": "model",
-        "resolution": resolution,
+        "resolution": got,
         "imported_objects": new_objects,
         "message": f"Model '{asset_id}' imported. Objects: {', '.join(new_objects)}.",
-    }
+    }, [_resolution_note(resolution, got, f"'{asset_id}'")])
 
 
 # ---------------------------------------------------------------------------
@@ -331,12 +432,24 @@ def _import_polyhaven_model(asset_id, files_data, resolution):
 # ---------------------------------------------------------------------------
 
 def get_sketchfab_status():
-    """Return availability status for Sketchfab."""
-    return {
+    """Tell whether an API key is set and, if so, whether Sketchfab accepts it."""
+    api_key = os.environ.get("SKETCHFAB_API_KEY", "")
+    result = {
         "available": True,
         "service": "Sketchfab",
         "note": "Requires SKETCHFAB_API_KEY env var",
+        "api_key_set": bool(api_key),
     }
+    if not api_key:
+        return checks.with_warnings(result, [f"{_NO_KEY} Searching works without it, downloading does not."])
+    answer = _fetch_json("https://api.sketchfab.com/v3/me", headers={"Authorization": f"Token {api_key}"}, timeout=10)
+    if isinstance(answer, dict) and "error" in answer:
+        result["available"] = False
+        result["reason"] = answer["error"]
+    return result
+
+
+_NO_KEY = "SKETCHFAB_API_KEY is not set in the environment that Blender was started in."
 
 
 def search_sketchfab_models(query, categories=None, count=10, downloadable=True):
@@ -349,7 +462,7 @@ def search_sketchfab_models(query, categories=None, count=10, downloadable=True)
     categories : str or None
         Comma-separated category slugs.
     count : int
-        Maximum number of results (default 10).
+        Maximum number of results (default 10). Sketchfab sends 24 at most.
     downloadable : bool
         If True, only return downloadable models.
 
@@ -359,6 +472,7 @@ def search_sketchfab_models(query, categories=None, count=10, downloadable=True)
         Results with keys ``uid``, ``name``, ``description``, ``thumbnail_url``,
         ``vertex_count``, ``face_count``.
     """
+    count = checks.number("count", count, low=1, integer=True)
     api_key = os.environ.get("SKETCHFAB_API_KEY", "")
     params = {
         "type": "models",
@@ -378,8 +492,11 @@ def search_sketchfab_models(query, categories=None, count=10, downloadable=True)
     if isinstance(result, dict) and "error" in result:
         return result
 
+    if not isinstance(result, dict):
+        return {"error": "Sketchfab sent an answer that is not a list of models"}
+
     models = []
-    for item in result.get("results", []):
+    for item in result.get("results", [])[:count]:
         thumbnail_url = ""
         thumbs = item.get("thumbnails", {}).get("images", [])
         if thumbs:
@@ -410,56 +527,65 @@ def download_sketchfab_model(model_uid):
     dict
         Imported object names or an error message.
     """
+    checks.text("model_uid", model_uid)
     api_key = os.environ.get("SKETCHFAB_API_KEY", "")
     if not api_key:
-        return {"error": "SKETCHFAB_API_KEY environment variable is not set."}
+        return {"error": _NO_KEY}
 
     headers = {"Authorization": f"Token {api_key}"}
 
     # Request download URL
-    download_api_url = f"https://api.sketchfab.com/v3/models/{model_uid}/download"
+    download_api_url = f"https://api.sketchfab.com/v3/models/{urllib.parse.quote(model_uid, safe='')}/download"
     result = _fetch_json(download_api_url, headers=headers)
     if isinstance(result, dict) and "error" in result:
         return result
 
     # Prefer GLTF format
-    gltf_info = result.get("gltf", result.get("glb"))
-    if not gltf_info or "url" not in gltf_info:
+    gltf_info = (result.get("gltf") or result.get("glb")) if isinstance(result, dict) else None
+    if not gltf_info or not gltf_info.get("url"):
         return {"error": "No downloadable GLTF/GLB format available for this model."}
 
     download_url = gltf_info["url"]
 
-    tmp_dir = tempfile.mkdtemp(prefix=f"sf_{model_uid}_")
-    archive_path = os.path.join(tmp_dir, "model.zip")
-
-    if not _download_file(download_url, archive_path, timeout=180):
-        return {"error": "Failed to download Sketchfab model archive."}
-
-    # Extract archive
+    tmp_dir = tempfile.mkdtemp(prefix="sf_model_")
     try:
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extractall(tmp_dir)
-    except zipfile.BadZipFile:
-        # Might be a raw GLB file instead of a zip
-        os.rename(archive_path, os.path.join(tmp_dir, "model.glb"))
+        archive_path = os.path.join(tmp_dir, "model.zip")
+        try:
+            _download_file(download_url, archive_path, timeout=180)
+        except ValueError as exc:
+            return {"error": f"Failed to download Sketchfab model archive: {exc}"}
 
-    # Find the GLTF/GLB file
-    import_path = None
-    for root, _dirs, files in os.walk(tmp_dir):
-        for fname in files:
-            if fname.lower().endswith((".gltf", ".glb")):
-                import_path = os.path.join(root, fname)
+        # Extract archive; it might be a raw GLB file instead of a zip
+        with open(archive_path, "rb") as fh:
+            is_glb = fh.read(4) == b"glTF"
+        if is_glb:
+            os.rename(archive_path, os.path.join(tmp_dir, "model.glb"))
+        else:
+            try:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    zf.extractall(tmp_dir)
+            except zipfile.BadZipFile as exc:
+                return {"error": f"The downloaded archive is damaged: {exc}"}
+
+        # Find the GLTF/GLB file
+        import_path = None
+        for root, _dirs, files in os.walk(tmp_dir):
+            for fname in files:
+                if fname.lower().endswith((".gltf", ".glb")):
+                    import_path = os.path.join(root, fname)
+                    break
+            if import_path:
                 break
-        if import_path:
-            break
 
-    if not import_path:
-        return {"error": "Could not find a GLTF/GLB file in the downloaded archive."}
+        if not import_path:
+            return {"error": "Could not find a GLTF/GLB file in the downloaded archive."}
 
-    before = set(o.name for o in bpy.data.objects)
-    bpy.ops.import_scene.gltf(filepath=import_path)
-    after = set(o.name for o in bpy.data.objects)
-    new_objects = sorted(after - before)
+        try:
+            new_objects = _import_gltf(import_path)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"Failed to import the model: {exc}"}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return {
         "success": True,

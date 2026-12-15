@@ -1,8 +1,61 @@
 """Handler for UV unwrapping and texture bake operations."""
 
-import bpy
+import contextlib
 import os
 from math import radians
+
+import bpy
+
+from . import checks
+
+
+@contextlib.contextmanager
+def _alone(obj):
+    """Object Mode with obj as the only selected, active, visible object; afterwards everything as before."""
+    view_layer = bpy.context.view_layer
+    view_layer.update()
+    if obj.name not in view_layer.objects:
+        raise ValueError(f"Object '{obj.name}' is not in the current view layer (excluded collection or another scene).")
+    active = view_layer.objects.active
+    selected = [o for o in view_layer.objects if o.select_get()]
+    old_mode = active.mode if active else 'OBJECT'
+    if old_mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    hidden = obj.hide_get()
+    for o in selected:
+        o.select_set(False)
+    if hidden:
+        obj.hide_set(False)
+    obj.select_set(True)
+    view_layer.objects.active = obj
+    try:
+        if not obj.visible_get():
+            raise ValueError(f"Object '{obj.name}' is hidden in the viewport; operators cannot work on it.")
+        yield
+    finally:
+        if obj.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        obj.select_set(False)
+        if hidden:
+            obj.hide_set(True)
+        for o in selected:
+            o.select_set(True)
+        view_layer.objects.active = active
+        if old_mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode=old_mode)
+
+
+def _limited(label, value, low, high, warnings):
+    """Keep a number inside the range that the operator takes."""
+    kept = min(max(checks.number(label, value), low), high)
+    warnings.append(checks.differs(label, value, kept))
+    return kept
+
+
+def _get(items, prop, size=1, kind=float):
+    values = [kind()] * (len(items) * size)
+    items.foreach_get(prop, values)
+    return values
 
 
 def unwrap_uv(object_name, method="SMART_PROJECT", angle_limit=66.0, island_margin=0.02, correct_aspect=True):
@@ -13,7 +66,8 @@ def unwrap_uv(object_name, method="SMART_PROJECT", angle_limit=66.0, island_marg
         method: Unwrap method - SMART_PROJECT, ANGLE_BASED, CONFORMAL,
                 LIGHTMAP_PACK, CUBE_PROJECT, CYLINDER_PROJECT, SPHERE_PROJECT.
         angle_limit: Angle limit in degrees for SMART_PROJECT.
-        island_margin: Margin between UV islands.
+        island_margin: Margin between UV islands (not for CUBE/CYLINDER/SPHERE_PROJECT).
+                ANGLE_BASED and CONFORMAL use Blender's own 0.001 when it is left at 0.02.
         correct_aspect: Whether to correct aspect ratio (SMART_PROJECT).
 
     Returns:
@@ -33,39 +87,85 @@ def unwrap_uv(object_name, method="SMART_PROJECT", angle_limit=66.0, island_marg
     if method not in valid_methods:
         return {"status": "error", "message": f"Invalid method '{method}'. Must be one of {valid_methods}"}
 
-    bpy.ops.object.select_all(action='DESELECT')
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
-
-    bpy.ops.object.mode_set(mode='EDIT')
-    bpy.ops.mesh.select_all(action='SELECT')
-
-    try:
-        if method == "SMART_PROJECT":
-            bpy.ops.uv.smart_project(
-                angle_limit=radians(angle_limit),
-                island_margin=island_margin,
-                correct_aspect=correct_aspect
-            )
-        elif method == "ANGLE_BASED":
-            bpy.ops.uv.unwrap(method='ANGLE_BASED')
-        elif method == "CONFORMAL":
-            bpy.ops.uv.unwrap(method='CONFORMAL')
-        elif method == "LIGHTMAP_PACK":
-            bpy.ops.uv.lightmap_pack(PREF_MARGIN_DIV=island_margin)
-        elif method == "CUBE_PROJECT":
-            bpy.ops.uv.cube_project()
-        elif method == "CYLINDER_PROJECT":
-            bpy.ops.uv.cylinder_project()
-        elif method == "SPHERE_PROJECT":
-            bpy.ops.uv.sphere_project()
-    except Exception as e:
-        bpy.ops.object.mode_set(mode='OBJECT')
-        return {"status": "error", "message": f"Unwrap failed: {str(e)}"}
-
-    bpy.ops.object.mode_set(mode='OBJECT')
-
     warnings = []
+    margin = _limited("island_margin", island_margin, 0.001 if method == "LIGHTMAP_PACK" else 0.0, 1.0, warnings)
+    angle = _limited("angle_limit", angle_limit, 0.0, 90.0, warnings)
+    if method != "SMART_PROJECT" and not checks.same(angle_limit, 66.0):
+        warnings.append(f"angle_limit has no effect with {method}.")
+    if method in ("CUBE_PROJECT", "CYLINDER_PROJECT", "SPHERE_PROJECT") and not checks.same(island_margin, 0.02):
+        warnings.append(f"island_margin has no effect with {method}.")
+
+    by_seams = method in ("ANGLE_BASED", "CONFORMAL")
+    unsolved = []
+    with _alone(obj):
+        mesh = obj.data
+        if not mesh.polygons:
+            return {"status": "error", "message": f"Object '{object_name}' has no faces to unwrap"}
+        new_layer = None if mesh.uv_layers else mesh.uv_layers.new(name="UVMap")
+        if not mesh.uv_layers.active:
+            return {"status": "error", "message": f"Object '{object_name}' cannot have a UV map"}
+        before = _get(mesh.uv_layers.active.data, "uv", 2)
+        selection = [(items, _get(items, "select", 1, bool)) for items in (mesh.vertices, mesh.edges, mesh.polygons)]
+        if by_seams:
+            # A face that cannot be solved then ends as a point and can be told from the others.
+            mesh.uv_layers.active.data.foreach_set("uv", [0.0] * len(before))
+
+        failed = None
+        try:
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            if method == "SMART_PROJECT":
+                done = bpy.ops.uv.smart_project(
+                    angle_limit=radians(angle),
+                    island_margin=margin,
+                    correct_aspect=correct_aspect
+                )
+            elif by_seams:
+                # Always pass a margin: without one Blender takes that of the last unwrap of any kind.
+                done = bpy.ops.uv.unwrap(method=method, margin=0.001 if checks.same(island_margin, 0.02) else margin)
+            elif method == "LIGHTMAP_PACK":
+                done = bpy.ops.uv.lightmap_pack(PREF_MARGIN_DIV=margin)
+            elif method == "CUBE_PROJECT":
+                done = bpy.ops.uv.cube_project()
+            elif method == "CYLINDER_PROJECT":
+                done = bpy.ops.uv.cylinder_project()
+            elif method == "SPHERE_PROJECT":
+                done = bpy.ops.uv.sphere_project()
+            if 'FINISHED' not in done:
+                failed = "Blender cancelled the operation"
+        except Exception as e:
+            failed = str(e)
+        if obj.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        mesh = obj.data
+        hidden_faces = sum(p.hide for p in mesh.polygons)
+        if hidden_faces:
+            warnings.append(f"{hidden_faces} faces are hidden in the mesh and were left out.")
+        if not failed:
+            uvs = _get(mesh.uv_layers.active.data, "uv", 2)
+            for poly in mesh.polygons:
+                points = [(uvs[2 * k], uvs[2 * k + 1]) for k in poly.loop_indices]
+                sides = list(zip(points, points[1:] + points[:1]))
+                size = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in sides))
+                around = sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in sides)
+                if size <= 1e-6 * around * around and poly.area > 0 and not poly.hide:
+                    unsolved.append(poly.index)
+            if by_seams and len(unsolved) == len(mesh.polygons) - hidden_faces:
+                failed = "no face could be unwrapped; mark seams first, or use SMART_PROJECT"
+        for items, values in zip((mesh.vertices, mesh.edges, mesh.polygons), [v for _items, v in selection]):
+            items.foreach_set("select", values)
+        if failed:
+            if new_layer is not None:
+                mesh.uv_layers.remove(mesh.uv_layers[0])
+            else:
+                mesh.uv_layers.active.data.foreach_set("uv", before)
+            return {"status": "error", "message": f"Unwrap failed: {failed}"}
+
+    if unsolved:
+        warnings.append(f"{len(unsolved)} of {len(mesh.polygons)} faces have no area in the UV map. "
+                        f"{'Mark more seams, or use' if by_seams else 'Use'} SMART_PROJECT to give every face a place.")
+    warnings.append(checks.shared_note(obj))
     scale = obj.scale
     if abs(scale.x - 1) > 0.001 or abs(scale.y - 1) > 0.001 or abs(scale.z - 1) > 0.001:
         warnings.append(
@@ -78,15 +178,24 @@ def unwrap_uv(object_name, method="SMART_PROJECT", angle_limit=66.0, island_marg
             f"Mesh has {ngon_count} ngons — SMART_PROJECT handles these better than {method}."
         )
 
-    result = {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "method": method,
         "message": f"UV unwrap completed using {method}",
-    }
-    if warnings:
-        result["warnings"] = warnings
-    return result
+        "uv_map": obj.data.uv_layers.active.name,
+    }, warnings)
+
+
+_IMAGE_FORMATS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".tga": "TARGA", ".bmp": "BMP",
+                  ".tif": "TIFF", ".tiff": "TIFF", ".exr": "OPEN_EXR", ".hdr": "HDR"}
+
+
+def _is_black(image):
+    import numpy
+    pixels = numpy.empty(len(image.pixels), dtype=numpy.float32)
+    image.pixels.foreach_get(pixels)
+    return not pixels.reshape(-1, image.channels)[:, :3].any()
 
 
 def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samples=16, margin=16):
@@ -97,7 +206,8 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
         bake_type: Type of bake - DIFFUSE, ROUGHNESS, NORMAL, AO, SHADOW,
                    EMIT, COMBINED, GLOSSY, TRANSMISSION.
         resolution: Image resolution in pixels (square).
-        output_path: File path to save the baked image. Auto-generated if None.
+        output_path: File path to save the baked image; the extension sets the format. If None:
+                     <object>_<type>_bake.png beside the .blend file, or in the home folder.
         samples: Number of render samples for baking.
         margin: Margin in pixels around UV islands.
 
@@ -118,95 +228,143 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
     if bake_type not in valid_bake_types:
         return {"status": "error", "message": f"Invalid bake_type '{bake_type}'. Must be one of {valid_bake_types}"}
 
-    # Remember original render engine to restore later
-    original_engine = bpy.context.scene.render.engine
-
-    # Switch to Cycles (required for baking)
-    bpy.context.scene.render.engine = 'CYCLES'
-
-    # Select and activate the object
-    bpy.ops.object.select_all(action='DESELECT')
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
-
-    # Image for baking: reuse the one from an earlier bake of the same object
-    # and type when the size matches, so repeated calls do not pile up images.
+    resolution = checks.number("resolution", resolution, low=1, integer=True)
+    samples = checks.number("samples", samples, low=1, integer=True)
+    margin = checks.number("margin", margin, low=0, integer=True)
     image_name = f"{object_name}_{bake_type}_bake"
-    bake_image = bpy.data.images.get(image_name)
-    if bake_image is not None and tuple(bake_image.size) != (resolution, resolution):
-        bpy.data.images.remove(bake_image)
-        bake_image = None
-    if bake_image is None:
-        bake_image = bpy.data.images.new(
-            name=image_name,
-            width=resolution,
-            height=resolution,
-            alpha=True
-        )
+    if output_path is None:
+        output_dir = bpy.path.abspath("//") or os.path.expanduser("~")
+        output_path = os.path.join(output_dir, "".join("_" if c in '\\/:*?"<>|' else c for c in image_name) + ".png")
+    checks.text("output_path", output_path)
+    if output_path.startswith("//") or not os.path.isabs(output_path):
+        output_path = os.path.abspath(bpy.path.abspath(output_path))
+    if os.path.isdir(output_path):
+        return {"status": "error", "message": f"output_path '{output_path}' is a folder; give a file name"}
+    extension = os.path.splitext(output_path)[1].lower()
+    file_format = _IMAGE_FORMATS.get(extension, "PNG")
+
+    warnings = []
+    if extension not in _IMAGE_FORMATS:
+        warnings.append(f"'{extension}' is not an image extension that this tool knows; the file holds PNG data.")
+    if obj.hide_render:
+        return {"status": "error", "message": f"Object '{object_name}' is hidden in renders (hide_render); a bake needs it visible"}
+    if not obj.data.polygons or not obj.data.uv_layers:
+        return {"status": "error", "message": f"Object '{object_name}' has no {'UV map' if obj.data.polygons else 'faces'}; "
+                                              "a bake needs both. Call unwrap_uv first"}
+
+    scene = bpy.context.scene
+    bake = scene.render.bake
+    original_engine = scene.render.engine
+    # Image for baking: reuse the one from an earlier bake of the same object
+    # and type, so repeated calls do not pile up images.
+    old_image = bpy.data.images.get(image_name)
+    reuse = old_image is not None and tuple(old_image.size) == (resolution, resolution)
+    bake_image = old_image if reuse else bpy.data.images.new(
+        name=image_name,
+        width=resolution,
+        height=resolution,
+        alpha=True
+    )
     # Data maps must not be colour-managed: sRGB would bend normals and AO.
     data_map = bake_type in ("NORMAL", "AO", "ROUGHNESS", "SHADOW")
     bake_image.colorspace_settings.name = "Non-Color" if data_map else "sRGB"
 
     # Ensure the object has a material
-    if len(obj.data.materials) == 0:
-        mat = bpy.data.materials.new(name=f"{object_name}_bake_material")
-        mat.use_nodes = True
-        obj.data.materials.append(mat)
+    new_material = None
+    if len(obj.material_slots) == 0:
+        new_material = bpy.data.materials.new(name=f"{object_name}_bake_material")
+        new_material.use_nodes = True
+        obj.data.materials.append(new_material)
+        warnings.append(f"'{object_name}' had no material; '{new_material.name}' was added.")
+    elif any(slot.material is None for slot in obj.material_slots):
+        warnings.append(f"'{object_name}' has empty material slots; their faces are not baked.")
 
     # For each material, add an image texture node and set it active
-    for mat_slot in obj.material_slots:
-        mat = mat_slot.material
-        if mat is None:
-            continue
+    nodes_before = []  # (nodes, former active node, former image, node)
+    for mat in {slot.material.name: slot.material for slot in obj.material_slots if slot.material}.values():
         if not mat.use_nodes:
             mat.use_nodes = True
 
         nodes = mat.node_tree.nodes
         # Reuse the BakeTarget node from an earlier call instead of adding a new one
         tex_node = nodes.get("BakeTarget")
-        if tex_node is None or tex_node.bl_idname != 'ShaderNodeTexImage':
+        known = tex_node is not None and tex_node.bl_idname == 'ShaderNodeTexImage'
+        active = nodes.active.name if nodes.active else None
+        if not known:
             tex_node = nodes.new(type='ShaderNodeTexImage')
             tex_node.name = "BakeTarget"
             tex_node.label = "BakeTarget"
+        nodes_before.append((nodes, active, tex_node.image if known else None, tex_node.name, known))
         tex_node.image = bake_image
         # Set as active node for baking
         nodes.active = tex_node
 
-    # Configure bake settings
-    bpy.context.scene.cycles.samples = samples
-    bpy.context.scene.render.bake.margin = margin
-
+    settings = []
+    error = None
     try:
-        bpy.ops.object.bake(type=bake_type)
+        # Switch to Cycles (required for baking)
+        scene.render.engine = 'CYCLES'
+        for owner, name, value in ((scene.cycles, "samples", samples), (bake, "margin", margin), (bake, "target", "IMAGE_TEXTURES"),
+                                   (bake, "save_mode", "INTERNAL"), (bake, "use_selected_to_active", False)):
+            if hasattr(owner, name):
+                settings.append((owner, name, getattr(owner, name)))
+                setattr(owner, name, value)
+        with _alone(obj):
+            done = bpy.ops.object.bake(type=bake_type)
+        if 'FINISHED' not in done:
+            raise RuntimeError("Blender cancelled the bake")
+
+        # image.save() writes the pixels as baked; save_render() would run them
+        # through the scene's view transform (AgX/Filmic), which shifts
+        # normal-map and AO values.
+        bake_image.filepath_raw = output_path
+        bake_image.file_format = file_format
+        bake_image.save()
+        if not os.path.isfile(output_path):
+            raise RuntimeError(f"'{output_path}' was not written")
     except Exception as e:
-        bpy.context.scene.render.engine = original_engine
-        return {"status": "error", "message": f"Bake failed: {str(e)}"}
+        error = str(e)
+    finally:
+        for owner, name, value in settings:
+            setattr(owner, name, value)
+        scene.render.engine = original_engine
 
-    # Determine output path
-    if output_path is None:
-        output_dir = bpy.path.abspath("//")
-        if not output_dir:
-            output_dir = os.path.expanduser("~")
-        output_path = os.path.join(output_dir, f"{image_name}.png")
+    if error:
+        for nodes, active, image, node_name, known in nodes_before:
+            if known:
+                nodes[node_name].image = image
+            else:
+                nodes.remove(nodes[node_name])
+            nodes.active = nodes.get(active) if active else None
+        if new_material is not None:
+            obj.data.materials.clear()
+            bpy.data.materials.remove(new_material)
+        if not reuse:
+            bpy.data.images.remove(bake_image)
+        return {"status": "error", "message": f"Bake failed: {error}"}
 
-    # Save the baked image. image.save() writes the pixels as baked;
-    # save_render() would run them through the scene's view transform
-    # (AgX/Filmic), which shifts normal-map and AO values.
-    bake_image.filepath_raw = output_path
-    bake_image.file_format = 'PNG'
-    bake_image.save()
+    if old_image is not None and not reuse:
+        # Another size than last time: nodes that showed the old image show the new one.
+        old_image.user_remap(bake_image)
+        bpy.data.images.remove(old_image)
+        bake_image.name = image_name
 
-    # Restore original render engine
-    bpy.context.scene.render.engine = original_engine
+    with_light = [n for n in ("direct", "indirect") if getattr(bake, f"use_pass_{n}", False)]
+    if bake_type in ("DIFFUSE", "GLOSSY", "TRANSMISSION") and with_light:
+        warnings.append(f"{bake_type} holds the light of the scene too ({' and '.join(with_light)}), not only the colour.")
+    if bake_type not in ("NORMAL", "AO", "SHADOW") and _is_black(bake_image):
+        warnings.append("The baked image is black. Check the lights, the material and the UV map.")
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "filepath": output_path,
         "resolution": resolution,
         "bake_type": bake_type,
+        "image": bake_image.name,
+        "uv_map": obj.data.uv_layers.active.name,
         "message": f"Texture baked and saved to {output_path}"
-    }
+    }, warnings)
 
 
 def create_uv_map(object_name, name="UVMap"):
@@ -226,14 +384,20 @@ def create_uv_map(object_name, name="UVMap"):
     if obj.type != "MESH":
         return {"status": "error", "message": f"Object '{object_name}' is not a mesh"}
 
-    uv_map = obj.data.uv_layers.new(name=name)
+    checks.text("name", name)
+    count = len(obj.data.uv_layers)
+    obj.data.uv_layers.new(name=name)
+    if len(obj.data.uv_layers) == count:
+        return {"status": "error", "message": f"'{object_name}' already has {count} UV maps, the most that Blender allows"}
+    uv_map = obj.data.uv_layers[-1]
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "uv_map_name": uv_map.name,
+        "is_active": uv_map.active,
         "message": f"UV map '{uv_map.name}' created on '{object_name}'"
-    }
+    }, [checks.differs("name", name, uv_map.name), checks.shared_note(obj)])
 
 
 def set_active_uv_map(object_name, uv_map_name):
@@ -262,13 +426,17 @@ def set_active_uv_map(object_name, uv_map_name):
         }
 
     uv_layer.active = True
+    warnings = [checks.shared_note(obj)]
+    if not uv_layer.active_render:
+        rendered = next((uv.name for uv in obj.data.uv_layers if uv.active_render), None)
+        warnings.append(f"This is the map for editing and baking. Image textures without a UV Map node still render with '{rendered}'.")
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "uv_map_name": uv_map_name,
         "message": f"UV map '{uv_map_name}' set as active on '{object_name}'"
-    }
+    }, warnings)
 
 
 def list_uv_maps(object_name):
@@ -291,7 +459,8 @@ def list_uv_maps(object_name):
     for uv_layer in obj.data.uv_layers:
         uv_maps.append({
             "name": uv_layer.name,
-            "is_active": uv_layer.active
+            "is_active": uv_layer.active,
+            "is_active_render": uv_layer.active_render,
         })
 
     return {
@@ -316,7 +485,7 @@ def project_from_view(object_name, camera_name=None):
     Returns:
         dict with status and confirmation.
     """
-    from mathutils import Vector
+    from bpy_extras.object_utils import world_to_camera_view
 
     obj = bpy.data.objects.get(object_name)
     if obj is None:
@@ -336,73 +505,41 @@ def project_from_view(object_name, camera_name=None):
         if cam_obj is None:
             return {"status": "error", "message": "No camera specified and no active scene camera"}
 
-    mesh = obj.data
-    if not mesh.uv_layers:
-        mesh.uv_layers.new(name="UVMap")
-    uv_layer = mesh.uv_layers.active
+    if not obj.data.polygons:
+        return {"status": "error", "message": f"Object '{object_name}' has no faces"}
 
-    # Build camera view-projection matrix
-    scene = bpy.context.scene
-    render = scene.render
-    cam_data = cam_obj.data
-    view_matrix = cam_obj.matrix_world.inverted()
+    warnings = [checks.shared_note(obj)]
+    with _alone(obj):
+        scene = bpy.context.scene
+        bpy.context.view_layer.update()
+        mesh = obj.data
+        # 0..1 is the picture of the camera at the render resolution; z is the distance in front of it.
+        points = [world_to_camera_view(scene, cam_obj, obj.matrix_world @ v.co) for v in mesh.vertices]
+        if all(p.z <= 0 for p in points) and cam_obj.data.type != 'ORTHO':
+            return {"status": "error", "message": f"Object '{object_name}' is behind camera '{cam_obj.name}'"}
+        if not mesh.uv_layers:
+            mesh.uv_layers.new(name="UVMap")
+        uv_data = mesh.uv_layers.active.data
+        for loop in mesh.loops:
+            uv_data[loop.index].uv = points[loop.vertex_index][:2]
+        mesh.update()
 
-    from mathutils import Matrix
-    import math
-
-    aspect = (render.resolution_x * render.pixel_aspect_x) / (render.resolution_y * render.pixel_aspect_y)
-
-    if cam_data.type == 'ORTHO':
-        scale = cam_data.ortho_scale / 2.0
-        if aspect >= 1.0:
-            sx, sy = 1.0 / (scale * aspect), 1.0 / scale
-        else:
-            sx, sy = 1.0 / scale, aspect / scale
-        proj_matrix = Matrix((
-            (sx, 0, 0, 0),
-            (0, sy, 0, 0),
-            (0, 0, -1, 0),
-            (0, 0, 0, 1),
-        ))
-    else:
-        lens = cam_data.lens
-        sensor = cam_data.sensor_width
-        f = lens / sensor
-        if aspect >= 1.0:
-            sx, sy = f, f * aspect
-        else:
-            sx, sy = f / aspect, f
-        proj_matrix = Matrix((
-            (sx, 0, 0, 0),
-            (0, sy, 0, 0),
-            (0, 0, -1, 0),
-            (0, 0, 0, 1),
-        ))
-
-    obj_matrix = obj.matrix_world
-
-    for poly in mesh.polygons:
-        for loop_idx in poly.loop_indices:
-            vert_idx = mesh.loops[loop_idx].vertex_index
-            world_co = obj_matrix @ mesh.vertices[vert_idx].co
-            cam_co = proj_matrix @ (view_matrix @ world_co)
-            # Map to 0..1 UV range
-            if abs(cam_co.z) > 1e-8:
-                u = cam_co.x / -cam_co.z * 0.5 + 0.5
-                v = cam_co.y / -cam_co.z * 0.5 + 0.5
-            else:
-                u, v = 0.5, 0.5
-            uv_layer.data[loop_idx].uv = (u, v)
-
-    mesh.update()
+    behind = sum(p.z <= 0 for p in points)
+    if behind:
+        warnings.append(f"{behind} of {len(points)} vertices are behind the camera; their UVs are not usable.")
+    outside = sum(not (-1e-4 <= p.x <= 1.0001 and -1e-4 <= p.y <= 1.0001) for p in points if p.z > 0)
+    if outside:
+        warnings.append(f"{outside} of {len(points)} vertices are outside the camera picture, so their UVs are outside 0 to 1.")
+    if cam_obj.data.type == 'PANO':
+        warnings.append("The camera is panoramic; the projection used is that of a perspective camera.")
 
     source = camera_name if camera_name else cam_obj.name
-    return {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "projected_from": source,
         "message": f"UVs projected from camera '{source}' onto '{object_name}'"
-    }
+    }, warnings)
 
 
 HANDLERS = {
