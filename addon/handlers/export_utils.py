@@ -147,6 +147,11 @@ class _TransformKeys:
         """every_action: also count what the FBX exporter plays, which is each action that fits an animated object."""
         self._every = every_action
         self._groups = {action: _curve_groups(action) for action in bpy.data.actions}
+        alike = {}              # actions with the same channels give the same answer: look at one of them
+        for action, groups in self._groups.items():
+            alike.setdefault(tuple(frozenset((c.data_path, c.data_path.endswith("].location") and _moves(c)) for c in curves)
+                                   for _slot, curves in groups), action)
+        self._distinct = list(alike.values())
         self._made_for = {}     # object name -> [(action, curves)]: also when nothing uses the action now
         for action, groups in self._groups.items():
             for slot, curves in groups:
@@ -171,7 +176,7 @@ class _TransformKeys:
                 for slot, curves in self._groups.get(user.action, ()):
                     if slot is None or (user.action_slot and user.action_slot.handle == slot.handle):
                         yield from ((f"animated by action '{user.action.name}'", curve) for curve in curves)
-        for action in self._groups if (self._every and animation) or obj.type == 'ARMATURE' else ():
+        for action in self._distinct if (self._every and animation) or obj.type == 'ARMATURE' else ():
             curves = _fitting_curves(obj, action)
             # glTF export writes every action of a rig
             if (self._every and animation) or any(c.data_path.startswith("pose.bones[") for c in curves):
