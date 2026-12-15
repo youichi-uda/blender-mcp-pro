@@ -5,6 +5,8 @@ import math
 
 import bpy
 
+from . import export_utils
+
 
 def cleanup_scene(
     remove_unused_materials=True,
@@ -134,7 +136,9 @@ def batch_rename(
 def apply_all_transforms(object_names=None, location=True, rotation=True, scale=True):
     """Apply transforms (location/rotation/scale) to objects.
 
-    If object_names is None, applies to all mesh objects in the scene.
+    If object_names is None, applies to all mesh objects of the current view layer.
+    Objects that share a mesh get their own copy of it first. All or nothing:
+    on an error the scene is put back.
     """
     if object_names:
         targets = []
@@ -146,21 +150,21 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
             else:
                 targets.append(obj)
     else:
-        targets = [obj for obj in bpy.data.objects if obj.type == 'MESH']
+        bpy.context.view_layer.update()
+        targets = [obj for obj in bpy.context.view_layer.objects if obj.type == 'MESH']
         errors = []
 
-    applied = []
-    for obj in targets:
-        bpy.ops.object.select_all(action='DESELECT')
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
-        applied.append(obj.name)
+    try:
+        result = export_utils.apply_transforms(targets, location, rotation, scale)
+    except export_utils.TransformError as e:
+        return {"status": "error", "message": f"{e} Nothing was changed.", "errors": errors}
+    result.commit()
 
     return {
         "status": "success",
-        "applied_count": len(applied),
-        "objects": applied,
+        "applied_count": len(targets),
+        "objects": [obj.name for obj in targets],
+        "made_single_user": sorted(result.unshared),
         "transforms": {"location": location, "rotation": rotation, "scale": scale},
         "errors": errors,
     }

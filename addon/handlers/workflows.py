@@ -9,6 +9,8 @@ import math
 import bpy
 import mathutils
 
+from . import export_utils
+
 
 # ============================================================
 # PBR Material Presets
@@ -441,29 +443,39 @@ def prepare_for_export(
     """Prepare objects for game engine export.
 
     Performs common pre-export operations in one step:
-    1. Apply transforms (location/rotation/scale)
+    1. Apply transforms (location/rotation/scale). Objects that share a mesh
+       get their own copy of it first.
     2. Triangulate mesh (for game engines)
-    3. Check for common issues (unapplied modifiers, missing UVs, etc.)
+    3. Check for common issues (modifiers, missing UVs, flipped normals,
+       procedural textures, actions the export leaves out, ...)
+
+    The changes are all or nothing: on an error the scene is put back and the
+    reply has status "error".
 
     Args:
-        object_names: List of object names. None = all mesh objects.
+        object_names: List of object names. None = all mesh objects of the current view layer.
         format: Target format — FBX, GLTF, OBJ, USD. Adjusts checks accordingly.
         apply_transforms: Apply location/rotation/scale.
         triangulate: Add triangulate modifier. None = auto (True for FBX/GLTF, False for USD/OBJ).
+            Meshes with shape keys never get one: the exporters drop shape keys
+            from a mesh that has a modifier.
         check_issues: Run pre-export validation.
     """
+    bpy.context.view_layer.update()     # objects linked a moment ago are missing without this
+    layer_objects = bpy.context.view_layer.objects
+    errors = []
     if object_names:
         targets = []
-        errors = []
-        for name in object_names:
+        for name in dict.fromkeys(object_names):
             obj = bpy.data.objects.get(name)
             if obj is None:
                 errors.append(f"Object '{name}' not found")
+            elif name not in layer_objects:
+                errors.append(f"Object '{name}' is not in the current view layer (other scene or excluded collection)")
             else:
                 targets.append(obj)
     else:
-        targets = [obj for obj in bpy.data.objects if obj.type == 'MESH']
-        errors = []
+        targets = [obj for obj in layer_objects if obj.type == 'MESH']
 
     if not targets:
         return {"status": "error", "message": "No mesh objects found", "errors": errors}
@@ -475,62 +487,58 @@ def prepare_for_export(
     actions_taken = []
     warnings = []
 
-    for obj in targets:
-        bpy.ops.object.select_all(action='DESELECT')
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
+    # 1. Apply transforms
+    transforms = None
+    if apply_transforms:
+        try:
+            transforms = export_utils.apply_transforms(targets)
+        except export_utils.TransformError as e:
+            return {"status": "error", "message": f"{e} Nothing was changed.", "format": format, "errors": errors}
+        for name in transforms.applied:
+            actions_taken.append(f"Applied transforms on '{name}'")
+        if transforms.unshared:
+            actions_taken.append(
+                f"Gave {export_utils._names(transforms.unshared)} an own copy of the mesh "
+                "(it was shared with other objects). Use apply_transforms=False to keep shared meshes")
 
-        # 1. Apply transforms
-        if apply_transforms:
-            has_transform = (
-                list(obj.location) != [0, 0, 0]
-                or list(obj.rotation_euler) != [0, 0, 0]
-                or list(obj.scale) != [1, 1, 1]
-            )
-            if has_transform:
-                bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
-                actions_taken.append(f"Applied transforms on '{obj.name}'")
+    # 2. Triangulate
+    added = []
+    try:
+        for obj in targets:
+            if not triangulate or obj.type != 'MESH':
+                continue
+            if all(len(p.vertices) == 3 for p in obj.data.polygons) and not export_utils.live_modifiers(obj):
+                continue
+            if export_utils.has_shape_keys(obj):
+                if format == "FBX":
+                    warnings.append(f"'{obj.name}' has shape keys, so no triangulate modifier was added "
+                                    "(FBX export would drop the shape keys). It keeps its quads/ngons")
+                continue
+            old = obj.modifiers.get("Export_Triangulate")
+            if old:     # from an earlier call: it must stay the last modifier
+                obj.modifiers.move(obj.modifiers.find(old.name), len(obj.modifiers) - 1)
+                continue
+            mod = obj.modifiers.new("Export_Triangulate", 'TRIANGULATE')
+            added.append((obj, mod))
+            mod.quad_method = 'BEAUTY'
+            mod.ngon_method = 'BEAUTY'
+            actions_taken.append(f"Added triangulate modifier to '{obj.name}'")
+    except Exception as e:
+        message = f"Could not triangulate '{obj.name}': {e}. Nothing was changed."
+        for other, mod in added:
+            other.modifiers.remove(mod)
+        if transforms:
+            transforms.rollback()
+        return {"status": "error", "message": message, "format": format, "errors": errors}
+    if transforms:
+        transforms.commit()
 
-        # 2. Triangulate
-        if triangulate and obj.type == 'MESH':
-            has_ngons = any(len(p.vertices) > 4 for p in obj.data.polygons)
-            has_quads = any(len(p.vertices) == 4 for p in obj.data.polygons)
-            if has_ngons or has_quads:
-                mod = obj.modifiers.new("Export_Triangulate", 'TRIANGULATE')
-                mod.quad_method = 'BEAUTY'
-                mod.ngon_method = 'BEAUTY'
-                actions_taken.append(f"Added triangulate modifier to '{obj.name}'")
-
-        # 3. Check issues
-        if check_issues and obj.type == 'MESH':
-            mesh = obj.data
-
-            # Missing UV maps
-            if len(mesh.uv_layers) == 0:
-                warnings.append(f"'{obj.name}' has no UV map — textures will not display correctly")
-
-            # Unapplied modifiers
-            unapplied = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.name != "Export_Triangulate"]
-            if unapplied:
-                warnings.append(f"'{obj.name}' has unapplied modifiers: {', '.join(unapplied)}")
-
-            # Negative scale (flipped normals)
-            if any(s < 0 for s in obj.scale):
-                warnings.append(f"'{obj.name}' has negative scale — normals may be flipped")
-
-            # Very high poly count
-            vert_count = len(mesh.vertices)
-            if vert_count > 100000:
-                warnings.append(f"'{obj.name}' has {vert_count:,} vertices — consider decimation for real-time use")
-
-            # GLTF specific
-            if format in ("GLTF", "GLB"):
-                for mat_slot in obj.material_slots:
-                    if mat_slot.material and mat_slot.material.use_nodes:
-                        for node in mat_slot.material.node_tree.nodes:
-                            if node.type == 'GROUP':
-                                warnings.append(f"'{obj.name}' material uses node groups — may not export to GLTF correctly")
-                                break
+    # 3. Check issues (read-only)
+    if check_issues:
+        try:
+            warnings += _export_warnings(targets, format)
+        except Exception as e:      # the objects are ready; a failed check must not hide that
+            warnings.append(f"The export checks stopped early: {type(e).__name__}: {e}")
 
     return {
         "status": "success",
@@ -541,6 +549,86 @@ def prepare_for_export(
         "errors": errors,
         "hint": "Run export_object() or export_scene() to complete the export" if not warnings else "Review warnings before exporting",
     }
+
+
+def _export_warnings(targets, format):
+    """Read-only pre-export checks. Returns a list of messages."""
+    warnings = []
+    gltf = format in ("GLTF", "GLB")
+    materials = {}      # material -> names of the objects that use it
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    for obj in targets:
+        if obj.type != 'MESH':
+            continue
+        mesh = obj.data
+
+        # Missing UV maps
+        if len(mesh.uv_layers) == 0:
+            warnings.append(f"'{obj.name}' has no UV map — textures will not display correctly")
+
+        # Unapplied modifiers
+        unapplied = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.name != "Export_Triangulate"]
+        if unapplied:
+            message = f"'{obj.name}' has unapplied modifiers: {', '.join(unapplied)}. "
+            if gltf and export_utils.has_shape_keys(obj):
+                message += "It also has shape keys, so glTF export leaves these modifiers out to keep the shape keys"
+            elif format == "FBX" and export_utils.has_shape_keys(obj):
+                message += "It also has shape keys, which an FBX export drops when it applies modifiers"
+            else:
+                message += "export_object() and export_scene() apply them in the file"
+            warnings.append(message)
+            for mod in obj.modifiers if format in ("GLTF", "GLB", "FBX", "OBJ") else ():     # USD uses render levels
+                if mod.type == 'SUBSURF' and mod.show_viewport and mod.levels != mod.render_levels:
+                    warnings.append(f"'{obj.name}' {mod.name}: the export uses the viewport level ({mod.levels}), "
+                                    f"not the render level ({mod.render_levels})")
+
+        # Negative scale (flipped normals)
+        if any(s < 0 for s in obj.scale):
+            warnings.append(f"'{obj.name}' has negative scale — normals may be flipped")
+
+        # Flipped normals, measured on the mesh as it will be exported
+        evaluated = obj.evaluated_get(depsgraph)
+        try:
+            inward, faces, mixed = export_utils.flipped_normals(evaluated.to_mesh())
+        except Exception as e:
+            warnings.append(f"'{obj.name}': the normals could not be checked ({e})")
+            inward = mixed = 0
+        finally:
+            evaluated.to_mesh_clear()
+        fix = "Recalculate Outside fixes it (Edit Mode, select all, bpy.ops.mesh.normals_make_consistent(inside=False))"
+        if inward:
+            warnings.append(f"'{obj.name}' has flipped normals: {inward} of {faces} faces point inward and will look "
+                            f"inside out or disappear in an engine. {fix}. Ignore this for a room or sky dome")
+        if mixed:
+            warnings.append(f"'{obj.name}' has mixed normals: neighbouring faces point in opposite directions "
+                            f"along {mixed} edge(s). {fix}")
+
+        # Very high poly count
+        vert_count = len(mesh.vertices)
+        if vert_count > 100000:
+            warnings.append(f"'{obj.name}' has {vert_count:,} vertices — consider decimation for real-time use")
+
+        for mat in dict.fromkeys(slot.material for slot in obj.material_slots if slot.material):
+            materials.setdefault(mat, []).append(obj.name)
+            # GLTF specific
+            if gltf and mat.node_tree and any(node.type == 'GROUP' for node in mat.node_tree.nodes):
+                warnings.append(f"'{obj.name}' material uses node groups — may not export to GLTF correctly")
+
+    for mat, names in materials.items():
+        for socket, textures in export_utils.procedural_inputs(mat).items():
+            warnings.append(
+                f"Material '{mat.name}' on {export_utils._names(names)}: '{socket}' comes from a procedural texture "
+                f"({', '.join(sorted(textures))}). {format} files cannot store it, so the exported material loses it. "
+                "Bake it to an image and connect the image instead")
+
+    for name, reason in export_utils.lost_actions(targets, format):
+        message = f"Action '{name}' will not be exported: {reason}"
+        if gltf and "no action slot" not in reason:
+            message += ". Give it its own NLA track with push_action_to_nla()"
+        warnings.append(message)
+    return warnings
 
 
 HANDLERS = {

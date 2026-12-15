@@ -7,6 +7,8 @@ import math
 
 import bpy
 
+from . import export_utils
+
 
 def batch_render(camera_names, output_dir, format="PNG", resolution_x=1920, resolution_y=1080, samples=128):
     """Render from multiple cameras sequentially.
@@ -261,14 +263,18 @@ def batch_import(directory, format=None, recursive=False):
     }
 
 
+def _selected():
+    return [obj for obj in bpy.context.view_layer.objects if obj.select_get()]
+
+
 def _get_export_func(ext):
     """Return the appropriate bpy export operator for a file extension."""
     export_map = {
         ".fbx": lambda fp: bpy.ops.export_scene.fbx(filepath=fp, use_selection=True),
         ".obj": lambda fp: bpy.ops.wm.obj_export(filepath=fp, export_selected_objects=True),
-        ".gltf": lambda fp: bpy.ops.export_scene.gltf(filepath=fp, use_selection=True),
-        ".glb": lambda fp: bpy.ops.export_scene.gltf(filepath=fp, use_selection=True,
-                                                       export_format='GLB'),
+        ".gltf": lambda fp: export_utils.export_gltf(_selected(), filepath=fp, use_selection=True),
+        ".glb": lambda fp: export_utils.export_gltf(_selected(), filepath=fp, use_selection=True,
+                                                    export_format='GLB'),
         ".stl": lambda fp: bpy.ops.export_mesh.stl(filepath=fp, use_selection=True),
         ".ply": lambda fp: bpy.ops.export_mesh.ply(filepath=fp, use_selection=True),
         ".dae": lambda fp: bpy.ops.wm.collada_export(filepath=fp, selected=True),
@@ -314,6 +320,7 @@ def batch_export(object_names, directory, format="FBX", individual=True):
         return {"status": "error", "message": "No valid objects found", "errors": errors}
 
     exported = []
+    warnings = []
 
     # Deselect all
     bpy.ops.object.select_all(action='DESELECT')
@@ -325,7 +332,9 @@ def batch_export(object_names, directory, format="FBX", individual=True):
             bpy.context.view_layer.objects.active = obj
 
             filepath = os.path.join(directory, obj.name + ext)
-            export_func(filepath)
+            result = export_func(filepath)
+            if isinstance(result, dict):
+                warnings += result["warnings"]
             exported.append(os.path.abspath(filepath))
     else:
         for obj in objects:
@@ -333,13 +342,16 @@ def batch_export(object_names, directory, format="FBX", individual=True):
         bpy.context.view_layer.objects.active = objects[0]
 
         filepath = os.path.join(directory, "batch_export" + ext)
-        export_func(filepath)
+        result = export_func(filepath)
+        if isinstance(result, dict):
+            warnings += result["warnings"]
         exported.append(os.path.abspath(filepath))
 
     return {
         "status": "success",
         "exported_filepaths": exported,
         "count": len(exported),
+        "warnings": warnings,
         "errors": errors,
     }
 

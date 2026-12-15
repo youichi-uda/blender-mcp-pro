@@ -5,6 +5,8 @@ Blender addon handler for import/export operations.
 import os
 import bpy
 
+from . import export_utils
+
 
 def _get_blender_major_version():
     """Return the major version of Blender (e.g. 3 or 4)."""
@@ -132,7 +134,32 @@ def import_file(filepath, format=None):
     }
 
 
-def export_object(object_names, filepath, format=None):
+def _modifier_option(format, objects, apply_modifiers):
+    """Map apply_modifiers to the exporter's own option (glTF: see export_utils.export_gltf).
+
+    Returns (operator kwargs, kwargs of the Blender 3.x operator, reply fields).
+    None keeps Blender's default, which applies modifiers in all of these formats.
+    """
+    key = {"FBX": "use_mesh_modifiers", "OBJ": "apply_modifiers", "STL": "apply_modifiers",
+           "PLY": "apply_modifiers", "DAE": "apply_modifiers"}.get(format)
+    warnings = []
+    applied = apply_modifiers is not False
+    if key is None and not applied:
+        applied = True
+        warnings.append(f"{format} export always applies modifiers; apply_modifiers=False has no effect.")
+    if format == "FBX" and applied:
+        dropped = [o.name for o in objects if o.type == 'MESH' and export_utils.has_shape_keys(o)
+                   and export_utils.live_modifiers(o)]
+        if dropped:
+            warnings.append(f"Shape keys of {export_utils._names(dropped)} were not exported: FBX export drops them "
+                            "from meshes with modifiers. Use apply_modifiers=False to keep them.")
+    reply = {"modifiers_applied": applied, "warnings": warnings}
+    if key is None or apply_modifiers is None:
+        return {}, {}, reply
+    return {key: apply_modifiers}, {"use_mesh_modifiers": apply_modifiers}, reply
+
+
+def export_object(object_names, filepath, format=None, apply_modifiers=None):
     """
     Export specific objects to a file.
 
@@ -142,9 +169,18 @@ def export_object(object_names, filepath, format=None):
         object_names: List of object names to export.
         filepath: Destination file path.
         format: Optional format override.
+        apply_modifiers: Write the mesh as the modifiers shape it (viewport
+            settings in glTF, FBX and OBJ; render settings in STL, PLY, USD
+            and ABC, as Blender's exporters do).
+            None = yes, but glTF/GLB keeps the shape keys of a mesh that has
+            them and leaves its modifiers out, with a warning.
+            True = always. glTF and FBX then drop the shape keys of meshes
+            with modifiers.
+            False = write the base mesh.
+            glTF and FBX export Armature modifiers as the skin.
 
     Returns:
-        dict with status and filepath.
+        dict with status, filepath, modifiers_applied and warnings.
     """
     if format is None:
         format = _detect_format(filepath)
@@ -165,32 +201,35 @@ def export_object(object_names, filepath, format=None):
 
     if missing:
         return {"status": "error", "message": f"Objects not found: {missing}"}
+    objects = [bpy.data.objects[name] for name in object_names]
 
     major = _get_blender_major_version()
+    options, old_options, reply = _modifier_option(format, objects, apply_modifiers)
     ext = os.path.splitext(filepath)[1].lower()
 
     try:
         if format == "FBX":
-            bpy.ops.export_scene.fbx(filepath=filepath, use_selection=True)
+            bpy.ops.export_scene.fbx(filepath=filepath, use_selection=True, **options)
 
         elif format == "OBJ":
             if major >= 4:
                 try:
-                    bpy.ops.wm.obj_export(filepath=filepath, export_selected_objects=True)
+                    bpy.ops.wm.obj_export(filepath=filepath, export_selected_objects=True, **options)
                 except Exception:
-                    bpy.ops.export_scene.obj(filepath=filepath, use_selection=True)
+                    bpy.ops.export_scene.obj(filepath=filepath, use_selection=True, **old_options)
             else:
                 try:
-                    bpy.ops.export_scene.obj(filepath=filepath, use_selection=True)
+                    bpy.ops.export_scene.obj(filepath=filepath, use_selection=True, **old_options)
                 except Exception:
-                    bpy.ops.wm.obj_export(filepath=filepath, export_selected_objects=True)
+                    bpy.ops.wm.obj_export(filepath=filepath, export_selected_objects=True, **options)
 
         elif format in ("GLTF", "GLB"):
             if ext == ".glb":
                 export_fmt = "GLB"
             else:
                 export_fmt = "GLTF_SEPARATE"
-            bpy.ops.export_scene.gltf(filepath=filepath, use_selection=True, export_format=export_fmt)
+            reply = export_utils.export_gltf(objects, apply_modifiers, filepath=filepath,
+                                             use_selection=True, export_format=export_fmt)
 
         elif format == "USD":
             bpy.ops.wm.usd_export(filepath=filepath, selected_objects_only=True)
@@ -198,29 +237,29 @@ def export_object(object_names, filepath, format=None):
         elif format == "STL":
             if major >= 4:
                 try:
-                    bpy.ops.wm.stl_export(filepath=filepath, export_selected_objects=True)
+                    bpy.ops.wm.stl_export(filepath=filepath, export_selected_objects=True, **options)
                 except Exception:
-                    bpy.ops.export_mesh.stl(filepath=filepath, use_selection=True)
+                    bpy.ops.export_mesh.stl(filepath=filepath, use_selection=True, **old_options)
             else:
                 try:
-                    bpy.ops.export_mesh.stl(filepath=filepath, use_selection=True)
+                    bpy.ops.export_mesh.stl(filepath=filepath, use_selection=True, **old_options)
                 except Exception:
-                    bpy.ops.wm.stl_export(filepath=filepath, export_selected_objects=True)
+                    bpy.ops.wm.stl_export(filepath=filepath, export_selected_objects=True, **options)
 
         elif format == "DAE":
-            bpy.ops.wm.collada_export(filepath=filepath, selected=True)
+            bpy.ops.wm.collada_export(filepath=filepath, selected=True, **options)
 
         elif format == "PLY":
             if major >= 4:
                 try:
-                    bpy.ops.wm.ply_export(filepath=filepath, export_selected_objects=True)
+                    bpy.ops.wm.ply_export(filepath=filepath, export_selected_objects=True, **options)
                 except Exception:
-                    bpy.ops.export_mesh.ply(filepath=filepath, use_selection=True)
+                    bpy.ops.export_mesh.ply(filepath=filepath, use_selection=True, **old_options)
             else:
                 try:
-                    bpy.ops.export_mesh.ply(filepath=filepath, use_selection=True)
+                    bpy.ops.export_mesh.ply(filepath=filepath, use_selection=True, **old_options)
                 except Exception:
-                    bpy.ops.wm.ply_export(filepath=filepath, export_selected_objects=True)
+                    bpy.ops.wm.ply_export(filepath=filepath, export_selected_objects=True, **options)
 
         elif format == "ABC":
             bpy.ops.wm.alembic_export(filepath=filepath, selected=True)
@@ -236,16 +275,18 @@ def export_object(object_names, filepath, format=None):
         "filepath": filepath,
         "format": format,
         "exported_objects": object_names,
+        **reply,
     }
 
 
-def export_scene(filepath, format=None):
+def export_scene(filepath, format=None, apply_modifiers=None):
     """
     Export the entire scene to a file.
 
     Args:
         filepath: Destination file path.
         format: Optional format override.
+        apply_modifiers: See export_object().
 
     Returns:
         dict with status and filepath.
@@ -256,31 +297,33 @@ def export_scene(filepath, format=None):
         return {"status": "error", "message": f"Could not detect format for: {filepath}"}
 
     format = format.upper()
+    objects = list(bpy.context.scene.objects)
     major = _get_blender_major_version()
+    options, old_options, reply = _modifier_option(format, objects, apply_modifiers)
     ext = os.path.splitext(filepath)[1].lower()
 
     try:
         if format == "FBX":
-            bpy.ops.export_scene.fbx(filepath=filepath)
+            bpy.ops.export_scene.fbx(filepath=filepath, **options)
 
         elif format == "OBJ":
             if major >= 4:
                 try:
-                    bpy.ops.wm.obj_export(filepath=filepath)
+                    bpy.ops.wm.obj_export(filepath=filepath, **options)
                 except Exception:
-                    bpy.ops.export_scene.obj(filepath=filepath)
+                    bpy.ops.export_scene.obj(filepath=filepath, **old_options)
             else:
                 try:
-                    bpy.ops.export_scene.obj(filepath=filepath)
+                    bpy.ops.export_scene.obj(filepath=filepath, **old_options)
                 except Exception:
-                    bpy.ops.wm.obj_export(filepath=filepath)
+                    bpy.ops.wm.obj_export(filepath=filepath, **options)
 
         elif format in ("GLTF", "GLB"):
             if ext == ".glb":
                 export_fmt = "GLB"
             else:
                 export_fmt = "GLTF_SEPARATE"
-            bpy.ops.export_scene.gltf(filepath=filepath, export_format=export_fmt)
+            reply = export_utils.export_gltf(objects, apply_modifiers, filepath=filepath, export_format=export_fmt)
 
         elif format == "USD":
             bpy.ops.wm.usd_export(filepath=filepath)
@@ -288,29 +331,29 @@ def export_scene(filepath, format=None):
         elif format == "STL":
             if major >= 4:
                 try:
-                    bpy.ops.wm.stl_export(filepath=filepath)
+                    bpy.ops.wm.stl_export(filepath=filepath, **options)
                 except Exception:
-                    bpy.ops.export_mesh.stl(filepath=filepath)
+                    bpy.ops.export_mesh.stl(filepath=filepath, **old_options)
             else:
                 try:
-                    bpy.ops.export_mesh.stl(filepath=filepath)
+                    bpy.ops.export_mesh.stl(filepath=filepath, **old_options)
                 except Exception:
-                    bpy.ops.wm.stl_export(filepath=filepath)
+                    bpy.ops.wm.stl_export(filepath=filepath, **options)
 
         elif format == "DAE":
-            bpy.ops.wm.collada_export(filepath=filepath)
+            bpy.ops.wm.collada_export(filepath=filepath, **options)
 
         elif format == "PLY":
             if major >= 4:
                 try:
-                    bpy.ops.wm.ply_export(filepath=filepath)
+                    bpy.ops.wm.ply_export(filepath=filepath, **options)
                 except Exception:
-                    bpy.ops.export_mesh.ply(filepath=filepath)
+                    bpy.ops.export_mesh.ply(filepath=filepath, **old_options)
             else:
                 try:
-                    bpy.ops.export_mesh.ply(filepath=filepath)
+                    bpy.ops.export_mesh.ply(filepath=filepath, **old_options)
                 except Exception:
-                    bpy.ops.wm.ply_export(filepath=filepath)
+                    bpy.ops.wm.ply_export(filepath=filepath, **options)
 
         elif format == "ABC":
             bpy.ops.wm.alembic_export(filepath=filepath)
@@ -325,6 +368,7 @@ def export_scene(filepath, format=None):
         "status": "success",
         "filepath": filepath,
         "format": format,
+        **reply,
     }
 
 
