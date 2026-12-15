@@ -254,10 +254,36 @@ def _left_out(format, objects, by_name, old=False, modifiers=None):
         elif by_name and not obj.select_get() or format == "FBX" and by_name and not obj.visible_get():
             found[obj.name] = "it is hidden in the viewport"
         elif _no_faces(format, obj, graph, modifiers):
-            found[obj.name] = "it has no faces (a curve needs a bevel, an extrusion or a fill)"
+            found[obj.name] = _FACELESS
         elif (format in by_view or old) and (obj.hide_get() or not obj.evaluated_get(graph).is_evaluated):
             found[obj.name] = "it is hidden in the viewport"
     return found
+
+
+_FACELESS = "it has no faces (a curve needs a bevel, an extrusion or a fill)"
+
+
+def _crashes_without_modifiers(objects):
+    """Names of objects for which STL and PLY export with apply_modifiers=False crashes Blender before 5.2."""
+    found = []
+    for obj in objects:
+        parts, todo = {obj}, [obj]
+        while todo:
+            coll = todo.pop().instance_collection
+            new = set(coll.all_objects) - parts if coll else set()
+            parts |= new
+            todo += new
+        if any(o.type in {"FONT", "SURFACE", "META", "CURVES"}
+               or o.type == "CURVE" and (o.modifiers or o.data.bevel_depth or o.data.extrude or o.data.bevel_object or o.data.dimensions == '2D')
+               for o in parts):
+            found.append(obj.name)
+    return found
+
+
+def _is_empty(format, path):
+    with open(path, "rb") as f:
+        head = f.read(2000)
+    return os.path.getsize(path) <= 84 if format == "STL" else b"element vertex 0" in head.split(b"end_header")[0]
 
 
 def _left_out_warnings(left_out):
@@ -338,13 +364,16 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         objects = list(bpy.context.scene.objects)
 
     with export_utils.object_mode_and_selection(objects if by_name else None), _camera_kept():
-        left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers)
-        if by_name and len(left_out) == len(objects):
-            raise ValueError("Nothing to export. " + " ".join(_left_out_warnings(left_out)))
+        with export_utils._at_frame_0() if gltf else contextlib.nullcontext():
+            left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers)
+        nothing = "Nothing to export. " + " ".join(_left_out_warnings(left_out)) if by_name and len(left_out) == len(objects) else None
+        # Faces can also come at render time, so for STL and PLY the file tells. Until then an older file stays.
+        doubtful = nothing and format in ("STL", "PLY") and _FACELESS in left_out.values()
+        if nothing and not doubtful:
+            raise ValueError(nothing)
         if format in ("STL", "PLY") and apply_modifiers is False and _STL_BY_VIEW and operator not in _OLD_EXPORTERS:
             # Blender itself crashes on these (fixed in 5.2)
-            curves = [o.name for o in objects if o.name not in left_out and any(
-                part.type in {"CURVE", "FONT", "SURFACE", "META"} for part in (o, *getattr(o.instance_collection, "all_objects", ())))]
+            curves = _crashes_without_modifiers(objects)
             if curves:
                 raise ValueError(f"This version of Blender can crash when it writes {export_utils._names(curves)} with apply_modifiers=False. "
                                  "Leave apply_modifiers out, or convert them to meshes first.")
@@ -364,15 +393,22 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                                              "viewport. Show them, then export again.")
             selected_only = dict(_EXPORTERS[format])[operator]
             options = old_options if operator in _OLD_EXPORTERS else options
-            result = _operator(operator)(filepath=path, **({selected_only: True} if by_name else {}), **options)
+            target = f"{path}.{os.getpid()}.{format.lower()}" if doubtful else path
+            result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
             if 'FINISHED' not in result:
                 raise RuntimeError("Blender cancelled the export.")
+            if doubtful:
+                if _is_empty(format, target):
+                    os.remove(target)
+                    raise ValueError(nothing)
+                os.replace(target, path)
+                left_out = {name: why for name, why in left_out.items() if why != _FACELESS}
     after = _stamp(path)
     if after is None or after == before and time.time() - after[0] / 1e9 > 3:    # some drives count time in steps of 2 s
         raise RuntimeError(f"Blender wrote no file at {path}")
 
     reply["warnings"] += _left_out_warnings(left_out)
-    if format == "STL" and after[1] <= 84:
+    if format == "STL" and _is_empty(format, path):
         reply["warnings"].append("The file has no triangles: with their modifiers, these objects have no faces.")
     others = [scene.name for scene in bpy.data.scenes if scene != bpy.context.scene and len(scene.objects)]
     if gltf and not by_name and others:

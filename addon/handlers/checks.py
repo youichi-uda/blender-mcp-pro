@@ -281,6 +281,16 @@ def seen_note(obj):
             "so it is not visible and does not render.")
 
 
+def edit_mode_can_end():
+    """Refuse when a rig in Edit Mode has a bone without length: Blender deletes or changes it when Edit Mode ends."""
+    for obj in bpy.context.view_layer.objects:
+        if obj.type == 'ARMATURE' and obj.mode == 'EDIT':
+            flat = [b.name for b in obj.data.edit_bones if b.length <= 1e-6]
+            if flat:
+                raise ValueError(f"'{obj.name}' is in Edit Mode and has bones without length: {', '.join(flat)}. Blender can delete "
+                                 "them when Edit Mode ends; give them a length with set_bone_property, or delete them first.")
+
+
 _NO_SIZE = {"EMPTY", "LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"}
 
 

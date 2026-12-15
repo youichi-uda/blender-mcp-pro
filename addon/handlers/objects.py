@@ -411,6 +411,10 @@ def join_objects(object_names):
     override = {"active_object": target, "object": target, "selected_objects": objects,
                 "selected_editable_objects": objects}
 
+    for obj in others:
+        if obj.type == 'ARMATURE' and any(s != bpy.context.scene and obj.name in s.objects for s in bpy.data.scenes):
+            return {"error": f"'{obj.name}' is also in another scene and would lose its bones there. Duplicate it and join the copy."}
+
     def join(op):
         if hasattr(bpy.context, "temp_override"):
             with bpy.context.temp_override(**override):

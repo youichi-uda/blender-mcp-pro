@@ -14,6 +14,7 @@ import numpy as np
 from mathutils import Matrix
 from mathutils.kdtree import KDTree
 
+from . import checks
 from .animation import _get_fcurves
 
 
@@ -25,6 +26,7 @@ def object_mode_and_selection(only=None):
     mode = active.mode if active else 'OBJECT'
     together = [o for o in layer.objects if o.mode == mode] if mode != 'OBJECT' else []
     if mode != 'OBJECT':
+        checks.edit_mode_can_end()
         bpy.ops.object.mode_set(mode='OBJECT')
     selected = [o for o in layer.objects if o.select_get()]
     locked = [o for o in only or () if o.hide_select]       # these cannot be selected

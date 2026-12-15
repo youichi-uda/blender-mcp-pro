@@ -26,9 +26,8 @@ def _object_mode(*objects):
     modes = [(o, o.mode) for o in objects]
     active = view_layer.objects.active
     mode = active.mode if active else 'OBJECT'
-    if mode == 'EDIT' and active.type == 'ARMATURE' and _flat(active):
-        raise ValueError(_flat_note(active))
     if mode != 'OBJECT':
+        checks.edit_mode_can_end()
         bpy.ops.object.mode_set(mode='OBJECT')
     selected = [o for o in view_layer.objects if o.select_get()]
     hidden, linked = [], []
