@@ -267,17 +267,13 @@ _FACELESS = "it has no faces (a curve needs a bevel, an extrusion or a fill)"
 def _crashes_without_modifiers(objects):
     """Names of objects for which STL and PLY export with apply_modifiers=False crashes Blender before 5.2."""
     found = []
-    for obj in objects:
-        parts, todo = {obj}, [obj]
-        while todo:
-            coll = todo.pop().instance_collection
-            new = set(coll.all_objects) - parts if coll else set()
-            parts |= new
-            todo += new
-        if any(o.type in {"FONT", "SURFACE", "META", "CURVES"}
-               or o.type == "CURVE" and (o.modifiers or o.data.bevel_depth or o.data.extrude or o.data.bevel_object or o.data.dimensions == '2D')
-               for o in parts):
-            found.append(obj.name)
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:     # the list that the exporter goes through
+        o = inst.object.original
+        owner = inst.parent.original if inst.is_instance and inst.parent else o
+        if owner in objects and owner.name not in found and (
+                o.type in {"FONT", "SURFACE", "META", "CURVES"} or o.type == "CURVE" and (
+                    o.modifiers or o.data.bevel_depth or o.data.extrude or o.data.bevel_object or o.data.dimensions == '2D')):
+            found.append(owner.name)
     return found
 
 
@@ -374,7 +370,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
             raise ValueError(nothing)
         if format in ("STL", "PLY") and apply_modifiers is False and _STL_BY_VIEW and operator not in _OLD_EXPORTERS:
             # Blender itself crashes on these (fixed in 5.2)
-            curves = _crashes_without_modifiers([o for o in objects if left_out.get(o.name, _FACELESS) == _FACELESS])
+            curves = _crashes_without_modifiers(objects)
             if curves:
                 raise ValueError(f"This version of Blender can crash when it writes {export_utils._names(curves)} with apply_modifiers=False. "
                                  "Leave apply_modifiers out, or convert them to meshes first.")

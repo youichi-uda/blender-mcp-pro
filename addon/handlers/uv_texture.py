@@ -228,6 +228,7 @@ def _write_error(path):
 
 
 _BAKED = "bake_texture"  # custom property of the images that bake_texture makes
+_BAKE_NODE = re.compile(r"BakeTarget(\.\d{3})?")
 
 
 def _earlier_bake(obj, image_name, path):
@@ -238,11 +239,12 @@ def _earlier_bake(obj, image_name, path):
     """
     materials = {slot.material for slot in obj.material_slots if slot.material}
     held = [n.image for m in materials if m.node_tree for n in m.node_tree.nodes
-            if n.name.startswith("BakeTarget") and n.bl_idname == 'ShaderNodeTexImage']
+            if _BAKE_NODE.fullmatch(n.name) and n.bl_idname == 'ShaderNodeTexImage']
     for image in bpy.data.images:
         if (image.library is None and re.fullmatch(re.escape(image_name) + r"(\.\d{3})?", image.name)
                 and (image.get(_BAKED) or image in held) and _same_file(image.filepath_raw, path)):
-            users = {u for u in bpy.data.user_map(subset={image}).get(image, ()) if u.id_type not in ('SCREEN', 'WINDOWMANAGER')}
+            users = {u for u in bpy.data.user_map(subset={image}).get(image, ())
+                     if not isinstance(u, (bpy.types.Screen, bpy.types.WindowManager))}
             if users <= materials:
                 return image
     return None
@@ -255,7 +257,7 @@ def _same_file(a, b):
 def _bake_node(nodes):
     """(node, is it new): the BakeTarget of an earlier call, unless its output is in use."""
     for node in nodes:
-        if node.name.startswith("BakeTarget") and node.bl_idname == 'ShaderNodeTexImage' and not any(o.is_linked for o in node.outputs):
+        if _BAKE_NODE.fullmatch(node.name) and node.bl_idname == 'ShaderNodeTexImage' and not any(o.is_linked for o in node.outputs):
             return node, False
     node = nodes.new(type='ShaderNodeTexImage')
     node.name = node.label = "BakeTarget"
@@ -447,6 +449,12 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
         # Nodes that showed the old image show the new one.
         old_name = old_image.name
         bake_image.use_fake_user = old_image.use_fake_user
+        for key in old_image.keys():
+            bake_image[key] = old_image[key]
+            try:
+                bake_image.id_properties_ui(key).update_from(old_image.id_properties_ui(key))
+            except TypeError:
+                pass  # this kind of value has no limits or description
         if old_image.packed_file:
             bake_image.pack()
         old_image.user_remap(bake_image)

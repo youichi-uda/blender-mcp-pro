@@ -549,8 +549,8 @@ def _realize_at_output(node_group):
     return undo
 
 
-def _besides_mesh(obj, modifier_name, realized=False):
-    """Types of everything but its own mesh that this modifier alone makes: one entry per instance, and one per
+def _besides_own(obj, modifier_name, realized=False):
+    """Types of everything but its own mesh (or curves, or points) that this modifier alone makes: one entry per instance, and one per
     curves, points or volume part; realized: what is left after the instances became real geometry.
     Looked up on a copy, so that a hidden object counts too and nothing is changed."""
     trial = obj.copy()
@@ -561,6 +561,8 @@ def _besides_mesh(obj, modifier_name, realized=False):
         for m in list(trial.modifiers):
             if m.name != modifier_name:
                 trial.modifiers.remove(m)
+            else:
+                m.show_viewport = True  # applying works on a modifier that is off, too
         if realized:
             ng = trial.modifiers[0].node_group.copy()
             trial.modifiers[0].node_group = ng
@@ -575,7 +577,8 @@ def _besides_mesh(obj, modifier_name, realized=False):
             bpy.data.node_groups.remove(ng)
 
 
-_PART_NAMES = {'CURVE': "curves", 'CURVES': "curves", 'POINTCLOUD': "points", 'VOLUME': "a volume", 'GREASEPENCIL': "Grease Pencil strokes"}
+_KEEPS = {'MESH': "the mesh", 'CURVES': "the curves", 'POINTCLOUD': "the points", 'GREASEPENCIL': "the strokes"}  # what applying leaves
+_PART_NAMES = {'MESH': "a mesh", 'CURVE': "curves", 'CURVES': "curves", 'POINTCLOUD': "points", 'VOLUME': "a volume", 'GREASEPENCIL': "Grease Pencil strokes"}
 
 
 def apply_geometry_nodes(object_name, modifier_name=None):
@@ -601,15 +604,17 @@ def apply_geometry_nodes(object_name, modifier_name=None):
             return {"status": "error", "message": f"No Geometry Nodes modifier found on '{object_name}'"}
 
     mod_name = mod.name
-    parts = _besides_mesh(obj, mod_name) if obj.type == 'MESH' and mod.node_group else []
+    parts = _besides_own(obj, mod_name) if obj.type in _KEEPS and mod.node_group else []
     if parts and mod.node_group.library:
         return {"status": "error", "message": f"The node group '{mod.node_group.name}' is linked from another file and makes instances "
                                               "(or curves or points), which Blender drops when it applies the modifier. "
                                               "Make the node group local first"}
-    lost = sorted({_PART_NAMES.get(kind, kind.lower()) for kind in _besides_mesh(obj, mod_name, realized=True)}) if parts else []
+    # Only instances on a mesh can be made real here
+    lost = _besides_own(obj, mod_name, realized=True) if parts and obj.type == 'MESH' else parts
     if lost:
-        return {"status": "error", "message": f"Modifier '{mod_name}' makes {' and '.join(lost)} besides the mesh, which Blender drops "
-                                              "when it applies the modifier. Turn them into a mesh in the node group first"}
+        names = " and ".join(sorted({_PART_NAMES.get(kind, kind.lower()) for kind in lost}))
+        return {"status": "error", "message": f"Modifier '{mod_name}' makes {names} (itself or as instances) besides {_KEEPS[obj.type]}, which "
+                                              "Blender drops when it applies the modifier. Change that in the node group first"}
     warnings = []
     above = list(obj.modifiers)[:list(obj.modifiers).index(mod)]
     if above:
