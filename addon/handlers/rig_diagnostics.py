@@ -8,7 +8,7 @@ from mathutils import Matrix, Vector
 from mathutils.kdtree import KDTree
 
 from . import checks
-from .rigging import _edit_bones, _meshes_of, _sync
+from .rigging import _edit_bones, _meshes_of, _moved, _shape, _sync
 
 
 # Names that say left or right, but not "Bright" or "copyright"
@@ -381,7 +381,7 @@ def normalize_weights(object_name, armature_name=None, limit_per_vertex=4):
     if obj is None or obj.type != 'MESH':
         return {"status": "error", "message": f"Mesh object '{object_name}' not found"}
     limit_per_vertex = checks.number("limit_per_vertex", limit_per_vertex, low=1, integer=True)
-    if obj.mode == 'EDIT':
+    if obj.data.is_editmode:
         return {"status": "error", "message": f"Mesh '{object_name}' is in Edit Mode. Switch to Object Mode first."}
 
     if armature_name:
@@ -399,11 +399,12 @@ def normalize_weights(object_name, armature_name=None, limit_per_vertex=4):
     warnings = []
     deform_indices = {vg.index for vg in obj.vertex_groups if vg.name in deform_groups}
     if not deform_indices:
-        if armature_name:
-            return {"status": "error", "message": f"No vertex group of '{object_name}' belongs to a deform bone of '{armature_name}'."}
+        if rigs:
+            names = "', '".join(rig.name for rig in rigs)
+            return {"status": "error", "message": f"No vertex group of '{object_name}' belongs to a deform bone of '{names}'."}
         deform_indices = {vg.index for vg in obj.vertex_groups}
         if deform_indices:
-            warnings.append("No vertex group belongs to a bone of a rig, so all vertex groups were normalized together. "
+            warnings.append("The mesh follows no rig, so all vertex groups were normalized together. "
                             "Give armature_name to leave groups that are not bones alone.")
     locked = {i for i in deform_indices if obj.vertex_groups[i].lock_weight}
     if locked:
@@ -630,7 +631,20 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
     def flip(name):
         return name[:-len(src_suffix)] + dst_suffix
 
-    with _edit_bones(armature_obj) as edit_bones:
+    # A bone connected to an overwritten one, and not mirrored itself, gets a new head
+    _sync(armature_obj)
+    bones = armature_obj.data.bones
+    mirrored = {flip(b.name): b for b in bones if b.name.endswith(src_suffix)}
+    for name, src in mirrored.items():
+        tail = Vector((-src.tail_local.x, src.tail_local.y, src.tail_local.z))
+        for child in bones[name].children if name in bones else ():
+            if child.use_connect and child.name not in mirrored and (child.tail_local - tail).length <= 1e-6:
+                return {"status": "error", "message": f"Bone '{child.name}' is connected to '{name}' and would have no length: "
+                                                      "its tail is where the mirrored bone ends. Disconnect it (use_connect) "
+                                                      "or move its tail first. Nothing was changed."}
+
+    with _edit_bones(armature_obj, one_side=True) as edit_bones:
+        before = _shape(edit_bones)
         source_bones = [b for b in edit_bones if b.name.endswith(src_suffix)]
         pairs = [(src, edit_bones.get(flip(src.name)) or edit_bones.new(flip(src.name))) for src in source_bones]
         for _src, dst in pairs:
@@ -652,9 +666,12 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
         for src, dst in pairs:
             dst.use_connect = src.use_connect
         created = [dst.name for _src, dst in pairs]
+        moved = [name for name in _moved(before, edit_bones, None) if name not in created]
 
     meshes = _meshes_of(armature_obj)
     weights, warnings = [], []
+    if moved:
+        warnings.append(f"Connected bones moved along: {', '.join(moved)}.")
     if not created:
         warnings.append(f"No bone name ends in {src_suffix}, so nothing was mirrored. fix_bone_names changes names like "
                         "Arm_L or l_Arm to Arm.L.")

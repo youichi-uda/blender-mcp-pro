@@ -71,15 +71,25 @@ def _object_mode(*objects):
 
 
 @contextmanager
-def _edit_bones(armature_obj):
-    """The edit bones of an armature. A rig that the user is editing stays in Edit Mode."""
-    if armature_obj.data.is_editmode:
-        yield armature_obj.data.edit_bones
-        _sync(armature_obj)
-    else:
-        with _object_mode(armature_obj):
-            bpy.ops.object.mode_set(mode='EDIT')
+def _edit_bones(armature_obj, one_side=False):
+    """The edit bones of an armature. A rig that the user is editing stays in Edit Mode.
+
+    one_side: X-Axis Mirror, when it is on, does not change the bones of the other side.
+    """
+    mirror = armature_obj.data.use_mirror_x
+    if one_side and mirror:
+        armature_obj.data.use_mirror_x = False
+    try:
+        if armature_obj.data.is_editmode:
             yield armature_obj.data.edit_bones
+            _sync(armature_obj)
+        else:
+            with _object_mode(armature_obj):
+                bpy.ops.object.mode_set(mode='EDIT')
+                yield armature_obj.data.edit_bones
+    finally:
+        if one_side and mirror:
+            armature_obj.data.use_mirror_x = True
 
 
 def _sync(armature_obj):
@@ -147,7 +157,7 @@ def add_bone(armature_name, bone_name, head=(0, 0, 0), tail=(0, 0, 1), parent_bo
     if parent_bone is not None and parent_bone not in armature_obj.data.bones:
         return {"status": "error", "message": f"Parent bone '{parent_bone}' not found"}
 
-    with _edit_bones(armature_obj) as edit_bones:
+    with _edit_bones(armature_obj, one_side=True) as edit_bones:
         bone = edit_bones.new(bone_name)
         bone.head = head
         bone.tail = tail
@@ -221,7 +231,8 @@ def set_bone_property(armature_name, bone_name, property, value):
             warnings.append(f"The head moved to the tail of '{parent.name}': {[round(c, 5) for c in bone.head]}.")
         moved = _moved(before, edit_bones, bone_name)
     if moved:
-        warnings.append(f"Connected bones moved along: {', '.join(moved)}.")
+        warnings.append(f"{'Other' if armature_obj.data.use_mirror_x else 'Connected'} bones moved along"
+                        f"{' (X-Axis Mirror is on)' if armature_obj.data.use_mirror_x else ''}: {', '.join(moved)}.")
     if property == "roll" and abs(value) > 2 * math.pi:
         warnings.append(f"roll is in radians: {value:g} is {math.degrees(value) % 360:.4g} degrees.")
     warnings.append(checks.shared_note(armature_obj))
@@ -770,7 +781,7 @@ def create_vertex_group(object_name, group_name, vertex_indices=None, weight=1.0
 
     checks.text("group_name", group_name)
     checks.number("weight", weight, low=0)
-    if obj.mode == 'EDIT':
+    if obj.data.is_editmode:
         return {"status": "error", "message": f"Mesh '{object_name}' is in Edit Mode. Switch to Object Mode first."}
     count = len(obj.data.vertices)
     vertices = sorted({checks.number("vertex_indices", i, low=0, high=count - 1, integer=True) for i in vertex_indices or ()})

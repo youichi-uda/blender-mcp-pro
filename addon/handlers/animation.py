@@ -32,8 +32,12 @@ def _own_curves(owner):
         return list(_get_fcurves(action))
     if ad.action_slot is None:
         return []
+    return _slot_curves(action, ad.action_slot)
+
+
+def _slot_curves(action, slot):
     return [fc for layer in action.layers for strip in layer.strips for bag in getattr(strip, "channelbags", ())
-            if bag.slot_handle == ad.action_slot.handle for fc in bag.fcurves]
+            if bag.slot_handle == slot.handle for fc in bag.fcurves]
 
 
 def _animated_blocks(obj):
@@ -65,7 +69,8 @@ def _split_index(data_path, index):
         return m.group(1), int(m.group(2))
     base, _, axis = data_path.rpartition(".")
     if base and axis.lower() in ("x", "y", "z", "w"):
-        return base, "xyzw".index(axis.lower())
+        w_first = base.endswith(("rotation_quaternion", "rotation_axis_angle"))
+        return base, ("wxyz" if w_first else "xyzw").index(axis.lower())
     return data_path, index
 
 
@@ -113,11 +118,24 @@ def _no_keys(obj, data_path, index, frame=None):
     if not any(_own_curves(block) for _prefix, block in _animated_blocks(obj)):
         return {"status": "error", "message": f"Object '{obj.name}' has no animation data"}
     what = f"'{data_path}' of '{obj.name}'" + (f", index {index}" if index >= 0 else "")
-    if not found:
-        return {"status": "error", "message": f"No keyframes found for {what}."}
     frames = sorted({round(kp.co[0], 3) for fc in found for kp in fc.keyframe_points})
+    if not frames:
+        return {"status": "error", "message": f"No keyframes found for {what}."}
     shown = ", ".join(f"{f:g}" for f in frames[:20]) + (", ..." if len(frames) > 20 else "")
-    return {"status": "error", "message": f"No keyframe found at frame {frame} for {what}. Keyframes are at: {shown}."}
+    note = _tweak_note(found[0].id_data, obj)
+    return {"status": "error", "message": f"No keyframe found at frame {frame} for {what}. Keyframes are at: {shown}."
+                                          + (f" {note}" if note else "")}
+
+
+def _tweak_note(action, obj):
+    """How the frames of a strip that is edited in the NLA relate to those of the scene."""
+    for _prefix, block in _animated_blocks(obj):
+        ad = getattr(block, "animation_data", None)
+        if ad and ad.use_tweak_mode and ad.action == action:
+            first = action.frame_range[0]
+            return (f"'{block.name}' is in NLA Tweak Mode and these are frames of the action: its frame {first:g} is frame "
+                    f"{ad.nla_tweak_strip_time_to_scene(first):g} of the scene.")
+    return None
 
 
 def _keys_at(curves, frame, warnings):
@@ -143,6 +161,18 @@ def _check_fits(action, obj):
     if kinds and "OBJECT" not in kinds:
         raise ValueError(f"Action '{action.name}' animates {', '.join(sorted(kinds))} data, not objects: "
                          f"it would not move '{obj.name}'.")
+
+
+def _unkeyable(fc):
+    """Why Blender adds no keyframe to this F-curve, or None."""
+    if fc.lock or (fc.group and fc.group.lock):
+        return "is locked. Unlock it first."
+    if len(fc.sampled_points):
+        return "holds baked samples, which take no keyframes."
+    for m in fc.modifiers:
+        if m.type in ("GENERATOR", "FNGENERATOR") and not m.use_additive and not m.mute:
+            return f"has a {m.type} modifier that replaces its keyframes. Remove or mute it first."
+    return None
 
 
 def set_frame(frame):
@@ -181,6 +211,8 @@ def set_frame_range(start, end, fps=None):
 def _key_value(struct, name, data_path, index, value):
     """The value for the whole property, checked against its type."""
     rna = None if name.startswith("[") else struct.bl_rna.properties[name]
+    if rna and not rna.is_animatable:
+        raise ValueError(f"'{data_path}' cannot be animated.")
     current = struct[name[2:-2]] if rna is None else getattr(struct, name)
     is_array = rna.is_array if rna and hasattr(rna, "is_array") else hasattr(current, "__len__") and not isinstance(current, str)
     if is_array:
@@ -243,9 +275,11 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
     data_path, index = _split_index(data_path, index)
     struct, name, owner, path = _resolve(obj, data_path)
     value = _key_value(struct, name, data_path, index, value)
-    if any(fc.lock or (fc.group and fc.group.lock) for fc in _own_curves(owner)
-           if fc.data_path == path and index in (-1, fc.array_index)):
-        return {"status": "error", "message": f"The animation channel '{data_path}' of '{object_name}' is locked. Unlock it first."}
+    for fc in _own_curves(owner):
+        reason = _unkeyable(fc) if fc.data_path == path and index in (-1, fc.array_index) else None
+        if reason:
+            return {"status": "error", "message": f"The animation channel '{data_path}' (index {fc.array_index}) of "
+                                                  f"'{object_name}' {reason}"}
 
     custom = name.startswith("[")
     old = checks.plain(struct[name[2:-2]] if custom else getattr(struct, name))
@@ -291,7 +325,12 @@ def delete_keyframe(object_name, frame, data_path, index=-1):
 
     checks.number("frame", frame)
     data_path, index, curves = _curves_of(obj, data_path, index)
-    keys = [(fc, kp) for fc in curves for kp in fc.keyframe_points if abs(kp.co[0] - frame) < 0.01]
+    at = frame
+    if curves:
+        ad = _resolve(obj, data_path)[2].animation_data
+        if ad.use_tweak_mode:       # Blender takes the frame of the scene, the keys have those of the action
+            at = ad.nla_tweak_strip_time_to_scene(frame, invert=True)
+    keys = [(fc, kp) for fc in curves for kp in fc.keyframe_points if abs(kp.co[0] - at) < 0.01]
     if not keys:
         return _no_keys(obj, data_path, index, frame)
     if any(fc.lock or (fc.group and fc.group.lock) for fc, _kp in keys):
@@ -373,6 +412,7 @@ def get_keyframes(object_name, data_path=None):
     if ad and ad.action and getattr(ad, "action_slot", True) is None and len(ad.action.slots):
         warnings.append(f"Action '{ad.action.name}' is assigned without a slot, so it does not move '{object_name}'. "
                         "assign_action sets one.")
+    warnings += dict.fromkeys(_tweak_note(fc.id_data, obj) for _path, fc in curves)
     return checks.with_warnings({"status": "ok", "object": object_name, "fcurves": result}, warnings)
 
 
@@ -447,6 +487,39 @@ def list_actions():
     return {"status": "ok", "actions": actions}
 
 
+def _slot_to_push(action, obj, warnings):
+    """Of an action with several slots: the one that moves the object now, else the one with its name, else the first."""
+    ad = obj.animation_data
+    if ad and ad.action == action and ad.action_slot:
+        return ad.action_slot
+    suitable = [s for s in action.slots if s.target_id_type in ("OBJECT", "UNSPECIFIED")]
+    named = [s for s in suitable if s.name_display == obj.name]
+    if not named:
+        warnings.append(f"The action has several slots ({', '.join(s.name_display for s in suitable)}); "
+                        f"'{suitable[0].name_display}' is used.")
+    return (named or suitable)[0]
+
+
+def _new_strip(track, action, start, slot, span):
+    """A strip that plays this slot. Blender itself takes the slot with the name of the object, or none.
+
+    span: first and last frame of a slot that Blender would not take.
+    """
+    own = (action.use_frame_range, action.frame_start, action.frame_end)
+    if span and not own[0]:
+        action.use_frame_range = True       # the strip gets its length when it is made
+        action.frame_start, action.frame_end = span
+    try:
+        strip = track.strips.new(name=action.name, start=start, action=action)
+    finally:
+        if span and not own[0]:
+            action.frame_start, action.frame_end = own[1:]
+            action.use_frame_range = False
+    if slot:
+        strip.action_slot = slot
+    return strip
+
+
 def push_action_to_nla(object_name, action_name=None, start_frame=None, track_name=None):
     """Push an action to the NLA editor as a strip.
 
@@ -470,12 +543,22 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
     if track_name is not None:
         checks.text("track_name", track_name)
 
-    # Determine start frame
     warnings = []
+    slot = span = None
+    curves = list(_get_fcurves(action))
+    if len(getattr(action, "slots", ())) > 1:
+        slot = _slot_to_push(action, obj, warnings)
+        curves = _slot_curves(action, slot)
+        ranges = [fc.range() for fc in curves if len(fc.keyframe_points) or len(fc.sampled_points)]
+        if ranges:
+            span = (min(r[0] for r in ranges), max(r[1] for r in ranges))
+
+    # Determine start frame
     if start_frame is None:
-        start_frame = int(action.frame_range[0])
-        if not checks.same(start_frame, action.frame_range[0]):
-            warnings.append(f"The action starts at frame {action.frame_range[0]:g}, the strip at {start_frame}.")
+        first = span[0] if span and not action.use_frame_range else action.frame_range[0]
+        start_frame = int(first)
+        if not checks.same(start_frame, first):
+            warnings.append(f"The action starts at frame {first:g}, the strip at {start_frame}.")
     else:
         start_frame = checks.number("start_frame", start_frame, integer=True)
 
@@ -487,14 +570,14 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
         track.name = track_name if track_name is not None else action.name
 
     try:
-        strip = track.strips.new(name=action.name, start=start_frame, action=action)
+        strip = _new_strip(track, action, start_frame, slot, span if slot and slot.name_display != obj.name else None)
     except RuntimeError:
         return {"status": "error", "message": f"Track '{track.name}' has no room for '{action.name}' at frame {start_frame}: "
                                               "another strip is there. Use another start_frame or track_name."}
     if getattr(action, "slots", None) and strip.action_slot is None:
         strip.action_slot = strip.action_suitable_slots[0]
 
-    if not any(True for _fc in _get_fcurves(action)):
+    if not curves:
         warnings.append(f"Action '{action.name}' has no keyframes.")
     if track.mute or not ad.use_nla:
         warnings.append(f"{'Track ' + repr(track.name) if track.mute else 'The NLA of this object'} is muted, so the strip has no effect.")

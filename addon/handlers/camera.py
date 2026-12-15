@@ -170,11 +170,7 @@ def frame_selected_objects(camera_name, object_names):
     # Combined bounding box in world space
     bpy.context.view_layer.update()
     warnings = []
-    all_coords = []
-    for t in targets:
-        all_coords += checks.world_corners(t) or [t.matrix_world.translation.copy()]
-    bbox_min = mathutils.Vector([min(c[i] for c in all_coords) for i in range(3)])
-    bbox_max = mathutils.Vector([max(c[i] for c in all_coords) for i in range(3)])
+    all_coords, bbox_min, bbox_max = _bounds(targets)
     center = (bbox_min + bbox_max) / 2.0
     max_extent = max(bbox_max - bbox_min)
     if max_extent < 1e-6:
@@ -205,6 +201,11 @@ def frame_selected_objects(camera_name, object_names):
     # What the camera really sees, after constraints and parents
     bpy.context.view_layer.update()
     matrix = obj.matrix_world
+    planned = center
+    all_coords, bbox_min, bbox_max = _bounds(targets)
+    center = (bbox_min + bbox_max) / 2.0
+    if (center - planned).length > 1e-4 * max(1.0, distance):
+        warnings.append(f"Some of the objects move along with '{camera_name}' (they are parented to it), so it cannot frame them.")
     if cam.type != 'PANO' and not _in_picture(cam, [matrix.normalized().inverted() @ c for c in all_coords]):
         names = ", ".join(c.name for c in obj.constraints if not c.mute)
         warnings.append(f"Not all of the objects are in the picture of '{camera_name}'"
@@ -220,6 +221,15 @@ def frame_selected_objects(camera_name, object_names):
         "framed_objects": object_names,
         "bounding_box_center": list(center),
     }, warnings)
+
+
+def _bounds(targets):
+    """(points, minimum, maximum) of objects in world space."""
+    points = []
+    for t in targets:
+        points += checks.world_corners(t) or [t.matrix_world.translation.copy()]
+    return (points, mathutils.Vector([min(p[i] for p in points) for i in range(3)]),
+            mathutils.Vector([max(p[i] for p in points) for i in range(3)]))
 
 
 def _picture(cam):
