@@ -434,7 +434,8 @@ def _bake_meshes(objects, scope):
     try:
         # Modifiers may read the pose and the instances of other objects: change only the object that is captured
         makers = _instances(objects, scope)
-        alone = [o for o in nodes if o in makers or armatures.get(o)]
+        exact = hasattr(bpy.types.Object, "evaluated_geometry")     # older Blender can miss some makers
+        alone = [o for o in nodes if o in makers or armatures.get(o) or not exact]
         if alone:
             group = _realize_group()
         for obj in alone:
@@ -498,8 +499,8 @@ def _curve_stand_in(obj, mesh, extra):
     """
     own = list(obj.data.materials)
     shown = list(mesh.materials)
-    for i, (slot, material) in enumerate(zip(obj.material_slots, shown)):
-        if slot.link == 'OBJECT' and material == own[i]:
+    for i, (slot, material, original) in enumerate(zip(obj.material_slots, shown, own)):
+        if slot.link == 'OBJECT' and material == original:
             shown[i] = slot.material
     if any(shown) and not all(shown):       # the exporter skips empty slots of curves
         empty = bpy.data.materials.new("Default")
@@ -509,7 +510,9 @@ def _curve_stand_in(obj, mesh, extra):
     extra += [data, holder]
     obj.data = data
     for slot in obj.material_slots:
-        slot.link = 'DATA'
+        if slot.link == 'OBJECT':
+            slot.material = None        # or Blender keeps counting it as a user
+            slot.link = 'DATA'
     index = np.empty(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("material_index", index)
     for materials in (data.materials, mesh.materials):
