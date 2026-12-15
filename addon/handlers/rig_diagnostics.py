@@ -502,11 +502,12 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
         if name in bones and name.endswith(src_suffix) and flip(name) not in groups:
             created.append(groups.new(name=flip(name)).name)
 
-    tree = KDTree(len(points))
+    tree, others = KDTree(len(points)), KDTree(len(points))     # source half, other half
     for i, p in enumerate(points):
-        if p.x * sign > on_plane:
-            tree.insert(p, i)
+        if abs(p.x) > on_plane:
+            (tree if p.x * sign > 0 else others).insert(p, i)
     tree.balance()
+    others.balance()
 
     index_to_name = {vg.index: vg.name for vg in groups if vg.name in bones}
     old = [{index_to_name[g.group]: g.weight for g in v.groups if g.group in index_to_name}
@@ -537,6 +538,14 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
             if twin is None or distance > reach:
                 alone += 1
                 continue
+            # Several vertices in one place (split seams, overlapping parts): pair them in their order
+            same = sorted(index for _c, index, _d in tree.find_range(points[twin], on_plane))
+            if any(old[index] != old[twin] for index in same):
+                here = sorted(index for _c, index, _d in others.find_range(p, on_plane))
+                if len(here) != len(same):
+                    alone += 1
+                    continue
+                twin = same[here.index(i)]
             new = {flip(name): weight for name, weight in old[twin].items()}
             mirrored += 1
         for name in old[i]:
@@ -582,7 +591,7 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
         return {"status": "error", "message": f"Invalid direction '{direction}'. Use LEFT_TO_RIGHT or RIGHT_TO_LEFT"}
 
     if mirror_weights:
-        editing = [m.name for m in _meshes_of(armature_obj) if m.mode == 'EDIT']
+        editing = [m.name for m in _meshes_of(armature_obj) if m.data.is_editmode]
         if editing:
             return {"status": "error", "message": f"Mesh '{editing[0]}' is in Edit Mode. Switch to Object Mode "
                                                   "first. Nothing was changed."}
@@ -661,7 +670,7 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
         "direction": direction,
         "bones_mirrored": len(created),
         "bones": created,
-        "weights_mirrored": any("skipped" not in w for w in weights),
+        "weights_mirrored": any(w.get("vertices_mirrored") for w in weights),
         "meshes": weights,
         "warnings": warnings,
     }

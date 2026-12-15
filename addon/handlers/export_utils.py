@@ -11,6 +11,8 @@ import re
 import bpy
 import numpy as np
 
+from mathutils import Matrix
+
 from .animation import _get_fcurves
 
 
@@ -68,6 +70,14 @@ def _remap_shape_key_drivers(old, new):
                             target.id = new
 
 
+def _sheared(matrix):
+    """True if a matrix has no exact location, rotation and scale."""
+    matrix = matrix.to_3x3()
+    size = max(abs(v) for row in matrix for v in row)
+    rebuilt = Matrix.LocRotScale(*matrix.to_4x4().decompose()).to_3x3()
+    return any(abs(a - b) > 1e-5 * size for x, y in zip(matrix, rebuilt) for a, b in zip(x, y))
+
+
 class TransformError(RuntimeError):
     """Raised after everything was put back."""
 
@@ -81,14 +91,21 @@ class AppliedTransforms:
         self.skipped = []       # names of lights, cameras, ...: nothing to apply their transform to
         self._transforms = []   # (object, {prop: value})
         self._data = []         # (object, holder of the original data, backup or None)
+        self._saved = set()
 
-    def _save(self, obj, holders):
-        for o in [obj, *obj.children]:
+    def _save_transforms(self, *objects):
+        for obj in objects:
             values = {}
             for prop in _TRANSFORM_PROPS:
-                value = getattr(o, prop)
+                value = getattr(obj, prop)
                 values[prop] = value if isinstance(value, float) else value.copy() if hasattr(value, "copy") else tuple(value)
-            self._transforms.append((o, values))
+            self._transforms.append((obj, values))
+
+    def _save(self, obj, holders):
+        if obj in self._saved:
+            return
+        self._saved.add(obj)
+        self._save_transforms(obj, *obj.children)
         if obj.data is None:
             return
         holder = holders.setdefault(obj.data.as_pointer(), [obj.data])
@@ -121,8 +138,9 @@ class AppliedTransforms:
                 if changed.asset_data:      # ID.copy() leaves it behind
                     backup.asset_mark()
                     backup.asset_data = changed.asset_data
+                fake_user = changed.use_fake_user
                 changed.user_remap(backup)
-                backup.use_fake_user = changed.use_fake_user
+                backup.use_fake_user = fake_user
                 holder[0] = backup
             bpy.data.batch_remove([changed])
             if backup is not None:
@@ -140,7 +158,10 @@ class AppliedTransforms:
 def apply_transforms(objects, location=True, rotation=True, scale=True):
     """Apply transforms to every object, or to none of them.
 
-    Parents go first, because applying a parent moves its transform to the children.
+    Parents go first, because applying a parent moves its transform to the
+    children. Blender stores that as location, rotation and scale, which cannot
+    hold the shear of a rotated child of a non-uniformly scaled parent, so the
+    rest goes into the mesh of the child.
     Objects that share their mesh get their own copy first. Selection, active
     object and visibility are not touched. Returns AppliedTransforms: call
     commit() to finish or rollback() to undo. On an error everything is rolled
@@ -171,8 +192,13 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             todo = [o for o in members if _has_transform(o, location, rotation, scale)]
             for obj in todo:    # first all copies: each one makes Blender rebuild its dependency graph
                 state._save(obj, holders)
-            if todo:
-                bpy.context.view_layer.update()
+            if not todo:
+                continue
+            bpy.context.view_layer.update()
+            sheared = [child for obj in todo for child in obj.children if _sheared(child.matrix_world)]
+            below = {}      # depth -> [(object, its world matrix)] of the sheared children and all below them
+            for obj in dict.fromkeys(o for child in sheared for o in (child, *child.children_recursive)):
+                below.setdefault(len(_parents(obj)), []).append((obj, obj.matrix_world.copy()))
             for obj in todo:
                 with bpy.context.temp_override(object=obj, active_object=obj,
                                                selected_objects=[obj], selected_editable_objects=[obj]):
@@ -180,6 +206,24 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 if 'FINISHED' not in result:
                     raise RuntimeError("Blender cancelled the operation")
                 state.applied.append(obj.name)
+            for _depth, kept in sorted(below.items()):
+                for obj, _world in kept:
+                    if obj.data is None or obj.type in _NO_TRANSFORM_DATA:
+                        state._save_transforms(obj)
+                    elif obj in moving and obj.type in {'MESH', 'CURVE', 'SURFACE', 'LATTICE'}:
+                        state._save(obj, holders)
+                    else:
+                        raise RuntimeError(
+                            "it is rotated under a parent with non-uniform scale and would be distorted. "
+                            + ("Convert it to a mesh first" if obj in moving else "Include it in the objects"))
+                bpy.context.view_layer.update()
+                for obj, world in kept:
+                    if obj.data is None or obj.type in _NO_TRANSFORM_DATA:
+                        obj.matrix_world = world        # the place is exact, only the shear is lost
+                    elif obj.type == 'LATTICE':
+                        obj.data.transform(obj.matrix_world.inverted() @ world)
+                    else:
+                        obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
     except Exception as e:
         state.rollback()
         raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip().rstrip('.')}.") from e
@@ -229,10 +273,11 @@ def _gltf_scope(objects, use_selection):
     for scene in bpy.data.scenes:
         layer = scene.view_layers.get(name) or scene.view_layers[0]
         name = layer.name
-        if scene != current:
-            for obj in scene.objects:
-                if not use_selection or obj.select_get(view_layer=layer):
-                    scope.setdefault(obj, []).append((scene, layer))
+        if (scene, layer) == (current, bpy.context.view_layer):
+            continue
+        for obj in scene.objects:
+            if not use_selection or obj.select_get(view_layer=layer):
+                scope.setdefault(obj, []).append((scene, layer))
 
     queue, seen, children = list(scope), set(), None
     while queue:
@@ -418,6 +463,47 @@ def evaluated_meshes(objects, scope):
         bpy.context.view_layer.update()
 
 
+def _instance_counts(objects, scope):
+    """{object name: number of Geometry Nodes instances} for the objects that make any."""
+    candidates = [o for o in objects if any(m.type == 'NODES' for m in live_modifiers(o))]
+    counts, graphs = {}, {}
+    _evaluate(candidates, scope, lambda obj, _evaluated, graph: graphs.setdefault(graph, set()).add(obj))
+    for graph, members in graphs.items():
+        for item in graph.object_instances:
+            if item.is_instance and item.parent and item.parent.original in members:
+                counts[item.parent.original] = counts.get(item.parent.original, 0) + 1
+    return counts
+
+
+@contextlib.contextmanager
+def _realized_instances(objects):
+    """Turn Geometry Nodes instances into geometry while the block runs: the glTF exporter skips instances."""
+    group, added = None, []
+    try:
+        if objects:
+            group = bpy.data.node_groups.new("Export_Realize", 'GeometryNodeTree')
+            if hasattr(group, "interface"):
+                for in_out in ('INPUT', 'OUTPUT'):
+                    group.interface.new_socket("Geometry", in_out=in_out, socket_type='NodeSocketGeometry')
+            else:
+                group.inputs.new('NodeSocketGeometry', "Geometry")
+                group.outputs.new('NodeSocketGeometry', "Geometry")
+            start, realize, end = (group.nodes.new(t) for t in (
+                'NodeGroupInput', 'GeometryNodeRealizeInstances', 'NodeGroupOutput'))
+            group.links.new(start.outputs[0], realize.inputs[0])
+            group.links.new(realize.outputs[0], end.inputs[0])
+        for obj in objects:
+            mod = obj.modifiers.new("Export_Realize", 'NODES')
+            added.append((obj, mod))
+            mod.node_group = group
+        yield
+    finally:
+        for obj, mod in added:
+            obj.modifiers.remove(mod)
+        if group:
+            bpy.data.node_groups.remove(group)
+
+
 def export_gltf(objects, apply_modifiers=None, **kwargs):
     """bpy.ops.export_scene.gltf with modifiers handled by modifier_plan(). Returns the reply fields."""
     if apply_modifiers is False:
@@ -432,9 +518,18 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
         baked = set(bake)
         written = modified if export_apply else [o for o in modified if o in baked]
         hidden = _evaluate(written, scope, lambda *_: None)
-        with evaluated_meshes(bake, scope):
-            bpy.ops.export_scene.gltf(export_apply=export_apply, **kwargs)
+        counts = _instance_counts(written, scope)
+        fixed = [o for o in counts if o.library or o.override_library]
+        with _realized_instances([o for o in counts if o not in fixed]):
+            with evaluated_meshes(bake, scope):
+                bpy.ops.export_scene.gltf(export_apply=export_apply, **kwargs)
 
+    if fixed:
+        warnings.append(f"Geometry Nodes instances of {_names(o.name for o in fixed)} are not in the file: the object is "
+                        "linked from another .blend file. Make it local first.")
+    if len(counts) > len(fixed):
+        warnings.append("Geometry Nodes instances were written as plain geometry, not as separate objects: " + ", ".join(
+            f"'{o.name}' ({n} instances)" for o, n in list(counts.items())[:10] if o not in fixed) + ".")
     if hidden:
         warnings.append(f"Modifiers not applied on {_names(o.name for o in hidden)}: Blender does not evaluate objects that "
                         "are disabled in the viewport or in an excluded collection. Show them, then export again.")
@@ -599,8 +694,8 @@ def lost_actions(objects, fmt):
         names = {ad.action.name for ad in animated if ad.action}
         names |= {s.action.name for ad in animated for t in ad.nla_tracks for s in t.strips if s.action}
         return [(n, f"a {fmt} export writes no animation") for n in sorted(names)]
-    if fmt == "FBX" and on_objects:
-        return []       # the FBX exporter writes every action that fits an animated object
+    if fmt == "FBX" and on_objects and any(_action_kinds(a) & {'OBJECT', 'UNSPECIFIED'} for a in bpy.data.actions):
+        return []       # the FBX exporter writes every action that fits an object with animation data
     if fmt not in ("FBX", "GLTF", "GLB"):
         return []
 
@@ -614,6 +709,9 @@ def lost_actions(objects, fmt):
         if ad.action and getattr(ad, "action_slot", True):
             kept.add(ad.action.name)
         for track in ad.nla_tracks:
+            for strip in track.strips:
+                if strip.action and strip.mute:
+                    known[strip.action.name] = f"its strip in NLA track '{track.name}' is muted"
             strips = [s for s in track.strips if s.action and not s.mute]
             for strip in strips:
                 if not getattr(strip, "action_slot", True):
