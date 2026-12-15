@@ -82,7 +82,7 @@ def _log(msg):
 
 _STOPPED = {"status": "error", "message": "The server in Blender was stopped before the command was done.",
             "hint": "Start it again: N panel > BM Pro > Start Server."}
-_READ_ONLY = ("get_", "list_", "search_", "analyze_", "diagnose_", "save_blend_copy", "open_blend")
+_READ_ONLY = ("get_", "list_", "search_", "analyze_", "diagnose_", "export_", "batch_export", "save_blend_copy", "open_blend")
 _TIMER_INTERVAL = 0.05  # 50ms — same responsiveness as old modal
 _RESULT_TIMEOUT = 120.0  # the MCP server waits 130 seconds
 _WATCHDOG_INTERVAL = 2.0  # check every 2s that the processor is alive

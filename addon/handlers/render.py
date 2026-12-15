@@ -218,7 +218,7 @@ def _view_suffixes(scene):
 def _size(scene, path):
     """Width and height of the picture that was written."""
     render = scene.render
-    if render.use_border and render.use_crop_to_border:
+    if render.use_border and render.use_crop_to_border or render.use_multiview:      # two views can be side by side
         image = bpy.data.images.load(path, check_existing=False)
         try:
             return list(image.size)

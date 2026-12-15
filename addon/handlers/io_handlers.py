@@ -140,8 +140,11 @@ def import_file(filepath, format=None):
     new_objects = [obj.name for obj in bpy.data.objects if obj not in existing["objects"]]
     reply = {"status": "success", "format": format, "imported_objects": new_objects, "count": len(new_objects)}
     if _world_light() != world:
-        reply["warnings"] = [f"The file has an environment light, and Blender put it into the world of the scene ('{scene.world.name}')."]
+        reply["warnings"] = [f"The file has an environment light, and Blender changed the world of the scene for it ('{scene.world.name}')."]
     if not new_objects:
+        for obj in selected:
+            obj.select_set(True)
+        objects.active = active
         other = ["light for the world"] if "warnings" in reply else []
         other += [f"{len(new)} {coll.replace('_', ' ')}" for coll in _IMPORTED_DATA
                  if (new := set(getattr(bpy.data, coll)) - existing[coll])]
@@ -188,12 +191,16 @@ _NOT_WRITTEN = {
 
 def _no_faces(format, obj, graph, modifiers=True):
     """True if the exporter writes nothing of this object because it has no faces, e.g. a curve without thickness."""
-    if obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"} or any(m.type == 'NODES' for m in obj.modifiers):
-        return False        # nodes can make instances
+    if obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"}:
+        return False
     if format not in ("STL", "PLY", "GLTF", "GLB") or obj.type == "MESH" and format == "PLY":
         return False        # edges and points of a mesh are written
-    if obj.type == "MESH" and not modifiers:
-        return not len(obj.data.polygons)
+    if obj.type == "MESH" and (not modifiers or format != "STL"):
+        # glTF can leave the modifiers out to keep shape keys
+        if len(obj.data.polygons) or not modifiers:
+            return not len(obj.data.polygons)
+    if any(m.type == 'NODES' or m.show_viewport != m.show_render for m in obj.modifiers):
+        return False        # nodes can make instances, and some exporters take the render settings
     evaluated = obj.evaluated_get(graph)
     if obj.type == "MESH":
         return not len(evaluated.data.polygons)
@@ -222,8 +229,9 @@ def _left_out(format, objects, by_name, old=False, modifiers=True):
     """
     gltf = format in ("GLTF", "GLB")
     layer = bpy.context.view_layer
-    # STL and PLY go by the viewport before Blender 5
-    by_render = ("USD", "ABC", "STL", "PLY") if bpy.app.version >= (5, 0, 0) else ("USD", "ABC")
+    # STL and PLY go by the viewport before Blender 5.2
+    by_view = {"OBJ"} if bpy.app.version >= (5, 2, 0) else {"OBJ", "STL", "PLY"}
+    by_render = {"USD", "ABC", "STL", "PLY"} - by_view
     rendered = _rendered_objects(layer.layer_collection) if format in by_render and not old else None
     graph = bpy.context.evaluated_depsgraph_get()
     found = {}
@@ -241,7 +249,7 @@ def _left_out(format, objects, by_name, old=False, modifiers=True):
             found[obj.name] = "it is hidden in the viewport"
         elif _no_faces(format, obj, graph, modifiers):
             found[obj.name] = "it has no faces (a curve needs a bevel, an extrusion or a fill)"
-        elif (format == "OBJ" or old) and (obj.hide_get() or not obj.evaluated_get(graph).is_evaluated):
+        elif (format in by_view or old) and (obj.hide_get() or not obj.evaluated_get(graph).is_evaluated):
             found[obj.name] = "it is hidden in the viewport"
     return found
 
@@ -305,7 +313,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         raise ValueError(_no_operator(format, "export"))
     if os.path.isdir(path):
         raise ValueError(f"{path} is a folder. Add a file name.")
-    if os.path.isfile(path) and os.path.splitext(path)[1].lower() not in ("", *_EXTENSIONS):
+    if os.path.isfile(path) and not _writable_kind(os.path.splitext(path)[1].lower()):
         raise ValueError(f"{path} exists and is no file of an export format. Choose another name.")
 
     bpy.context.view_layer.update()     # objects linked a moment ago are missing without this
@@ -327,6 +335,12 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers is not False)
         if by_name and len(left_out) == len(objects):
             raise ValueError("Nothing to export. " + " ".join(_left_out_warnings(left_out)))
+        if format in ("STL", "PLY") and apply_modifiers is False and bpy.app.version < (5, 2, 0):
+            # Blender itself crashes on these (fixed in 5.2)
+            curves = [o.name for o in objects if o.type in {"CURVE", "FONT", "SURFACE", "META"} and o.name not in left_out]
+            if curves:
+                raise ValueError(f"This version of Blender can crash when it writes {export_utils._names(curves)} with apply_modifiers=False. "
+                                 "Leave apply_modifiers out, or convert them to meshes first.")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         before = _stamp(path)
         options, old_options, reply = _modifier_option(format, [o for o in objects if o.name not in left_out], apply_modifiers)
@@ -351,6 +365,8 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         raise RuntimeError(f"Blender wrote no file at {path}")
 
     reply["warnings"] += _left_out_warnings(left_out)
+    if format == "STL" and after[1] <= 84:
+        reply["warnings"].append("The file has no triangles: with their modifiers, these objects have no faces.")
     others = [scene.name for scene in bpy.data.scenes if scene != bpy.context.scene and len(scene.objects)]
     if gltf and not by_name and others:
         reply["warnings"].append(f"The file also has the objects of the other scenes: {export_utils._names(others)}.")
@@ -361,6 +377,10 @@ def _export(filepath, format, apply_modifiers, object_names=None):
     if by_name:
         result["exported_objects"] = [name for name in object_names if name not in left_out]
     return {**result, **reply}
+
+
+def _writable_kind(ext):
+    return not ext or _EXTENSIONS.get(ext) in ("GLTF", "GLB", *_EXPORTERS)
 
 
 def _stamp(path):

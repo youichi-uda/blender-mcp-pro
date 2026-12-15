@@ -289,10 +289,11 @@ def world_corners(obj):
     out = []
     family = [obj, *obj.children_recursive] if obj.type == "EMPTY" else [obj]
     parts = [(o, o.matrix_world) for o in family]
-    nodes = [o for o in family if any(m.type == "NODES" and m.show_viewport for m in getattr(o, "modifiers", ()))]
-    if nodes:       # what Geometry Nodes scatter is not in the box of the object
+    makers = [o for o in family if o.instance_type == "COLLECTION"
+              or any(m.type == "NODES" and m.show_viewport for m in getattr(o, "modifiers", ()))]
+    if makers:      # what Geometry Nodes scatter is not in the box of the object
         for inst in bpy.context.evaluated_depsgraph_get().object_instances:
-            if inst.is_instance and inst.parent and inst.parent.original in nodes and inst.object.type not in ("EMPTY", "LIGHT", "CAMERA"):
+            if inst.is_instance and inst.parent and inst.parent.original in makers and inst.object.type not in ("EMPTY", "LIGHT", "CAMERA"):
                 out += [inst.matrix_world @ Vector(c) for c in inst.object.bound_box]
     for o, matrix in parts:         # grows: an instanced collection can hold other instances
         coll = o.instance_collection if o.type == "EMPTY" and o.instance_type == "COLLECTION" else None

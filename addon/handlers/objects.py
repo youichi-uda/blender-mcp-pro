@@ -281,6 +281,13 @@ def set_parent(child, parent):
 
     bpy.context.view_layer.update()
     to_parent = world_matrix(parent_obj)
+    if parent_obj.type == 'CURVE' and parent_obj.data.use_path:     # the place on the path counts too
+        probe = bpy.data.objects.new("probe", None)
+        bpy.context.scene.collection.objects.link(probe)
+        probe.parent = parent_obj
+        bpy.context.view_layer.update()
+        to_parent = probe.matrix_world.copy()
+        bpy.data.objects.remove(probe)
     if abs(to_parent.determinant()) < 1e-20:
         return {"error": f"'{parent}' has a scale of 0, so '{child}' could not stay in place. Give it another scale first."}
     before = world_matrix(child_obj)
@@ -289,9 +296,6 @@ def set_parent(child, parent):
     child_obj.parent = parent_obj
     child_obj.parent_type = 'OBJECT'
     child_obj.matrix_parent_inverse = to_parent.inverted() @ space
-    if parent_obj.type == 'CURVE' and parent_obj.data.use_path:     # the place on the path counts too
-        bpy.context.view_layer.update()
-        child_obj.matrix_parent_inverse = (_parent_space(child_obj) @ child_obj.matrix_parent_inverse.inverted()).inverted() @ space
 
     return checks.with_warnings({
         "child": child_obj.name,
@@ -426,7 +430,13 @@ def join_objects(object_names):
         moving = _will_move(children)
         warnings.append(f"These objects have no parent any more: {', '.join(c.name for c in children)}."
                         + (f" They moved: {', '.join(moving)}." if moving else ""))
-    sharing = [o.name for o in bpy.data.objects if o.data == target.data and o not in objects]
+    def elsewhere(obj):
+        return [s.name for s in bpy.data.scenes if s != bpy.context.scene and obj.name in s.objects and s.objects[obj.name] == obj]
+
+    # One that is also in another scene stays there
+    sharing = [o.name for o in bpy.data.objects if o.data == target.data and (o not in objects or o != target and elsewhere(o))]
+    stays = {o.name: elsewhere(o) for o in others if elsewhere(o)}
+    pointers = {o.as_pointer(): o.name for o in others}
     shared = target.data if sharing else None
     if sharing:
         target.data = target.data.copy()
@@ -438,24 +448,23 @@ def join_objects(object_names):
     bpy.ops.object.select_all(action='DESELECT')
     for obj in objects:
         obj.select_set(True)
-    selected = [o.name for o in selected]       # joined objects are gone afterwards
+    before = {o.as_pointer() for o in selected}       # joined objects are gone afterwards
     bpy.context.view_layer.objects.active = target
     join(bpy.ops.object.join)
 
-    # One that is also in another scene stays there
-    left = [n for n in names if n in bpy.context.scene.objects]
-    stays = [n for n in names if n in bpy.data.objects and n not in left]
-    if stays:
-        warnings.append(f"{', '.join(stays)} stays as it was in: "
-                        + ", ".join(s.name for s in bpy.data.scenes if any(n in s.objects for n in stays)) + ".")
+    left = [pointers[o.as_pointer()] for o in bpy.context.scene.objects if o.as_pointer() in pointers]
+    warnings += [f"'{name}' stays as it was in: {', '.join(scenes)}." for name, scenes in stays.items()]
     if left:
         if shared:
             copy, target.data = target.data, shared
             bpy.data.batch_remove([copy])
         for obj in bpy.context.view_layer.objects:
-            obj.select_set(obj.name in selected)
+            obj.select_set(obj.as_pointer() in before)
         bpy.context.view_layer.objects.active = active
         return {"error": f"Blender did not join {', '.join(left)}."}
+    for obj in bpy.context.view_layer.objects:
+        if obj.as_pointer() in before:
+            obj.select_set(True)
     return checks.with_warnings({
         "result_name": target.name,
         "joined_count": count,
