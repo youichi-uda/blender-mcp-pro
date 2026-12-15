@@ -271,7 +271,7 @@ def _crashes_without_modifiers(objects):
         o = inst.object.original
         owner = inst.parent.original if inst.is_instance and inst.parent else o
         if owner in objects and owner.name not in found and (
-                o.type in {"FONT", "SURFACE", "META", "CURVES"} or o.type == "CURVE" and (
+                o.type in {"FONT", "SURFACE", "META"} or o.type == "CURVES" and o.modifiers and owner == o or o.type == "CURVE" and (
                     o.modifiers or o.data.bevel_depth or o.data.extrude or o.data.bevel_object or o.data.dimensions == '2D')):
             found.append(owner.name)
     return found
@@ -370,7 +370,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
             raise ValueError(nothing)
         if format in ("STL", "PLY") and apply_modifiers is False and _STL_BY_VIEW and operator not in _OLD_EXPORTERS:
             # Blender itself crashes on these (fixed in 5.2)
-            curves = _crashes_without_modifiers(objects)
+            curves = _crashes_without_modifiers([o for o in objects if not by_name or o.select_get()])
             if curves:
                 raise ValueError(f"This version of Blender can crash when it writes {export_utils._names(curves)} with apply_modifiers=False. "
                                  "Leave apply_modifiers out, or convert them to meshes first.")
