@@ -37,7 +37,7 @@ def cleanup_scene(
         found = False
         for key, coll in kinds:
             for item in list(coll):
-                if item.users == 0 and getattr(item, "type", None) not in ('RENDER_RESULT', 'COMPOSITING'):
+                if item.users == 0 and not (key == "images" and item.type in {'RENDER_RESULT', 'COMPOSITING'}):
                     coll.remove(item)
                     removed[key] += 1
                     found = True

@@ -328,7 +328,8 @@ def _same_shape(before, after):
     """True if the points are in the same places. Their order may differ (Geometry Nodes can sort by place)."""
     if before.shape != after.shape:
         return False
-    limit = 1e-4 * max(1, np.abs(after).max(initial=0))
+    # A part of the size, and what 32-bit numbers lose far from the origin
+    limit = 1e-4 * np.ptp(after, axis=0).max(initial=0) + 2e-6 * max(1, np.abs(after).max(initial=0)) if len(after) else 0
     if np.abs(before - after).max(initial=0) <= limit:
         return True
     if len(before) > 200000:        # comparing in any order would take too long
@@ -966,6 +967,8 @@ def _realized(obj, group):
 
 def export_gltf(objects, apply_modifiers=None, **kwargs):
     """bpy.ops.export_scene.gltf with modifiers handled by modifier_plan(). Returns the reply fields."""
+    if kwargs.get("use_selection") and "use_active_scene" in bpy.ops.export_scene.gltf.get_rna_type().properties:
+        kwargs["use_active_scene"] = True       # or it adds what is selected in other scenes
     if apply_modifiers is False:
         bpy.ops.export_scene.gltf(export_apply=False, **kwargs)
         return {"modifiers_applied": False, "warnings": []}

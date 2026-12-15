@@ -188,18 +188,18 @@ def link_sockets(tree, output, inp, warnings):
     def invalid():
         return {(ln.from_socket.as_pointer(), ln.to_socket.as_pointer()) for ln in tree.links if not ln.is_valid}
 
-    previous = [] if inp.is_multi_input else [ln.from_socket for ln in inp.links if ln.from_socket != output]
+    previous = [] if inp.is_multi_input else [(ln.from_socket, ln.is_muted) for ln in inp.links if ln.from_socket != output]
     before = invalid()
     link = tree.links.new(output, inp)
     # A link to a socket that is not in use is never valid; socket() has told that already.
     if output.enabled and inp.enabled and invalid() - before:
         tree.links.remove(link)
-        for other in previous:
-            tree.links.new(other, inp)
+        for other, muted in previous:
+            tree.links.new(other, inp).is_muted = muted
         raise ValueError(f"'{output.node.name}'.'{output.name}' ({output.type}) cannot be connected to "
                          f"'{inp.node.name}'.'{inp.name}' ({inp.type}): the types do not fit, the nodes would form a loop, "
                          "or the input takes a single value and not a field.")
-    for other in previous:
+    for other, _muted in previous:
         warnings.append(f"The link from '{other.node.name}'.'{other.name}' to this input was replaced.")
 
 
@@ -289,12 +289,11 @@ def world_corners(obj):
     out = []
     family = [obj, *obj.children_recursive] if obj.type == "EMPTY" else [obj]
     parts = [(o, o.matrix_world) for o in family]
-    for o in family:
+    for o, matrix in parts:         # grows: an instanced collection can hold other instances
         coll = o.instance_collection if o.type == "EMPTY" and o.instance_type == "COLLECTION" else None
         if coll:
-            base = o.matrix_world @ Matrix.Translation(-coll.instance_offset)
+            base = matrix @ Matrix.Translation(-coll.instance_offset)
             parts += [(part, base @ part.matrix_world) for part in coll.all_objects]
-    for o, matrix in parts:
         if o.type in ("EMPTY", "LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"):
             continue
         box = [Vector(c) for c in o.bound_box]

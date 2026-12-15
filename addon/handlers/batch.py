@@ -74,6 +74,8 @@ def batch_render(camera_names, output_dir, format="PNG", resolution_x=1920, reso
                 rendered.append(render.render_still(scene, os.path.join(folder, name + render.EXTENSIONS[format]), format))
             except RuntimeError as e:
                 errors.append(f"{camera.name}: {str(e).strip()}")
+        if not rendered:
+            frame.take_back(scene)
 
     reply = {
         "status": "success" if rendered else "error",
@@ -124,6 +126,7 @@ def render_turntable(object_name, frames=36, output_dir="//turntable/", format="
     corners = framing.world_corners(obj)
     center, size = framing.center_and_size(corners)
     size = max(size)
+    frame.warnings.append(framing.hidden_note(obj))
 
     os.makedirs(folder, exist_ok=True)
     active = scene.camera
@@ -167,6 +170,9 @@ def render_turntable(object_name, frames=36, output_dir="//turntable/", format="
                 place(angle, far)
                 path = os.path.join(folder, f"frame_{i:04d}{render.EXTENSIONS[format]}")
                 rendered.append(render.render_still(scene, path, format))
+        except Exception:
+            frame.take_back(scene)
+            raise
         finally:
             bpy.data.objects.remove(camera, do_unlink=True)
             bpy.data.cameras.remove(data)
@@ -218,7 +224,8 @@ def batch_import(directory, format=None, recursive=False):
     files = [f for f in files if os.path.splitext(f)[1].lower() in extensions and os.path.isfile(f)]
     if not files:
         return {"status": "error", "message": f"No {', '.join(extensions)} files in '{directory}'"
-                                              + ("" if recursive else " (recursive=true also looks in its subfolders)")}
+                                              + ("" if recursive else " (recursive=true also looks in its subfolders)"),
+                "imported_files": [], "imported_objects": [], "count": 0, "errors": []}
 
     imported_files = []
     imported_objects = []

@@ -26,7 +26,7 @@ def _parent_space(obj):
     """The matrix that comes before the object's own location, rotation and scale."""
     if not obj.parent:
         return Matrix()
-    if obj.parent_type == 'OBJECT':
+    if obj.parent_type == 'OBJECT' and not (obj.parent.type == 'CURVE' and obj.parent.data.use_path):
         return world_matrix(obj.parent) @ obj.matrix_parent_inverse
     return obj.matrix_world @ obj.matrix_basis.inverted_safe()
 
@@ -424,11 +424,13 @@ def join_objects(object_names):
         warnings.append(f"These objects have no parent any more: {', '.join(c.name for c in children)}."
                         + (f" They moved: {', '.join(moving)}." if moving else ""))
     sharing = [o.name for o in bpy.data.objects if o.data == target.data and o not in objects]
+    shared = target.data if sharing else None
     if sharing:
         target.data = target.data.copy()
         warnings.append(f"'{target.name}' shared its data with {', '.join(sharing)} and got its own copy, "
                         "so those did not change.")
     count = len(objects)
+    selected = [o for o in bpy.context.view_layer.objects if o.select_get()]
 
     bpy.ops.object.select_all(action='DESELECT')
     for obj in objects:
@@ -438,6 +440,12 @@ def join_objects(object_names):
 
     left = [n for n in names if n in bpy.data.objects]
     if left:
+        if shared:
+            copy, target.data = target.data, shared
+            bpy.data.batch_remove([copy])
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj in selected)
+        bpy.context.view_layer.objects.active = active
         return {"error": f"Blender did not join {', '.join(left)}."}
     return checks.with_warnings({
         "result_name": target.name,

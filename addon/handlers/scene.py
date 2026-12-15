@@ -297,7 +297,7 @@ def save_blend_copy(path, overwrite=False):
         raise ValueError(f"path must end with .blend: {path}")
     if os.path.exists(path) and not overwrite:
         raise ValueError(f"File already exists (pass overwrite=True to replace it): {path}")
-    own = os.path.exists(path) and bool(bpy.data.filepath) and os.path.samefile(path, bpy.data.filepath)
+    own = os.path.exists(path) and os.path.exists(bpy.data.filepath) and os.path.samefile(path, bpy.data.filepath)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=True, check_existing=False)
     if not os.path.isfile(path):

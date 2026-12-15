@@ -56,7 +56,7 @@ EXTENSIONS = {
 }
 _FORMAT_OF = {**{ext: name for name, ext in EXTENSIONS.items() if name != "OPEN_EXR_MULTILAYER"}, ".jpeg": "JPEG", ".tif": "TIFF"}
 _FORMAT_NAMES = {"JPG": "JPEG", "TIF": "TIFF", "EXR": "OPEN_EXR", "TGA": "TARGA", "RADIANCE": "HDR"}
-_KEPT = ("media_type", "file_format", "color_mode", "color_depth", "quality", "compression", "exr_codec")
+_KEPT = ("media_type", "file_format", "views_format", "color_mode", "color_depth", "quality", "compression", "exr_codec")
 
 
 def format_name(format):
@@ -107,17 +107,27 @@ def camera_markers(scene):
     return [(marker, marker.camera) for marker in scene.timeline_markers if marker.camera]
 
 
+def strips_render(scene):
+    """True if a render shows the Video Sequencer and not a camera."""
+    editor = scene.sequence_editor if scene.render.use_sequencer else None
+    strips = getattr(editor, "strips", None) or getattr(editor, "sequences", ())      # named sequences before Blender 4.4
+    return any(strip.type != 'SOUND' and not strip.mute for strip in strips)
+
+
 @contextlib.contextmanager
 def own_camera(scene):
     """Let the caller choose scene.camera for each picture; afterwards everything is as before."""
-    active, markers = scene.camera, camera_markers(scene)
+    active, markers, sequencer = scene.camera, camera_markers(scene), scene.render.use_sequencer
     try:
+        if strips_render(scene):
+            scene.render.use_sequencer = False
         for marker, _camera in markers:
             marker.camera = None
         yield
     finally:
         for marker, camera in markers:
             marker.camera = camera
+        scene.render.use_sequencer = sequencer
         scene.camera = active
 
 
@@ -148,10 +158,6 @@ class Frame:
         self.samples = None if samples is None else checks.number("samples", samples, low=1, integer=True)
         self.engine = engine
         self.warnings = []
-        scene = bpy.context.scene
-        editor = scene.sequence_editor if scene.render.use_sequencer else None
-        strips = getattr(editor, "strips", getattr(editor, "sequences", ()))
-        self.no_camera = scene.camera is None and not len(strips)
 
     def _state(self, scene):
         render = scene.render
@@ -187,13 +193,21 @@ class Frame:
 
 def render_still(scene, path, format):
     """Render one picture. Returns the path of the file Blender wrote."""
-    places = [path, path + EXTENSIONS.get(format, ""), path + ".tif"]
-    before = {place: os.stat(place).st_mtime for place in places if os.path.isfile(place)}
     set_file_format(scene, format)
     scene.render.filepath = path
-    result = bpy.ops.render.render(write_still=True)
-    # Some drives count time in steps of 2 s
-    written = [p for p in places if os.path.isfile(p) and (os.stat(p).st_mtime != before.get(p) or time.time() - os.stat(p).st_mtime < 3)]
+    return _written(scene, path, lambda: bpy.ops.render.render(write_still=True))
+
+
+def _written(scene, path, render):
+    """Run an operator that writes a picture to scene.render.filepath. Returns the path of the file."""
+    # Blender puts its own extension in the place of another picture extension, or behind the name
+    own = scene.render.file_extension
+    places = list(dict.fromkeys([path, path + own, os.path.splitext(path)[0] + own]))
+    before = {place: os.stat(place).st_mtime_ns for place in places if os.path.isfile(place)}
+    result = render()
+    written = [p for p in places if os.path.isfile(p) and os.stat(p).st_mtime_ns != before.get(p)]
+    if result == {"FINISHED"} and not written:      # some drives count time in steps of 2 s
+        written = [p for p in places if os.path.isfile(p) and time.time() - os.stat(p).st_mtime < 3]
     if result != {"FINISHED"} or not written:
         raise RuntimeError(f"Render did not complete successfully: there is no new file at {path}")
     return written[0]
@@ -241,17 +255,9 @@ def get_viewport_screenshot(filepath=None):
         # (Fix for issue #189: bpy.ops.screen.screenshot is unreliable
         #  because it depends on window-manager context and may capture
         #  the wrong region or fail silently on headless setups.)
-        result = bpy.ops.render.opengl(write_still=True)
-
-        if result != {"FINISHED"}:
-            return {"error": "Viewport screenshot failed. Ensure a 3D viewport is visible."}
+        filepath = _written(scene, filepath, lambda: bpy.ops.render.opengl(write_still=True))
 
         # Read the written file, resize, and encode to base64
-        if not os.path.isfile(filepath) and os.path.isfile(filepath + ".png"):
-            filepath += ".png"      # Blender adds it to names without one
-        if not os.path.isfile(filepath):
-            return {"error": f"Screenshot file was not created at {filepath}"}
-
         return {
             "filepath": filepath,
             "image_base64": _image_to_thumbnail_base64(filepath),
@@ -321,13 +327,12 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
     if os.path.isdir(path):
         raise ValueError(f"output_path {path} is a folder. Add a file name.")
     frame = Frame(resolution_x, resolution_y, samples, engine)
-    if frame.no_camera:
-        raise ValueError("The scene has no active camera. Add one with create_camera, or choose one with set_active_camera.")
 
     ext = os.path.splitext(path)[1].lower()
     file_format = _FORMAT_OF.get(ext, "PNG")
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
+    camera = scene.camera
     with output_settings_kept(scene):
         frame.apply(scene)
         try:
@@ -335,8 +340,16 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
         except Exception:
             frame.take_back(scene)
             raise
+        finally:
+            used, scene.camera = scene.camera, camera
         image_base64 = _image_to_thumbnail_base64(written)
 
+    if strips_render(scene):
+        frame.warnings.append("The picture shows the Video Sequencer, because it has strips. Turn off Post Processing > Sequencer in the "
+                              "output properties (scene.render.use_sequencer) to render the camera.")
+    elif used != camera:
+        frame.warnings.append(f"The picture is from camera '{used.name}', not from the active camera '{camera.name if camera else None}': "
+                              "a timeline marker switches to it at this frame.")
     if ext and ext not in _FORMAT_OF:
         frame.warnings.append(f"'{ext}' is no picture format these tools write, so the file is a PNG.")
     reply = {

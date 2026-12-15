@@ -4,7 +4,7 @@ import bpy
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
-from . import checks
+from . import checks, io_handlers
 
 
 def world_corners(obj):
@@ -16,6 +16,15 @@ def world_corners(obj):
     if not corners:
         raise ValueError(f"Object '{obj.name}' has no geometry, and neither have its children.")
     return corners
+
+
+def hidden_note(obj):
+    """A sentence when the object does not show in renders, or None."""
+    rendered = io_handlers._rendered_objects(bpy.context.view_layer.layer_collection)
+    parts = [o for o in [obj, *obj.children_recursive] if o.type not in {'EMPTY', 'ARMATURE', 'LIGHT', 'CAMERA'}]
+    if parts and all(o.hide_render or o not in rendered for o in parts):
+        return f"'{obj.name}' is disabled in renders (hide_render, or its collection), so the pictures do not show it."
+    return None
 
 
 def center_and_size(corners):

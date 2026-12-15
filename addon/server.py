@@ -80,6 +80,9 @@ def _log(msg):
         pass
 
 
+_STOPPED = {"status": "error", "message": "The server in Blender was stopped before the command was done.",
+            "hint": "Start it again: N panel > BM Pro > Start Server."}
+_READ_ONLY = ("get_", "list_", "search_", "analyze_", "diagnose_", "save_blend_copy", "open_blend")
 _TIMER_INTERVAL = 0.05  # 50ms — same responsiveness as old modal
 _RESULT_TIMEOUT = 120.0  # the MCP server waits 130 seconds
 _WATCHDOG_INTERVAL = 2.0  # check every 2s that the processor is alive
@@ -115,11 +118,12 @@ def _process_queue():
     t0 = time.time()
     status = "ok"
     try:
-        # Create undo checkpoint so user can Ctrl+Z each AI action
-        try:
-            bpy.ops.ed.undo_push(message=f"BM Pro: {cmd_name}")
-        except Exception:
-            pass  # May fail in some contexts — non-critical
+        # Create undo checkpoint so user can Ctrl+Z each AI action. It marks the file as changed, so not for reading.
+        if not cmd_name.startswith(_READ_ONLY):
+            try:
+                bpy.ops.ed.undo_push(message=f"BM Pro: {cmd_name}")
+            except Exception:
+                pass  # May fail in some contexts — non-critical
         result = dispatch_command(cmd)
         response = {"status": "ok", "result": result}
         _log(f"Command OK: {cmd_name}")
@@ -223,7 +227,7 @@ def _handle_connection(conn):
 
         event.wait(timeout=_RESULT_TIMEOUT)
         with _results_lock:     # from here on a command that did not start will be skipped
-            pending = _pending_results.pop(request_id)
+            pending = _pending_results.pop(request_id, None) or {"result": _STOPPED}
         result = pending["result"]
         if result is None and pending["started"]:
             result = {
@@ -364,6 +368,10 @@ def start(context):
 
 def stop():
     global _running, _server_thread, _server_socket
+    with _results_lock:
+        for pending in _pending_results.values():
+            pending["result"] = pending["result"] or _STOPPED
+            pending["event"].set()
     _running = False  # timers will unregister themselves on next tick
     _stop_event.set()
 
