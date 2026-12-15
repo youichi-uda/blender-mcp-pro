@@ -520,9 +520,12 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
     edges, choices = [], {}
     for i, p in enumerate(points):
         if p.x * sign < -on_plane:
-            near = tree.find_n(mirror @ p, 16)
-            near = [(distance, index) for _c, index, distance in near
-                    if distance <= min(reach, near[0][2] + on_plane)]
+            number, near = 16, tree.find_n(mirror @ p, 16)
+            limit = min(reach, near[0][2] + on_plane) if near else 0
+            while len(near) == number and near[-1][2] <= limit and number < 1024:
+                number *= 4
+                near = tree.find_n(mirror @ p, number)
+            near = [(distance, index) for _c, index, distance in near if distance <= limit]
             choices[i] = [index for _distance, index in near]
             edges += [(distance, i, index) for distance, index in near]
     twins, taken = {}, set()
