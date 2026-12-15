@@ -22,6 +22,14 @@ def _set_param(modifier, param, value, warnings):
     elif prop.type == 'ENUM' and prop.is_enum_flag and isinstance(value, list):
         value = set(value)
 
+    if modifier.type == 'SUBSURF' and param in ("levels", "render_levels"):
+        # Blender would limit 99 to 11, and 11 levels of a cube are 25 million faces
+        checks.number(param, value, high=11)
+        if value > 6:
+            corners = len(getattr(modifier.id_data.data, "loops", ()))      # each one is a face at level 1
+            size = f"{corners * 4 ** (int(value) - 1)} faces" if corners else "a very large mesh"
+            warnings.append(f"{param} {value} makes {size}: Blender can become slow or run out of memory.")
+
     before = getattr(modifier, param)
     setattr(modifier, param, value)
     actual = getattr(modifier, param)
