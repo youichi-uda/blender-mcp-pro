@@ -510,17 +510,18 @@ def prepare_for_export(
         for obj in targets:
             if not triangulate or obj.type != 'MESH':
                 continue
-            if all(len(p.vertices) == 3 for p in obj.data.polygons) and not export_utils.live_modifiers(obj):
-                continue
+            triangles = all(len(p.vertices) == 3 for p in obj.data.polygons) and not export_utils.live_modifiers(obj)
             old = next((m for m in obj.modifiers if export_utils.is_export_triangulate(m)), None)
             if export_utils.has_shape_keys(obj):
                 if old and (old.show_viewport or old.show_render):      # added before the mesh got its keys
                     reused.append((obj, old, obj.modifiers.find(old.name), old.show_viewport, old.show_render))
                     old.show_viewport = old.show_render = False
                     actions_taken.append(f"Switched off triangulate modifier '{old.name}' on '{obj.name}' to keep its shape keys")
-                if format == "FBX":
+                if format == "FBX" and not triangles:
                     warnings.append(f"'{obj.name}' has shape keys, so no triangulate modifier was added "
                                     "(FBX export would drop the shape keys). It keeps its quads/ngons")
+                continue
+            if triangles:
                 continue
             if old:     # from an earlier call: it must be on, and the last modifier
                 index = obj.modifiers.find(old.name)

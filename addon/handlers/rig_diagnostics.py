@@ -514,6 +514,7 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
            for v in mesh_obj.data.vertices]
     mirror = Matrix.Scale(-1, 3, Vector((1, 0, 0)))
     mirrored = centre = alone = 0
+    changed = False
 
     for i, p in enumerate(points):
         if p.x * sign > on_plane:
@@ -539,15 +540,16 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
                 alone += 1
                 continue
             # Several vertices in one place (split seams, overlapping parts): pair them in their order
-            same = sorted(index for _c, index, _d in tree.find_range(points[twin], on_plane))
+            same = sorted(index for _c, index, _d in tree.find_range(points[twin], on_plane / 100))
             if any(old[index] != old[twin] for index in same):
-                here = sorted(index for _c, index, _d in others.find_range(p, on_plane))
+                here = sorted(index for _c, index, _d in others.find_range(p, on_plane / 100))
                 if len(here) != len(same):
                     alone += 1
                     continue
                 twin = same[here.index(i)]
             new = {flip(name): weight for name, weight in old[twin].items()}
             mirrored += 1
+        changed = changed or new.keys() != old[i].keys() or any(abs(new[n] - old[i][n]) > 1e-6 for n in new)
         for name in old[i]:
             if name not in new:
                 groups[name].remove([i])
@@ -558,6 +560,7 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
 
     return {
         "mesh": mesh_obj.name,
+        "changed": changed,
         "groups_created": created,
         "vertices_mirrored": mirrored,
         "vertices_on_mirror_plane": centre,
@@ -670,7 +673,7 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
         "direction": direction,
         "bones_mirrored": len(created),
         "bones": created,
-        "weights_mirrored": any(w.get("vertices_mirrored") for w in weights),
+        "weights_mirrored": any(w.get("vertices_mirrored") or w.get("changed") for w in weights),
         "meshes": weights,
         "warnings": warnings,
     }
