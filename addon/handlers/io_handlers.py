@@ -189,18 +189,25 @@ _NOT_WRITTEN = {
 }
 
 
-def _no_faces(format, obj, graph, modifiers=True):
+_STL_BY_VIEW = bpy.app.version < (5, 2, 0)        # STL and PLY: what the viewport shows; later what a render shows
+
+
+def _no_faces(format, obj, graph, modifiers=None):
     """True if the exporter writes nothing of this object because it has no faces, e.g. a curve without thickness."""
-    if obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"}:
+    if obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"} or format not in ("STL", "PLY", "GLTF", "GLB"):
         return False
-    if format not in ("STL", "PLY", "GLTF", "GLB") or obj.type == "MESH" and format == "PLY":
+    if obj.type == "MESH" and format == "PLY":
         return False        # edges and points of a mesh are written
-    if obj.type == "MESH" and (not modifiers or format != "STL"):
-        # glTF can leave the modifiers out to keep shape keys
-        if len(obj.data.polygons) or not modifiers:
+    if any(m.type == 'NODES' for m in obj.modifiers) and any(
+            inst.is_instance and inst.parent and inst.parent.original == obj for inst in graph.object_instances):
+        return False
+    if obj.type == "MESH":
+        if modifiers is False:
             return not len(obj.data.polygons)
-    if any(m.type == 'NODES' or m.show_viewport != m.show_render for m in obj.modifiers):
-        return False        # nodes can make instances, and some exporters take the render settings
+        if format != "STL" and modifiers is None and export_utils.has_shape_keys(obj):
+            return not len(obj.data.polygons)       # its modifiers are left out
+    if format in ("STL", "PLY") and not _STL_BY_VIEW and any(m.show_viewport != m.show_render for m in obj.modifiers):
+        return False        # not known before the export
     evaluated = obj.evaluated_get(graph)
     if obj.type == "MESH":
         return not len(evaluated.data.polygons)
@@ -221,16 +228,15 @@ def _rendered_objects(layer_collection):
     return found
 
 
-def _left_out(format, objects, by_name, old=False, modifiers=True):
+def _left_out(format, objects, by_name, old=False, modifiers=None):
     """{object name: why the exporter does not write it}.
 
     by_name: only selected objects are exported. old: with an add-on of Blender 3.x, which goes by the viewport.
-    modifiers: False when the base meshes are written.
+    modifiers: apply_modifiers of the export.
     """
     gltf = format in ("GLTF", "GLB")
     layer = bpy.context.view_layer
-    # STL and PLY go by the viewport before Blender 5.2
-    by_view = {"OBJ"} if bpy.app.version >= (5, 2, 0) else {"OBJ", "STL", "PLY"}
+    by_view = {"OBJ", "STL", "PLY"} if _STL_BY_VIEW else {"OBJ"}
     by_render = {"USD", "ABC", "STL", "PLY"} - by_view
     rendered = _rendered_objects(layer.layer_collection) if format in by_render and not old else None
     graph = bpy.context.evaluated_depsgraph_get()
@@ -332,12 +338,13 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         objects = list(bpy.context.scene.objects)
 
     with export_utils.object_mode_and_selection(objects if by_name else None), _camera_kept():
-        left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers is not False)
+        left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers)
         if by_name and len(left_out) == len(objects):
             raise ValueError("Nothing to export. " + " ".join(_left_out_warnings(left_out)))
-        if format in ("STL", "PLY") and apply_modifiers is False and bpy.app.version < (5, 2, 0):
+        if format in ("STL", "PLY") and apply_modifiers is False and _STL_BY_VIEW and operator not in _OLD_EXPORTERS:
             # Blender itself crashes on these (fixed in 5.2)
-            curves = [o.name for o in objects if o.type in {"CURVE", "FONT", "SURFACE", "META"} and o.name not in left_out]
+            curves = [o.name for o in objects if o.name not in left_out and any(
+                part.type in {"CURVE", "FONT", "SURFACE", "META"} for part in (o, *getattr(o.instance_collection, "all_objects", ())))]
             if curves:
                 raise ValueError(f"This version of Blender can crash when it writes {export_utils._names(curves)} with apply_modifiers=False. "
                                  "Leave apply_modifiers out, or convert them to meshes first.")

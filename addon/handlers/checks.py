@@ -281,6 +281,9 @@ def seen_note(obj):
             "so it is not visible and does not render.")
 
 
+_NO_SIZE = {"EMPTY", "LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"}
+
+
 def world_corners(obj):
     """World-space corners of what an object shows, modifiers included; [] when it has no size.
 
@@ -293,14 +296,14 @@ def world_corners(obj):
               or any(m.type == "NODES" and m.show_viewport for m in getattr(o, "modifiers", ()))]
     if makers:      # what Geometry Nodes scatter is not in the box of the object
         for inst in bpy.context.evaluated_depsgraph_get().object_instances:
-            if inst.is_instance and inst.parent and inst.parent.original in makers and inst.object.type not in ("EMPTY", "LIGHT", "CAMERA"):
+            if inst.is_instance and inst.parent and inst.parent.original in makers and inst.object.type not in _NO_SIZE:
                 out += [inst.matrix_world @ Vector(c) for c in inst.object.bound_box]
     for o, matrix in parts:         # grows: an instanced collection can hold other instances
         coll = o.instance_collection if o.type == "EMPTY" and o.instance_type == "COLLECTION" else None
         if coll:
             base = matrix @ Matrix.Translation(-coll.instance_offset)
             parts += [(part, base @ part.matrix_world) for part in coll.all_objects]
-        if o.type in ("EMPTY", "LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"):
+        if o.type in _NO_SIZE:
             continue
         box = [Vector(c) for c in o.bound_box]
         if any(c != box[0] for c in box):

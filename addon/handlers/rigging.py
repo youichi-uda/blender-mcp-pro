@@ -26,6 +26,8 @@ def _object_mode(*objects):
     modes = [(o, o.mode) for o in objects]
     active = view_layer.objects.active
     mode = active.mode if active else 'OBJECT'
+    if mode == 'EDIT' and active.type == 'ARMATURE' and _flat(active):
+        raise ValueError(_flat_note(active))
     if mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
     selected = [o for o in view_layer.objects if o.select_get()]
@@ -485,7 +487,7 @@ def _coerce_constraint_value(c, name, value, degrees):
             obj = bpy.data.objects.get(str(value))
             if obj is None:
                 raise ValueError(f"{name}: object '{value}' not found")
-            if c.type == "SHRINKWRAP" and obj.type != 'MESH':
+            if c.type == "SHRINKWRAP" and name == "target" and obj.type != 'MESH':
                 raise ValueError(f"{name}: '{value}' is a {obj.type}, a SHRINKWRAP constraint needs a MESH")
             return obj
         raise ValueError(f"{name}: setting {prop.fixed_type.identifier} pointers is not supported")
@@ -561,8 +563,8 @@ def _check_subtargets(c, values, warnings):
         else:
             raise ValueError(f"{sub}: '{target.name}' is a {target.type} and has no bones or vertex groups")
         if name not in names and kept:
-            warnings.append(f"{sub} is still {what} '{name}', which '{target.name}' does not have, so the constraint uses the "
-                            f"whole object '{target.name}'. Set {sub} too.")
+            warnings.append(f"{sub} is still {what} '{name}', which '{target.name}' does not have, so the constraint "
+                            + ("does nothing." if target == owner else f"uses the whole object '{target.name}'.") + f" Set {sub} too.")
         elif name not in names:
             raise ValueError(f"{sub}: {what} '{name}' not found in '{target.name}'")
 

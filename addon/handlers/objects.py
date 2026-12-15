@@ -285,6 +285,7 @@ def set_parent(child, parent):
         probe = bpy.data.objects.new("probe", None)
         bpy.context.scene.collection.objects.link(probe)
         probe.parent = parent_obj
+        probe.track_axis, probe.up_axis = child_obj.track_axis, child_obj.up_axis       # Follow turns by these
         bpy.context.view_layer.update()
         to_parent = probe.matrix_world.copy()
         bpy.data.objects.remove(probe)
@@ -435,7 +436,7 @@ def join_objects(object_names):
 
     # One that is also in another scene stays there
     sharing = [o.name for o in bpy.data.objects if o.data == target.data and (o not in objects or o != target and elsewhere(o))]
-    stays = {o.name: elsewhere(o) for o in others if elsewhere(o)}
+    shown = {o.as_pointer(): elsewhere(o) for o in others if elsewhere(o)}
     pointers = {o.as_pointer(): o.name for o in others}
     shared = target.data if sharing else None
     if sharing:
@@ -453,7 +454,9 @@ def join_objects(object_names):
     join(bpy.ops.object.join)
 
     left = [pointers[o.as_pointer()] for o in bpy.context.scene.objects if o.as_pointer() in pointers]
-    warnings += [f"'{name}' stays as it was in: {', '.join(scenes)}." for name, scenes in stays.items()]
+    rest = {o.as_pointer() for o in bpy.data.objects}
+    warnings += [f"'{pointers[p]}' " + ("stays as it was in: " if p in rest else "is gone from other scenes too: ") + f"{', '.join(scenes)}."
+                 for p, scenes in shown.items()]
     if left:
         if shared:
             copy, target.data = target.data, shared
