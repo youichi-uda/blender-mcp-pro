@@ -70,8 +70,10 @@ _PRINCIPLED_INPUTS = {
 
 
 def _output_node(tree):
-    """The Material Output that Blender renders, or None."""
-    node = tree.get_output_node("ALL") if hasattr(tree, "get_output_node") else None
+    """The Material Output that the render engine of the scene uses, or None."""
+    engine = bpy.context.scene.render.engine
+    target = "CYCLES" if engine == "CYCLES" else "EEVEE" if "EEVEE" in engine else "ALL"
+    node = tree.get_output_node(target) if hasattr(tree, "get_output_node") else None
     return node or next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
 
 
@@ -134,18 +136,21 @@ def set_principled_bsdf(
         "normal_strength": normal_strength,
     }
     params = {k: v for k, v in params.items() if v is not None}
+    warnings = []
     if not params:
-        return {"error": f"No value given. Give at least one of: {', '.join([*_PRINCIPLED_INPUTS, 'normal_strength'])}"}
+        warnings.append(f"No value given, so none was set. Give at least one of: {', '.join([*_PRINCIPLED_INPUTS, 'normal_strength'])}.")
     for name, value in params.items():
         if name in ("base_color", "emission_color"):
             checks.color(name, value)
         else:
             checks.number(name, value)
 
-    if not mat.use_nodes:
+    if normal_strength is not None and mat.node_tree is None:
+        return {"error": f"normal_strength needs a Normal Map or Bump node; '{material_name}' does not use nodes"}
+    had_nodes = mat.use_nodes
+    if not had_nodes:
         mat.use_nodes = True
     node_tree = mat.node_tree
-    warnings = []
 
     # Fix for Issue #190 - Find existing Principled BSDF node instead of
     # always creating a new one, which caused duplicate nodes.
@@ -160,6 +165,8 @@ def set_principled_bsdf(
         links = principled_node.inputs["Normal"].links if principled_node else ()
         bump = links[0].from_node if links else None
         if bump is None or bump.type not in ("NORMAL_MAP", "BUMP"):
+            if not had_nodes:
+                mat.use_nodes = False
             return {"error": "normal_strength needs a Normal Map or Bump node connected to the Normal input "
                              f"of the Principled BSDF; '{material_name}' has none"}
 

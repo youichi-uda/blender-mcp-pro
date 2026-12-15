@@ -536,7 +536,7 @@ def _realize_at_output(node_group):
     """
     outputs = [n for n in node_group.nodes if n.bl_idname == 'NodeGroupOutput' and n.is_active_output]
     inp = next((s for s in outputs[0].inputs if s.type == 'GEOMETRY'), None) if outputs else None
-    if inp is None or not inp.is_linked or node_group.library:
+    if inp is None or not inp.is_linked or inp.links[0].is_muted or node_group.library:
         return None
     source = inp.links[0].from_socket
     node = node_group.nodes.new('GeometryNodeRealizeInstances')
@@ -547,6 +547,20 @@ def _realize_at_output(node_group):
         node_group.links.new(source, inp)
         node_group.nodes.remove(node)
     return undo
+
+
+def _own_instances(obj, modifier_name):
+    """Instances that this modifier alone makes, counted on a copy, so that a hidden object counts too."""
+    trial = obj.copy()
+    try:
+        bpy.context.scene.collection.objects.link(trial)
+        trial.hide_viewport = False
+        for m in list(trial.modifiers):
+            if m.name != modifier_name:
+                trial.modifiers.remove(m)
+        return _instance_count(trial)
+    finally:
+        bpy.data.objects.remove(trial)
 
 
 def apply_geometry_nodes(object_name, modifier_name=None):
@@ -572,6 +586,9 @@ def apply_geometry_nodes(object_name, modifier_name=None):
             return {"status": "error", "message": f"No Geometry Nodes modifier found on '{object_name}'"}
 
     mod_name = mod.name
+    if obj.type == 'MESH' and mod.node_group and mod.node_group.library and _own_instances(obj, mod_name):
+        return {"status": "error", "message": f"The node group '{mod.node_group.name}' is linked from another file and makes instances, "
+                                              "which Blender drops when it applies the modifier. Make the node group local first"}
     warnings = []
     above = list(obj.modifiers)[:list(obj.modifiers).index(mod)]
     if above:
@@ -627,47 +644,41 @@ def remove_geometry_node(node_group_name, node_name):
     }
 
 
+def _add_setup(obj, modifier_name, group_name, build):
+    """A new modifier with a new node group that build(group) fills. Returns the modifier, or None if obj cannot have one."""
+    modifier = obj.modifiers.new(name=modifier_name, type='NODES')
+    if modifier is None:
+        return None
+    ng = bpy.data.node_groups.new(name=group_name, type='GeometryNodeTree')
+    try:
+        build(ng)
+        modifier.node_group = ng
+    except Exception:
+        _remove_setup(obj, modifier, ng)
+        raise
+    return modifier
+
+
+def _remove_setup(obj, modifier, ng):
+    obj.modifiers.remove(modifier)
+    bpy.data.node_groups.remove(ng)
+
+
+def _align_node(ng):
+    """The node that turns a normal into a rotation; before Blender 4.2 it has another name."""
+    for idname in _ALIGN_NODES:
+        try:
+            return ng.nodes.new(idname)
+        except RuntimeError:
+            if idname == _ALIGN_NODES[-1]:
+                raise
+
+
+_ALIGN_NODES = ("FunctionNodeAlignRotationToVector", "FunctionNodeAlignEulerToVector")
 _GEOMETRY_TYPES = ('MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES', 'POINTCLOUD', 'VOLUME')
 
 
-def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, scale_min=0.8, scale_max=1.2, align_to_normal=True):
-    """Create a complete scatter/distribute setup using Geometry Nodes.
-
-    Distributes instances of instance_object on the surface of object_name.
-
-    Args:
-        object_name: Target mesh to scatter on.
-        instance_object: Object to use as instances.
-        density: Points per unit area (higher = more instances).
-        seed: Random seed for distribution.
-        scale_min: Minimum random scale factor.
-        scale_max: Maximum random scale factor.
-        align_to_normal: If True, instances align to surface normal.
-    """
-    obj = bpy.data.objects.get(object_name)
-    if not obj:
-        return {"status": "error", "message": f"Object '{object_name}' not found"}
-
-    inst_obj = bpy.data.objects.get(instance_object)
-    if not inst_obj:
-        return {"status": "error", "message": f"Instance object '{instance_object}' not found"}
-    if inst_obj == obj:
-        return {"status": "error", "message": f"'{object_name}' cannot be scattered on itself; use another instance_object"}
-    if inst_obj.type not in _GEOMETRY_TYPES:
-        return {"status": "error", "message": f"Instance object '{instance_object}' is a {inst_obj.type}, which has no geometry to copy"}
-    checks.number("density", density, low=0)
-    checks.number("seed", seed, integer=True)
-    checks.number("scale_min", scale_min)
-    checks.number("scale_max", scale_max)
-    align_to_normal = checks.flag("align_to_normal", align_to_normal)
-
-    modifier = obj.modifiers.new(name="Scatter", type='NODES')
-    if modifier is None:
-        return {"status": "error", "message": f"Object '{object_name}' ({obj.type}) cannot have a Geometry Nodes modifier"}
-
-    # Create node group
-    ng = bpy.data.node_groups.new(name=f"Scatter_{instance_object}", type='GeometryNodeTree')
-
+def _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal):
     # Create sockets
     try:
         ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
@@ -731,7 +742,7 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
         # Normal is a vector; Instance on Points.Rotation is a rotation.
         # Align Rotation to Vector turns the normal into a rotation whose Z
         # axis follows the surface.
-        align = ng.nodes.new('FunctionNodeAlignRotationToVector')
+        align = _align_node(ng)
         align.location = (-200, -600)
         align.axis = 'Z'
         ng.links.new(_sock(distribute.outputs, 'Normal'), _sock(align.inputs, 'Vector'))
@@ -742,7 +753,44 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
 
     ng.links.new(_sock(join.outputs, 'Geometry'), _sock(group_out.inputs, 'Geometry'))
 
-    modifier.node_group = ng
+
+def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, scale_min=0.8, scale_max=1.2, align_to_normal=True):
+    """Create a complete scatter/distribute setup using Geometry Nodes.
+
+    Distributes instances of instance_object on the surface of object_name.
+
+    Args:
+        object_name: Target mesh to scatter on.
+        instance_object: Object to use as instances.
+        density: Points per unit area (higher = more instances).
+        seed: Random seed for distribution.
+        scale_min: Minimum random scale factor.
+        scale_max: Maximum random scale factor.
+        align_to_normal: If True, instances align to surface normal.
+    """
+    obj = bpy.data.objects.get(object_name)
+    if not obj:
+        return {"status": "error", "message": f"Object '{object_name}' not found"}
+
+    inst_obj = bpy.data.objects.get(instance_object)
+    if not inst_obj:
+        return {"status": "error", "message": f"Instance object '{instance_object}' not found"}
+    if inst_obj == obj:
+        return {"status": "error", "message": f"'{object_name}' cannot be scattered on itself; use another instance_object"}
+    if inst_obj.type not in _GEOMETRY_TYPES:
+        return {"status": "error", "message": f"Instance object '{instance_object}' is a {inst_obj.type}, which has no geometry to copy"}
+    checks.number("density", density, low=0)
+    checks.number("seed", seed, integer=True)
+    checks.number("scale_min", scale_min)
+    checks.number("scale_max", scale_max)
+    align_to_normal = checks.flag("align_to_normal", align_to_normal)
+
+    modifier = _add_setup(obj, "Scatter", f"Scatter_{instance_object}",
+                          lambda ng: _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal))
+    if modifier is None:
+        return {"status": "error", "message": f"Object '{object_name}' ({obj.type}) cannot have a Geometry Nodes modifier"}
+
+    ng = modifier.node_group
     instances = _instance_count(obj)
     warnings = [_own_transform_note(inst_obj)]
     if any(abs(v - 1) > 1e-4 for v in obj.matrix_world.to_scale()):
@@ -763,38 +811,7 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
     }, warnings)
 
 
-def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align_to_curve=True):
-    """Create an array of instances along a curve using Geometry Nodes.
-
-    Args:
-        object_name: Object to instance along the curve.
-        curve_name: Curve object to distribute along.
-        count: Number of instances.
-        scale: Scale factor for each instance.
-        align_to_curve: If True, instances rotate to follow the curve tangent.
-    """
-    obj = bpy.data.objects.get(object_name)
-    if not obj:
-        return {"status": "error", "message": f"Object '{object_name}' not found"}
-
-    curve_obj = bpy.data.objects.get(curve_name)
-    if not curve_obj:
-        return {"status": "error", "message": f"Curve object '{curve_name}' not found"}
-    if curve_obj == obj:
-        return {"status": "error", "message": f"'{object_name}' cannot be arrayed along itself; curve_name must be another object"}
-    if obj.type not in _GEOMETRY_TYPES:
-        return {"status": "error", "message": f"Object '{object_name}' is a {obj.type}, which has no geometry to copy"}
-    checks.number("count", count, low=1, integer=True)
-    checks.number("scale", scale)
-    align_to_curve = checks.flag("align_to_curve", align_to_curve)
-
-    modifier = curve_obj.modifiers.new(name="ArrayAlongCurve", type='NODES')
-    if modifier is None:
-        return {"status": "error", "message": f"Object '{curve_name}' ({curve_obj.type}) cannot have a Geometry Nodes modifier"}
-
-    # Create node group
-    ng = bpy.data.node_groups.new(name=f"ArrayAlongCurve_{object_name}", type='GeometryNodeTree')
-
+def _array_nodes(ng, obj, count, scale, align_to_curve):
     try:
         ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
         ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
@@ -847,8 +864,42 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
 
     ng.links.new(_sock(instance_on.outputs, 'Instances'), _sock(group_out.inputs, 'Geometry'))
 
-    modifier.node_group = ng
+
+def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align_to_curve=True):
+    """Create an array of instances along a curve using Geometry Nodes.
+
+    Args:
+        object_name: Object to instance along the curve.
+        curve_name: Curve object to distribute along.
+        count: Number of instances.
+        scale: Scale factor for each instance.
+        align_to_curve: If True, instances rotate to follow the curve tangent.
+    """
+    obj = bpy.data.objects.get(object_name)
+    if not obj:
+        return {"status": "error", "message": f"Object '{object_name}' not found"}
+
+    curve_obj = bpy.data.objects.get(curve_name)
+    if not curve_obj:
+        return {"status": "error", "message": f"Curve object '{curve_name}' not found"}
+    if curve_obj == obj:
+        return {"status": "error", "message": f"'{object_name}' cannot be arrayed along itself; curve_name must be another object"}
+    if obj.type not in _GEOMETRY_TYPES:
+        return {"status": "error", "message": f"Object '{object_name}' is a {obj.type}, which has no geometry to copy"}
+    checks.number("count", count, low=1, integer=True)
+    checks.number("scale", scale)
+    align_to_curve = checks.flag("align_to_curve", align_to_curve)
+
+    modifier = _add_setup(curve_obj, "ArrayAlongCurve", f"ArrayAlongCurve_{object_name}",
+                          lambda ng: _array_nodes(ng, obj, count, scale, align_to_curve))
+    if modifier is None:
+        return {"status": "error", "message": f"Object '{curve_name}' ({curve_obj.type}) cannot have a Geometry Nodes modifier"}
+
+    ng = modifier.node_group
     instances = _instance_count(curve_obj)
+    if instances == 0 and curve_obj.type not in ('CURVE', 'CURVES'):
+        _remove_setup(curve_obj, modifier, ng)
+        return {"status": "error", "message": f"'{curve_name}' is a {curve_obj.type} and gives no curve; curve_name must be a curve object"}
 
     result = {
         "status": "ok",

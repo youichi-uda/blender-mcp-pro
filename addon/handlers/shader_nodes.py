@@ -13,10 +13,24 @@ def create_shader_node(material_name, node_type, location=(0, 0)):
     if not mat:
         return {"error": f"Material '{material_name}' not found"}
     location = checks.vector("location", location, 2)
-    if not mat.use_nodes:
+    if mat.node_tree is None:
+        # Try the type elsewhere first: a node tree cannot be taken away from a material again.
+        trial = bpy.data.materials.new(name="trial")
+        try:
+            trial.use_nodes = True
+            trial.node_tree.nodes.new(type=node_type)
+        finally:
+            bpy.data.materials.remove(trial)
+    had_nodes = mat.use_nodes
+    if not had_nodes:
         mat.use_nodes = True
     tree = mat.node_tree
-    node = tree.nodes.new(type=node_type)
+    try:
+        node = tree.nodes.new(type=node_type)
+    except Exception:
+        if not had_nodes:
+            mat.use_nodes = False
+        raise
     node.location = location
     return {
         "name": node.name,

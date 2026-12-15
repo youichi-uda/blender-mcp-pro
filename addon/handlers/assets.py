@@ -89,7 +89,7 @@ _IMPORT_DATA = ("objects", "meshes", "materials", "images", "node_groups", "arma
                 "cameras", "lights", "curves", "textures")
 
 
-def _import_gltf(path):
+def _import_gltf(path, warnings):
     """Import a .gltf/.glb and return the names of the new objects; a failed import leaves nothing behind."""
     before = {name: set(getattr(bpy.data, name)) for name in _IMPORT_DATA}
     view_layer = bpy.context.view_layer
@@ -111,16 +111,19 @@ def _import_gltf(path):
         new_objects = sorted(o.name for o in set(bpy.data.objects) - before["objects"])
         if not new_objects:
             raise ValueError("the file holds no objects")
+        # The downloaded files are deleted afterwards
+        for image in set(bpy.data.images) - before["images"]:
+            if image.packed_file is None and image.source == 'FILE':
+                try:
+                    image.pack()
+                except RuntimeError:
+                    warnings.append(f"The texture file of the image '{image.name}' is missing in the download.")
     except Exception:
         for name, known in before.items():
             for item in set(getattr(bpy.data, name)) - known:
                 getattr(bpy.data, name).remove(item)
         restore()
         raise
-    # The downloaded files are deleted afterwards
-    for image in set(bpy.data.images) - before["images"]:
-        if image.packed_file is None and image.source == 'FILE':
-            image.pack()
     if mode != 'OBJECT':
         restore()
     return new_objects
@@ -289,6 +292,28 @@ def download_polyhaven_asset(asset_id, asset_type, resolution="1k"):
         return {"error": f"Failed to import asset '{asset_id}': {exc}"}
 
 
+def _is_unchanged(world):
+    """True for a world as Blender makes it, or as this tool made it: nothing of the user's is in it."""
+    tree = world.node_tree
+    if tree is None:
+        return not world.use_nodes and all(abs(c - 0.05) < 0.002 for c in world.color)
+    nodes = {n.bl_idname: n for n in tree.nodes}
+    background = nodes.get("ShaderNodeBackground")
+    output = nodes.get("ShaderNodeOutputWorld")
+    if (not background or not output or not world.use_nodes or tree.animation_data or any(n.mute for n in tree.nodes)
+            or any(link.is_muted for link in tree.links) or background.inputs["Strength"].default_value != 1
+            or not output.inputs["Surface"].is_linked):
+        return False
+    if len(tree.nodes) == 2 and len(tree.links) == 1:
+        return all(abs(c - 0.05) < 0.002 for c in background.inputs["Color"].default_value[:3])
+    picture = nodes.get("ShaderNodeTexEnvironment")
+    return bool(len(tree.nodes) == 3 and len(tree.links) == 2 and picture and picture.image and background.inputs["Color"].is_linked
+                and world.get(_HDRI_MARK) == picture.image.name and picture.projection == 'EQUIRECTANGULAR')
+
+
+_HDRI_MARK = "polyhaven_hdri"  # custom property of a world that this tool made: the name of its image
+
+
 def _import_polyhaven_hdri(asset_id, files_data, resolution):
     """Download an HDRI and set it as the world environment texture."""
     entry, fmt, got = _pick_file(files_data.get("hdri"), resolution, ("exr", "hdr"))
@@ -299,12 +324,18 @@ def _import_polyhaven_hdri(asset_id, files_data, resolution):
     except ValueError as exc:
         return {"error": f"Failed to download HDRI file: {exc}"}
 
-    # A world that was made by hand, or that another scene uses, stays as it is.
+    # A world that the user changed, or that another scene uses, stays as it is.
     scene = bpy.context.scene
     world = scene.world
-    if world is None or world.users > 1 + world.use_fake_user or (world.node_tree and len(world.node_tree.nodes) > 2):
+    kept = None
+    if world is None or world.library or world.users > 1 + world.use_fake_user or not _is_unchanged(world):
+        former = world
         world = bpy.data.worlds.new("World")
         scene.world = world
+        if former and not former.library and former.users == 0:
+            # Without a user it would be gone after saving and opening the file.
+            former.use_fake_user = True
+            kept = f"The former world '{former.name}' is kept in the file (with a fake user)."
     world.use_nodes = True
     tree = world.node_tree
     tree.nodes.clear()
@@ -313,6 +344,7 @@ def _import_polyhaven_hdri(asset_id, files_data, resolution):
     env_node = tree.nodes.new(type="ShaderNodeTexEnvironment")
     output_node = tree.nodes.new(type="ShaderNodeOutputWorld")
     env_node.image = img
+    world[_HDRI_MARK] = img.name
     tree.links.new(env_node.outputs["Color"], bg_node.inputs["Color"])
     tree.links.new(bg_node.outputs["Background"], output_node.inputs["Surface"])
 
@@ -324,7 +356,7 @@ def _import_polyhaven_hdri(asset_id, files_data, resolution):
         "world": world.name,
         "image": img.name,
         "message": f"HDRI '{asset_id}' set as world environment.",
-    }, [_resolution_note(resolution, got, f"'{asset_id}'"), _temp_note([img])])
+    }, [_resolution_note(resolution, got, f"'{asset_id}'"), _temp_note([img]), kept])
 
 
 def _import_polyhaven_texture(asset_id, files_data, resolution):
@@ -413,7 +445,8 @@ def _import_polyhaven_model(asset_id, files_data, resolution):
                 _download_file(url, path, timeout=180)
             except ValueError as exc:
                 return {"error": f"Failed to download model file: {exc}"}
-        new_objects = _import_gltf(os.path.join(tmp_dir, main))
+        warnings = []
+        new_objects = _import_gltf(os.path.join(tmp_dir, main), warnings)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -424,7 +457,7 @@ def _import_polyhaven_model(asset_id, files_data, resolution):
         "resolution": got,
         "imported_objects": new_objects,
         "message": f"Model '{asset_id}' imported. Objects: {', '.join(new_objects)}.",
-    }, [_resolution_note(resolution, got, f"'{asset_id}'")])
+    }, [_resolution_note(resolution, got, f"'{asset_id}'"), *warnings])
 
 
 # ---------------------------------------------------------------------------
@@ -581,18 +614,19 @@ def download_sketchfab_model(model_uid):
             return {"error": "Could not find a GLTF/GLB file in the downloaded archive."}
 
         try:
-            new_objects = _import_gltf(import_path)
+            warnings = []
+            new_objects = _import_gltf(import_path, warnings)
         except Exception as exc:  # noqa: BLE001
             return {"error": f"Failed to import the model: {exc}"}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    return {
+    return checks.with_warnings({
         "success": True,
         "model_uid": model_uid,
         "imported_objects": new_objects,
         "message": f"Sketchfab model imported. Objects: {', '.join(new_objects)}.",
-    }
+    }, warnings)
 
 
 # ---------------------------------------------------------------------------
