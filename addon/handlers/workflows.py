@@ -491,11 +491,12 @@ def prepare_for_export(
     transforms = None
     if apply_transforms:
         try:
-            transforms = export_utils.apply_transforms(targets)
+            transforms = export_utils.apply_transforms(targets, every_action=format == "FBX")
         except export_utils.TransformError as e:
             return {"status": "error", "message": f"{e} Nothing was changed.", "format": format, "errors": errors}
         for name in transforms.applied:
             actions_taken.append(f"Applied transforms on '{name}'")
+        warnings += transforms.warnings()
         if transforms.skipped:
             actions_taken.append(f"Left the transforms of {export_utils._names(transforms.skipped)} as they are "
                                  "(lights, cameras and volumes have no geometry to apply them to)")

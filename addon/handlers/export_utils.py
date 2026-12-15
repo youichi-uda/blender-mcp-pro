@@ -98,6 +98,102 @@ def _keeps_shape(obj):
             and all(m.type in {'ARMATURE', 'SUBSURF', 'TRIANGULATE'} for m in obj.modifiers))
 
 
+def _curve_groups(action):
+    """[(slot or None, curves)] of an action on any Blender version."""
+    if hasattr(action, "layers"):
+        return [(bag.slot, bag.fcurves) for layer in action.layers for strip in layer.strips for bag in strip.channelbags]
+    return [(None, action.fcurves)]
+
+
+def _moves(curve):
+    """True if an animation curve is not 0 all the time."""
+    if not hasattr(curve, "keyframe_points") or curve.modifiers or not curve.keyframe_points:
+        return True     # a driver, or no plain keys
+    return any(abs(v) > 1e-6 for k in curve.keyframe_points for v in (k.co[1], k.handle_left[1], k.handle_right[1]))
+
+
+class _TransformKeys:
+    """Which transforms are animated. Keys would put back a value that was moved into the mesh."""
+
+    def __init__(self, every_action):
+        """every_action: also count what the FBX exporter plays, which is each action that fits an animated object."""
+        self._every = every_action
+        self._groups = {action: _curve_groups(action) for action in bpy.data.actions}
+        self._made_for = {}     # object name -> [(action, curves)]: also when nothing uses the action now
+        for action, groups in self._groups.items():
+            for slot, curves in groups:
+                if slot and slot.target_id_type == 'OBJECT':
+                    self._made_for.setdefault(slot.name_display, []).append((action, curves))
+        self._children = {}
+        for obj in bpy.data.objects:
+            if obj.parent:
+                self._children.setdefault(obj.parent, []).append(obj)
+        self._found = {}
+
+    def _curves(self, obj):
+        """(where it is from, curve) for everything that animates the object itself."""
+        animation = obj.animation_data
+        if animation:
+            for driver in animation.drivers:
+                yield "a driver", driver
+            for user in (animation, *(s for t in animation.nla_tracks for s in t.strips)):
+                for slot, curves in self._groups.get(user.action, ()):
+                    if slot is None or (user.action_slot and user.action_slot.handle == slot.handle):
+                        yield from ((f"action '{user.action.name}'", curve) for curve in curves)
+            for action, groups in self._groups.items() if self._every else ():
+                if _fits(obj, action):
+                    yield from ((f"action '{action.name}'", curve) for _slot, curves in groups for curve in curves)
+        for action, curves in self._made_for.get(obj.name, ()):
+            yield from ((f"action '{action.name}'", curve) for curve in curves)
+
+    def of(self, obj):
+        """{"location", "rotation", "scale", "pose", "pose location": where the animation is from}"""
+        if obj not in self._found:
+            found = self._found[obj] = {}
+            for source, curve in self._curves(obj):
+                path = curve.data_path.removeprefix("delta_")
+                if path in ("location", "scale") or path.startswith("rotation_"):
+                    found.setdefault(path.split("_")[0], source)
+                elif path.startswith("pose.bones["):
+                    found.setdefault("pose", source)
+                    if path.endswith("].location") and _moves(curve):
+                        found.setdefault("pose location", source)
+        return self._found[obj]
+
+    def blocked(self, obj):
+        """{"location", "rotation", "scale": why it cannot go into the mesh}
+
+        The mesh is scaled first, then rotated, then moved. So what is outside
+        of an animated part has to stay.
+        """
+        for child in self._children.get(obj, ()):
+            keys = self.of(child)
+            for kind in ("location", "rotation", "scale"):
+                if kind in keys:        # applying would have to change the keyed values of the child
+                    return dict.fromkeys(("location", "rotation", "scale"),
+                                         f"the {kind} of its child '{child.name}' is animated by {keys[kind]}")
+        keys, why = self.of(obj), {}
+        if "scale" in keys:
+            why["scale"] = f"its scale is animated by {keys['scale']}"
+        elif obj.type == 'ARMATURE' and _has_transform(obj, False, False, True):
+            size = [a * b for a, b in zip(obj.scale, obj.delta_scale)]
+            if "pose location" in keys:
+                why["scale"] = f"its bones are moved by {keys['pose location']}, and those distances would keep the old size"
+            elif any(b.location.length > 1e-6 for b in obj.pose.bones):
+                why["scale"] = "its bones are moved in Pose Mode, and those distances would keep the old size"
+            elif "pose" in keys and (min(size) <= 0 or max(size) - min(size) > 1e-5 * max(size)):
+                why["scale"] = f"its pose is animated by {keys['pose']}, and its scale is not the same on all axes"
+        if "rotation" in keys:
+            why["rotation"] = f"its rotation is animated by {keys['rotation']}"
+        elif "scale" in why:
+            why["rotation"] = why["scale"]
+        if "location" in keys:
+            why["location"] = f"its location is animated by {keys['location']}"
+        elif "rotation" in why:
+            why["location"] = why["rotation"]
+        return why
+
+
 class TransformError(RuntimeError):
     """Raised after everything was put back."""
 
@@ -109,6 +205,7 @@ class AppliedTransforms:
         self.applied = []       # object names
         self.unshared = {}      # object name -> name of the data it shared before
         self.skipped = []       # names of lights, cameras, ...: nothing to apply their transform to
+        self.kept = {}          # object name -> (transforms that were left because of animation, reason)
         self._transforms = []   # (object, {prop: value})
         self._data = []         # (object, holder of the original data, backup or None)
         self._saved = set()
@@ -136,6 +233,15 @@ class AppliedTransforms:
             obj.data = obj.data.copy()
         else:
             self._data.append((obj, holder, obj.data.copy()))
+
+    def warnings(self):
+        """What was left because of animation: a message for each object, at most ten."""
+        messages = [f"The {' and '.join(kinds)} of '{name}' {'was' if len(kinds) == 1 else 'were'} not applied, because {reason}. "
+                "Applying would change the animation" for name, (kinds, reason) in list(self.kept.items())[:10]]
+        if len(self.kept) > 10:
+            messages.append(f"{len(self.kept) - 10} more objects keep transforms for the same kind of reason: "
+                            f"{_names(list(self.kept)[10:])}")
+        return messages
 
     def commit(self):
         """Keep the result: drop the backups."""
@@ -175,7 +281,7 @@ class AppliedTransforms:
         bpy.context.view_layer.update()
 
 
-def apply_transforms(objects, location=True, rotation=True, scale=True):
+def apply_transforms(objects, location=True, rotation=True, scale=True, every_action=False):
     """Apply transforms to every object, or to none of them.
 
     Parents go first, because applying a parent moves its transform to the
@@ -183,6 +289,9 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
     hold the shear of a rotated child of a non-uniformly scaled parent. The
     rest goes into the mesh of the child; where that would not be exact the
     call is refused.
+    A transform that is animated, or that cannot be applied without changing
+    an animation, stays as it is (see kept and warnings()). every_action: see
+    _TransformKeys.
     Objects that share their mesh get their own copy first. Selection, active
     object and visibility are not touched. Returns AppliedTransforms: call
     commit() to finish or rollback() to undo. On an error everything is rolled
@@ -196,10 +305,19 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
         else:
             levels.setdefault(len(_parents(obj)), []).append(obj)
 
+    keys = _TransformKeys(every_action)
+    blocked = {o: keys.blocked(o) for members in levels.values() for o in members}
+
+    def allowed(obj):
+        return [wanted and kind not in blocked[obj]
+                for kind, wanted in (("location", location), ("rotation", rotation), ("scale", scale))]
+
     moving = set()      # what has a transform now or can get one from a parent
     for _level, members in sorted(levels.items()):
         for obj in members:
-            if not _has_transform(obj, location, rotation, scale) and not any(p in moving for p in _parents(obj)):
+            if not any(allowed(obj)):
+                continue
+            if not _has_transform(obj, *allowed(obj)) and not any(p in moving for p in _parents(obj)):
                 continue
             moving.add(obj)
             if obj.mode != 'OBJECT':
@@ -210,7 +328,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
     holders = {}
     try:
         for _level, members in sorted(levels.items()):
-            todo = [o for o in members if _has_transform(o, location, rotation, scale)]
+            todo = [o for o in members if _has_transform(o, *allowed(o))]
             for obj in todo:    # first all copies: each one makes Blender rebuild its dependency graph
                 state._save(obj, holders)
             if not todo:
@@ -220,18 +338,29 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             below = {}      # depth -> [(object, its world matrix)] of the sheared children and all below them
             for obj in dict.fromkeys(o for child in sheared for o in (child, *child.children_recursive)):
                 below.setdefault(len(_parents(obj)), []).append((obj, obj.matrix_world.copy()))
+            on_bones = [(child, child.matrix_world.copy()) for obj in todo if obj.type == 'ARMATURE'
+                        for child in obj.children if child.parent_type == 'BONE' and not _constrained(child)]
             for obj in todo:
+                place, turn, size = allowed(obj)
                 with bpy.context.temp_override(object=obj, active_object=obj,
                                                selected_objects=[obj], selected_editable_objects=[obj]):
-                    result = bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
+                    result = bpy.ops.object.transform_apply(location=place, rotation=turn, scale=size)
                 if 'FINISHED' not in result:
                     raise RuntimeError("Blender cancelled the operation")
                 state.applied.append(obj.name)
+            if on_bones:        # Blender keeps these in place with the bones as they were before
+                bpy.context.view_layer.update()
+                for child, world in on_bones:
+                    child.matrix_world = world
+                bpy.context.view_layer.update()
             for _depth, kept in sorted(below.items()):
                 for obj, world in kept:
+                    if any(kind in keys.of(obj) for kind in ("location", "rotation", "scale")):
+                        raise RuntimeError("it is animated below an object that is rotated under a parent with non-uniform "
+                                           "scale, and would move. Leave the transforms of the parents as they are")
                     if obj.type in _NO_TRANSFORM_DATA or (obj.type == 'EMPTY' and obj.instance_type == 'NONE'):
                         state._save_transforms(obj)
-                    elif obj in moving and _keeps_shape(obj) and not _flat(world):
+                    elif obj in moving and all(allowed(obj)) and _keeps_shape(obj) and not _flat(world):
                         state._save(obj, holders)
                     else:
                         raise RuntimeError(
@@ -252,6 +381,13 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
     except Exception as e:
         state.rollback()
         raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip().rstrip('.')}.") from e
+    for members in levels.values():
+        for obj in members:
+            kinds = [kind for i, kind in enumerate(("location", "rotation", "scale"))
+                     if (location, rotation, scale)[i] and kind in blocked[obj]
+                     and _has_transform(obj, *(i == n for n in range(3)))]
+            if kinds:
+                state.kept[obj.name] = kinds, blocked[obj][kinds[-1]]
     return state
 
 
