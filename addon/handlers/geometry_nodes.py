@@ -549,18 +549,33 @@ def _realize_at_output(node_group):
     return undo
 
 
-def _own_instances(obj, modifier_name):
-    """Instances that this modifier alone makes, counted on a copy, so that a hidden object counts too."""
+def _besides_mesh(obj, modifier_name, realized=False):
+    """Types of everything but its own mesh that this modifier alone makes: one entry per instance, and one per
+    curves, points or volume part; realized: what is left after the instances became real geometry.
+    Looked up on a copy, so that a hidden object counts too and nothing is changed."""
     trial = obj.copy()
+    ng = None
     try:
         bpy.context.scene.collection.objects.link(trial)
         trial.hide_viewport = False
         for m in list(trial.modifiers):
             if m.name != modifier_name:
                 trial.modifiers.remove(m)
-        return _instance_count(trial)
+        if realized:
+            ng = trial.modifiers[0].node_group.copy()
+            trial.modifiers[0].node_group = ng
+            _realize_at_output(ng)
+        trial.update_tag()
+        bpy.context.view_layer.update()
+        return [inst.object.type for inst in bpy.context.evaluated_depsgraph_get().object_instances
+                if inst.is_instance and inst.parent and inst.parent.original == trial]
     finally:
         bpy.data.objects.remove(trial)
+        if ng:
+            bpy.data.node_groups.remove(ng)
+
+
+_PART_NAMES = {'CURVE': "curves", 'CURVES': "curves", 'POINTCLOUD': "points", 'VOLUME': "a volume", 'GREASEPENCIL': "Grease Pencil strokes"}
 
 
 def apply_geometry_nodes(object_name, modifier_name=None):
@@ -586,20 +601,25 @@ def apply_geometry_nodes(object_name, modifier_name=None):
             return {"status": "error", "message": f"No Geometry Nodes modifier found on '{object_name}'"}
 
     mod_name = mod.name
-    if obj.type == 'MESH' and mod.node_group and mod.node_group.library and _own_instances(obj, mod_name):
-        return {"status": "error", "message": f"The node group '{mod.node_group.name}' is linked from another file and makes instances, "
-                                              "which Blender drops when it applies the modifier. Make the node group local first"}
+    parts = _besides_mesh(obj, mod_name) if obj.type == 'MESH' and mod.node_group else []
+    if parts and mod.node_group.library:
+        return {"status": "error", "message": f"The node group '{mod.node_group.name}' is linked from another file and makes instances "
+                                              "(or curves or points), which Blender drops when it applies the modifier. "
+                                              "Make the node group local first"}
+    lost = sorted({_PART_NAMES.get(kind, kind.lower()) for kind in _besides_mesh(obj, mod_name, realized=True)}) if parts else []
+    if lost:
+        return {"status": "error", "message": f"Modifier '{mod_name}' makes {' and '.join(lost)} besides the mesh, which Blender drops "
+                                              "when it applies the modifier. Turn them into a mesh in the node group first"}
     warnings = []
     above = list(obj.modifiers)[:list(obj.modifiers).index(mod)]
     if above:
         warnings.append(f"'{mod_name}' was not the first modifier; the result may differ, because "
                         f"{', '.join(m.name for m in above)} had not been applied before it.")
-    instances = _instance_count(obj)
 
     # modifier_apply needs the object to be the active one
     view_layer = bpy.context.view_layer
     active = view_layer.objects.active
-    undo = _realize_at_output(mod.node_group) if obj.type == 'MESH' and mod.node_group else None
+    undo = _realize_at_output(mod.node_group) if parts else None
     try:
         view_layer.objects.active = obj
         if hasattr(bpy.context, "temp_override"):
@@ -617,8 +637,12 @@ def apply_geometry_nodes(object_name, modifier_name=None):
             view_layer.objects.active = active
     if obj.modifiers.get(mod_name) is not None:
         return {"status": "error", "message": f"Blender did not apply modifier '{mod_name}'"}
-    if instances and undo:
-        warnings.append(f"The modifier made {instances} instances; they are real geometry of '{object_name}' now.")
+    without = [kind for kind in parts if kind in ('LIGHT', 'CAMERA', 'EMPTY', 'SPEAKER', 'ARMATURE', 'LATTICE')]
+    if len(parts) > len(without):
+        warnings.append(f"The modifier made {len(parts) - len(without)} instances; they are real geometry of '{object_name}' now.")
+    if without:
+        warnings.append(f"The modifier also made {len(without)} instances of {', '.join(sorted(set(without)))} objects; "
+                        "those have no geometry and are gone.")
 
     return checks.with_warnings({
         "status": "ok",
@@ -676,6 +700,11 @@ def _align_node(ng):
 
 _ALIGN_NODES = ("FunctionNodeAlignRotationToVector", "FunctionNodeAlignEulerToVector")
 _GEOMETRY_TYPES = ('MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES', 'POINTCLOUD', 'VOLUME')
+
+
+def _can_be_copied(obj):
+    """Objects with geometry, and Empties that show a collection."""
+    return obj.type in _GEOMETRY_TYPES or (obj.type == 'EMPTY' and obj.instance_type == 'COLLECTION' and obj.instance_collection is not None)
 
 
 def _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal):
@@ -777,7 +806,7 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
         return {"status": "error", "message": f"Instance object '{instance_object}' not found"}
     if inst_obj == obj:
         return {"status": "error", "message": f"'{object_name}' cannot be scattered on itself; use another instance_object"}
-    if inst_obj.type not in _GEOMETRY_TYPES:
+    if not _can_be_copied(inst_obj):
         return {"status": "error", "message": f"Instance object '{instance_object}' is a {inst_obj.type}, which has no geometry to copy"}
     checks.number("density", density, low=0)
     checks.number("seed", seed, integer=True)
@@ -785,13 +814,14 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
     checks.number("scale_max", scale_max)
     align_to_normal = checks.flag("align_to_normal", align_to_normal)
 
+    others = _instance_count(obj)
     modifier = _add_setup(obj, "Scatter", f"Scatter_{instance_object}",
                           lambda ng: _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal))
     if modifier is None:
         return {"status": "error", "message": f"Object '{object_name}' ({obj.type}) cannot have a Geometry Nodes modifier"}
 
     ng = modifier.node_group
-    instances = _instance_count(obj)
+    instances = max(0, _instance_count(obj) - others)  # earlier modifiers can have made some
     warnings = [_own_transform_note(inst_obj)]
     if any(abs(v - 1) > 1e-4 for v in obj.matrix_world.to_scale()):
         warnings.append(f"'{object_name}' is scaled. The density counts for its unscaled surface, and the copies are scaled with it; "
@@ -884,7 +914,7 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
         return {"status": "error", "message": f"Curve object '{curve_name}' not found"}
     if curve_obj == obj:
         return {"status": "error", "message": f"'{object_name}' cannot be arrayed along itself; curve_name must be another object"}
-    if obj.type not in _GEOMETRY_TYPES:
+    if not _can_be_copied(obj):
         return {"status": "error", "message": f"Object '{object_name}' is a {obj.type}, which has no geometry to copy"}
     checks.number("count", count, low=1, integer=True)
     checks.number("scale", scale)
@@ -914,6 +944,8 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
     warnings = [_own_transform_note(obj)]
     if instances == 0:
         warnings.append("The curve evaluated to zero instances. Check that it is a visible CURVE object with at least one spline.")
+    elif instances != count and obj.type == 'EMPTY':
+        warnings.append(f"'{object_name}' shows a collection; with all its objects that is {instances} instances.")
     elif instances != count:
         warnings.append(f"'{curve_name}' has several splines; each one got {count}, {instances} in all.")
     return checks.with_warnings(result, warnings)

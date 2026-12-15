@@ -20,12 +20,21 @@ def _object_for_material(object_name):
     return obj, None
 
 
-def _shared_note(obj, slot):
-    """A material on the data of several objects changes all of them."""
-    others = [o.name for o in bpy.data.objects if o.data == obj.data and o != obj]
-    if slot.link == "DATA" and others:
+def _shared_note(obj, index):
+    """A material on the data of several objects changes all of them, except where the slot has its own."""
+    others = [o.name for o in bpy.data.objects if o.data == obj.data and o != obj
+              and index < len(o.material_slots) and o.material_slots[index].link == "DATA"]
+    if obj.material_slots[index].link == "DATA" and others:
         return f"'{obj.name}' shares its data with {', '.join(others)}, so the material changed there too."
     return None
+
+
+def _grease_pencil_note(obj, mat):
+    """Grease Pencil leaves a slot empty when the material has no Grease Pencil settings: add them."""
+    if obj.type not in ("GREASEPENCIL", "GPENCIL") or mat.grease_pencil is not None:
+        return None
+    bpy.data.materials.create_gpencil_data(mat)
+    return f"'{mat.name}' had no Grease Pencil settings, which '{obj.name}' needs to show it; the default ones were added."
 
 
 def assign_material(object_name, material_name):
@@ -38,12 +47,13 @@ def assign_material(object_name, material_name):
     if mat is None:
         return {"error": f"Material '{material_name}' not found"}
 
+    warnings = [_grease_pencil_note(obj, mat)]
     if len(obj.material_slots) == 0:
         obj.data.materials.append(mat)
     else:
         obj.material_slots[0].material = mat
 
-    warnings = [_shared_note(obj, obj.material_slots[0])]
+    warnings.append(_shared_note(obj, 0))
     if len(obj.material_slots) > 1:
         warnings.append(f"'{object_name}' has {len(obj.material_slots)} material slots; only slot 0 was changed. "
                         "Use set_material_slot for the others.")
@@ -69,12 +79,14 @@ _PRINCIPLED_INPUTS = {
 }
 
 
+def _engine_target():
+    engine = bpy.context.scene.render.engine
+    return "CYCLES" if engine == "CYCLES" else "EEVEE" if "EEVEE" in engine else "ALL"
+
+
 def _output_node(tree):
     """The Material Output that the render engine of the scene uses, or None."""
-    engine = bpy.context.scene.render.engine
-    target = "CYCLES" if engine == "CYCLES" else "EEVEE" if "EEVEE" in engine else "ALL"
-    node = tree.get_output_node(target) if hasattr(tree, "get_output_node") else None
-    return node or next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    return tree.get_output_node(_engine_target())
 
 
 def _upstream(node):
@@ -179,6 +191,9 @@ def set_principled_bsdf(
         if output_node is None:
             output_node = node_tree.nodes.new(type="ShaderNodeOutputMaterial")
             output_node.location = (300, 0)
+            if any(n.type == "OUTPUT_MATERIAL" and n != output_node for n in node_tree.nodes):
+                output_node.target = _engine_target()
+                warnings.append(f"'{material_name}' had no material output for the render engine of the scene; '{output_node.name}' was added.")
 
         surface = output_node.inputs["Surface"]
         if surface.is_linked:
@@ -284,11 +299,11 @@ def set_material_slot(object_name, slot_index, material_name):
             f"(object has {len(obj.material_slots)} slots)"
         }
 
-    slot = obj.material_slots[slot_index]
-    slot.material = mat
+    note = _grease_pencil_note(obj, mat)
+    obj.material_slots[slot_index].material = mat
     return checks.with_warnings({
         "message": f"Material slot {slot_index} on '{object_name}' set to '{material_name}'"
-    }, [_shared_note(obj, slot)])
+    }, [note, _shared_note(obj, slot_index)])
 
 
 HANDLERS = {

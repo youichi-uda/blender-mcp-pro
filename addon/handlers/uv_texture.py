@@ -161,6 +161,11 @@ def unwrap_uv(object_name, method="SMART_PROJECT", angle_limit=66.0, island_marg
                     unsolved.append(poly.index)
             if by_seams and len(unsolved) == len(mesh.polygons) - hidden_faces:
                 failed = "no face could be unwrapped; mark seams first, or use SMART_PROJECT"
+        if unsolved and by_seams and new_layer is None:
+            layer = mesh.uv_layers.active.data
+            for index in unsolved:
+                for k in mesh.polygons[index].loop_indices:
+                    layer[k].uv = before[2 * k:2 * k + 2]
         for items, values in zip((mesh.vertices, mesh.edges, mesh.polygons), [v for _items, v in selection]):
             items.foreach_set("select", values)
         if failed:
@@ -171,7 +176,8 @@ def unwrap_uv(object_name, method="SMART_PROJECT", angle_limit=66.0, island_marg
             return {"status": "error", "message": f"Unwrap failed: {failed}"}
 
     if unsolved:
-        warnings.append(f"{len(unsolved)} of {len(mesh.polygons)} faces have no area in the UV map. "
+        what = "could not be unwrapped and keep their old UVs" if by_seams and new_layer is None else "have no area in the UV map"
+        warnings.append(f"{len(unsolved)} of {len(mesh.polygons)} faces {what}. "
                         f"{'Mark more seams, or use' if by_seams else 'Use'} SMART_PROJECT to give every face a place.")
     warnings.append(checks.shared_note(obj))
     scale = obj.scale
@@ -224,15 +230,36 @@ def _write_error(path):
 _BAKED = "bake_texture"  # custom property of the images that bake_texture makes
 
 
-def _earlier_bake(image_name):
-    """The image of an earlier bake: it has the mark, or (made by older versions) is in a BakeTarget node."""
-    held = [n.image for m in bpy.data.materials if m.node_tree for n in m.node_tree.nodes
-            if n.name == "BakeTarget" and n.bl_idname == 'ShaderNodeTexImage']
+def _earlier_bake(obj, image_name, path):
+    """The image that an earlier call made for this object and file, or None.
+
+    It has the mark, or (made by older versions) is in a BakeTarget node of the object's materials. An image that
+    something else uses too, for example an object that had this name before, is left alone.
+    """
+    materials = {slot.material for slot in obj.material_slots if slot.material}
+    held = [n.image for m in materials if m.node_tree for n in m.node_tree.nodes
+            if n.name.startswith("BakeTarget") and n.bl_idname == 'ShaderNodeTexImage']
     for image in bpy.data.images:
         if (image.library is None and re.fullmatch(re.escape(image_name) + r"(\.\d{3})?", image.name)
-                and (image.get(_BAKED) == image_name or image in held)):
-            return image
+                and (image.get(_BAKED) or image in held) and _same_file(image.filepath_raw, path)):
+            users = {u for u in bpy.data.user_map(subset={image}).get(image, ()) if u.id_type not in ('SCREEN', 'WINDOWMANAGER')}
+            if users <= materials:
+                return image
     return None
+
+
+def _same_file(a, b):
+    return bool(a) and os.path.normcase(os.path.abspath(bpy.path.abspath(a))) == os.path.normcase(os.path.abspath(b))
+
+
+def _bake_node(nodes):
+    """(node, is it new): the BakeTarget of an earlier call, unless its output is in use."""
+    for node in nodes:
+        if node.name.startswith("BakeTarget") and node.bl_idname == 'ShaderNodeTexImage' and not any(o.is_linked for o in node.outputs):
+            return node, False
+    node = nodes.new(type='ShaderNodeTexImage')
+    node.name = node.label = "BakeTarget"
+    return node, True
 
 
 def _is_black(image):
@@ -298,6 +325,10 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
     if not obj.data.polygons or not obj.data.uv_layers:
         return {"status": "error", "message": f"Object '{object_name}' has no {'UV map' if obj.data.polygons else 'faces'}; "
                                               "a bake needs both. Call unwrap_uv first"}
+    linked = sorted({slot.material.name for slot in obj.material_slots if slot.material and (slot.material.library or slot.material.override_library)})
+    if linked:
+        return {"status": "error", "message": f"Material {', '.join(linked)} is linked from another file, so Blender cannot bake it. "
+                                              "Make it local first"}
     error = _write_error(output_path)
     if error:
         return {"status": "error", "message": error}
@@ -305,28 +336,27 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
     scene = bpy.context.scene
     bake = scene.render.bake
     original_engine = scene.render.engine
-    # Image for baking: reuse the one from an earlier bake of the same object
-    # and type, so repeated calls do not pile up images.
-    old_image = _earlier_bake(image_name)
-    reuse = old_image is not None and tuple(old_image.size) == (resolution, resolution)
-    bake_image = old_image if reuse else bpy.data.images.new(
+    # Always bake into a new image. It takes the place of the one from an earlier bake only after it has worked.
+    old_image = _earlier_bake(obj, image_name, output_path)
+    bright = file_format in ("OPEN_EXR", "HDR")
+    bake_image = bpy.data.images.new(
         name=image_name,
         width=resolution,
         height=resolution,
-        alpha=True
+        alpha=True,
+        float_buffer=bright
     )
-    bake_image[_BAKED] = image_name
+    bake_image[_BAKED] = True
+    same_file = [i.name for i in bpy.data.images if i not in (old_image, bake_image) and _same_file(i.filepath_raw, output_path)]
+    if same_file:
+        warnings.append(f"The image {', '.join(same_file)} in the .blend file uses the same file and shows the new bake when it is loaded again.")
     if old_image is None and bake_image.name != image_name:
-        warnings.append(f"An image '{image_name}' that is no earlier bake is in the file; the bake is in '{bake_image.name}'.")
-    image_before = None
-    if reuse:
-        import numpy
-        pixels = numpy.empty(len(bake_image.pixels), dtype=numpy.float32)
-        bake_image.pixels.foreach_get(pixels)
-        image_before = (pixels, bake_image.filepath_raw, bake_image.file_format, bake_image.colorspace_settings.name)
+        warnings.append(f"The file already has another image '{image_name}', which stays; the bake is in '{bake_image.name}'.")
     # Data maps must not be colour-managed: sRGB would bend normals and AO.
+    # .exr and .hdr hold linear values, but Blender writes a linear image with the sRGB curve: "Non-Color" until it is saved.
     data_map = bake_type in ("NORMAL", "AO", "ROUGHNESS", "SHADOW")
-    bake_image.colorspace_settings.name = "Non-Color" if data_map else "sRGB"
+    color_space = "Non-Color" if data_map else bake_image.colorspace_settings.name if bright else "sRGB"
+    bake_image.colorspace_settings.name = "Non-Color" if bright else color_space
 
     # Ensure the object has a material
     new_material = None
@@ -339,27 +369,26 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
         warnings.append(f"'{object_name}' has empty material slots; their faces are not baked.")
 
     # For each material, add an image texture node and set it active
-    nodes_before = []  # (nodes, former active node, former image, node)
+    nodes_before = []  # (nodes, bake node, is it new, its former image, active node, nodes that showed as texture, selected nodes)
     enabled = []
-    for mat in {slot.material.name: slot.material for slot in obj.material_slots if slot.material}.values():
+    for mat in dict.fromkeys(slot.material for slot in obj.material_slots if slot.material):
         if not mat.use_nodes:
             mat.use_nodes = True
             enabled.append(mat)
 
         nodes = mat.node_tree.nodes
-        # Reuse the BakeTarget node from an earlier call instead of adding a new one
-        tex_node = nodes.get("BakeTarget")
-        known = tex_node is not None and tex_node.bl_idname == 'ShaderNodeTexImage'
-        active = nodes.active.name if nodes.active else None
-        if not known:
-            tex_node = nodes.new(type='ShaderNodeTexImage')
-            tex_node.name = "BakeTarget"
-            tex_node.label = "BakeTarget"
-        nodes_before.append((nodes, active, tex_node.image if known else None, tex_node.name, known))
+        active = nodes.active
+        shown = [n for n in nodes if n.show_texture]
+        selected = [n for n in nodes if n.select]
+        tex_node, new = _bake_node(nodes)
+        nodes_before.append((nodes, tex_node, new, tex_node.image, active, shown, selected))
         tex_node.image = bake_image
-        # Set as active node for baking
+        # Blender bakes into the node that is active and selected
         nodes.active = tex_node
+        tex_node.select = True
 
+    # Some versions leave the UV Smooth of Multiresolution at None after a normal bake
+    smooth = [(m, m.uv_smooth) for m in obj.modifiers if m.type == 'MULTIRES' and hasattr(m, "uv_smooth")]
     settings = []
     error = None
     try:
@@ -389,31 +418,37 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
         for owner, name, value in settings:
             setattr(owner, name, value)
         scene.render.engine = original_engine
-        for nodes, active, *_rest in nodes_before:
-            nodes.active = nodes.get(active) if active else None
+        for modifier, value in smooth:
+            modifier.uv_smooth = value
+        for nodes, tex_node, _new, _image, active, shown, selected in nodes_before:
+            # The last active texture is the one to paint on, so that comes first
+            for n in shown:
+                nodes.active = n
+            nodes.active = active
+            tex_node.show_texture = tex_node in shown
+            for n in nodes:
+                n.select = n in selected
 
     if error:
-        for nodes, _active, image, node_name, known in nodes_before:
-            if known:
-                nodes[node_name].image = image
+        for nodes, tex_node, new, image, *_rest in nodes_before:
+            if new:
+                nodes.remove(tex_node)
             else:
-                nodes.remove(nodes[node_name])
+                tex_node.image = image
         for mat in enabled:
             mat.use_nodes = False
         if new_material is not None:
             obj.data.materials.clear()
             bpy.data.materials.remove(new_material)
-        if not reuse:
-            bpy.data.images.remove(bake_image)
-        else:
-            pixels, bake_image.filepath_raw, bake_image.file_format, bake_image.colorspace_settings.name = image_before
-            bake_image.pixels.foreach_set(pixels)
-            bake_image.update()
+        bpy.data.images.remove(bake_image)
         return {"status": "error", "message": f"Bake failed: {error}"}
 
-    if old_image is not None and not reuse:
-        # Another size than last time: nodes that showed the old image show the new one.
+    if old_image is not None:
+        # Nodes that showed the old image show the new one.
         old_name = old_image.name
+        bake_image.use_fake_user = old_image.use_fake_user
+        if old_image.packed_file:
+            bake_image.pack()
         old_image.user_remap(bake_image)
         bpy.data.images.remove(old_image)
         bake_image.name = old_name

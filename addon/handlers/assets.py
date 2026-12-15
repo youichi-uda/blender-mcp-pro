@@ -292,6 +292,24 @@ def download_polyhaven_asset(asset_id, asset_type, resolution="1k"):
         return {"error": f"Failed to import asset '{asset_id}': {exc}"}
 
 
+def _as_new(node):
+    """True when the settings of a node (not its inputs, image, name and place) are those of a new one."""
+    trial = bpy.data.worlds.new("trial")
+    try:
+        trial.use_nodes = True
+        fresh = trial.node_tree.nodes.new(node.bl_idname)
+        skip = {"name", "label", "select", "location", "location_absolute", "width", "height", "is_active_output", "warning_propagation"}
+        for path in ("", "texture_mapping", "color_mapping"):
+            a, b = (getattr(n, path, None) if path else n for n in (node, fresh))
+            for prop in a.bl_rna.properties if a and b else ():
+                if (prop.identifier not in skip and not prop.is_readonly and prop.type != 'POINTER'
+                        and checks.plain(getattr(a, prop.identifier)) != checks.plain(getattr(b, prop.identifier))):
+                    return False
+        return True
+    finally:
+        bpy.data.worlds.remove(trial)
+
+
 def _is_unchanged(world):
     """True for a world as Blender makes it, or as this tool made it: nothing of the user's is in it."""
     tree = world.node_tree
@@ -300,15 +318,17 @@ def _is_unchanged(world):
     nodes = {n.bl_idname: n for n in tree.nodes}
     background = nodes.get("ShaderNodeBackground")
     output = nodes.get("ShaderNodeOutputWorld")
-    if (not background or not output or not world.use_nodes or tree.animation_data or any(n.mute for n in tree.nodes)
+    if (not background or not output or not world.use_nodes or tree.animation_data
             or any(link.is_muted for link in tree.links) or background.inputs["Strength"].default_value != 1
             or not output.inputs["Surface"].is_linked):
         return False
     if len(tree.nodes) == 2 and len(tree.links) == 1:
-        return all(abs(c - 0.05) < 0.002 for c in background.inputs["Color"].default_value[:3])
-    picture = nodes.get("ShaderNodeTexEnvironment")
-    return bool(len(tree.nodes) == 3 and len(tree.links) == 2 and picture and picture.image and background.inputs["Color"].is_linked
-                and world.get(_HDRI_MARK) == picture.image.name and picture.projection == 'EQUIRECTANGULAR')
+        as_made = all(abs(c - 0.05) < 0.002 for c in background.inputs["Color"].default_value[:3])
+    else:
+        picture = nodes.get("ShaderNodeTexEnvironment")
+        as_made = (len(tree.nodes) == 3 and len(tree.links) == 2 and picture and picture.image
+                   and background.inputs["Color"].is_linked and world.get(_HDRI_MARK) == picture.image.name)
+    return bool(as_made and all(_as_new(n) for n in tree.nodes))
 
 
 _HDRI_MARK = "polyhaven_hdri"  # custom property of a world that this tool made: the name of its image
