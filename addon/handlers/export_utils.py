@@ -7,10 +7,10 @@
 
 import contextlib
 import re
+from collections import Counter
 
 import bpy
 import numpy as np
-
 from mathutils import Matrix
 
 from .animation import _get_fcurves
@@ -70,9 +70,20 @@ def _remap_shape_key_drivers(old, new):
                             target.id = new
 
 
+def _flat(matrix):
+    """True if a matrix squashes an axis to nothing."""
+    lengths = [axis.length for axis in matrix.to_3x3().col]
+    return min(lengths) <= 1e-6 * max(lengths)
+
+
 def _sheared(matrix):
     """True if a matrix has no exact location, rotation and scale (its axes are not at right angles)."""
-    axes = [axis.normalized() for axis in matrix.to_3x3().col]
+    matrix = matrix.to_3x3()
+    if _flat(matrix):
+        size = max(abs(v) for row in matrix for v in row)
+        rebuilt = Matrix.LocRotScale(*matrix.to_4x4().decompose()).to_3x3()
+        return any(abs(a - b) > 1e-5 * size for x, y in zip(matrix, rebuilt) for a, b in zip(x, y))
+    axes = [axis.normalized() for axis in matrix.col]
     return any(abs(axes[i].dot(axes[j])) > 1e-4 for i, j in ((0, 1), (0, 2), (1, 2)))
 
 
@@ -212,10 +223,10 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                     raise RuntimeError("Blender cancelled the operation")
                 state.applied.append(obj.name)
             for _depth, kept in sorted(below.items()):
-                for obj, _world in kept:
+                for obj, world in kept:
                     if obj.type in _NO_TRANSFORM_DATA or (obj.type == 'EMPTY' and obj.instance_type == 'NONE'):
                         state._save_transforms(obj)
-                    elif obj in moving and _keeps_shape(obj):
+                    elif obj in moving and _keeps_shape(obj) and not _flat(world):
                         state._save(obj, holders)
                     else:
                         raise RuntimeError(
@@ -224,10 +235,15 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                                else "Include it in the objects") + ", or leave the transforms as they are")
                 bpy.context.view_layer.update()
                 for obj, world in kept:
+                    if not obj.constraints:
+                        obj.matrix_world = world        # exact place; the shear is lost and goes into the mesh
+                bpy.context.view_layer.update()
+                for obj, world in kept:
                     if obj.type == 'MESH':
                         obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
-                    elif not obj.constraints:
-                        obj.matrix_world = world        # the place is exact, only the shear is lost
+                    elif (obj.matrix_world.translation - world.translation).length > 1e-4 * max(1, world.translation.length):
+                        raise RuntimeError(f"'{obj.name}' below it has constraints and would move. "
+                                           "Apply or mute them first, or leave the transforms as they are")
     except Exception as e:
         state.rollback()
         raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip().rstrip('.')}.") from e
@@ -476,25 +492,22 @@ def evaluated_meshes(objects, scope):
         bpy.context.view_layer.update()
 
 
-def _instance_count(evaluated, depsgraph):
-    """Geometry Nodes instances the evaluated object makes: (in its geometry, listed by the depsgraph)."""
-    listed = sum(1 for item in depsgraph.object_instances if item.is_instance and item.parent == evaluated)
-    try:
-        geometry = evaluated.evaluated_geometry()       # owns the point cloud, so it has to stay alive
-        cloud = geometry.instances_pointcloud()
-        return (len(cloud.points) if cloud else 0), listed
-    except (AttributeError, RuntimeError, TypeError):       # older Blender
-        return listed, listed
-
-
 def _instances(objects, scope):
-    """{object: (instances in its geometry, instances the exporter finds)} for the objects that make any."""
-    counts = {}
+    """{object: number of Geometry Nodes instances} for the objects that make any."""
+    counts, listed = {}, {}
 
     def count(obj, evaluated, depsgraph):
-        numbers = _instance_count(evaluated, depsgraph)
-        if any(numbers):
-            counts[obj] = numbers
+        try:
+            geometry = evaluated.evaluated_geometry()       # owns the point cloud, so it has to stay alive
+            cloud = geometry.instances_pointcloud()
+            number = len(cloud.points) if cloud else 0
+        except (AttributeError, RuntimeError, TypeError):   # older Blender
+            if depsgraph not in listed:
+                listed[depsgraph] = Counter(i.parent.original for i in depsgraph.object_instances
+                                            if i.is_instance and i.parent)
+            number = listed[depsgraph][obj]
+        if number:
+            counts[obj] = number
     _evaluate([o for o in objects if any(m.type == 'NODES' for m in live_modifiers(o))], scope, count)
     return counts
 
@@ -520,17 +533,33 @@ def _realized(obj, group):
     """Run the node group after all modifiers of one object."""
     active = obj.modifiers.active
     pinned = [m for m in obj.modifiers if getattr(m, "use_pin_to_last", False)]
-    for mod in pinned:
-        mod.use_pin_to_last = False
-    mod = obj.modifiers.new(group.name, 'NODES')
+    mod = None
     try:
+        for m in pinned:
+            m.use_pin_to_last = False
+        mod = obj.modifiers.new(group.name, 'NODES')
         mod.node_group = group
         yield
     finally:
-        obj.modifiers.remove(mod)
-        for mod in pinned:
-            mod.use_pin_to_last = True
+        if mod:
+            obj.modifiers.remove(mod)
+        for m in reversed(pinned):      # Blender puts each one before those already pinned
+            m.use_pin_to_last = True
         obj.modifiers.active = active
+
+
+@contextlib.contextmanager
+def _all_realized(objects):
+    """_realized() for several objects."""
+    group = _realize_group() if objects else None
+    try:
+        with contextlib.ExitStack() as stack:
+            for obj in objects:
+                stack.enter_context(_realized(obj, group))
+            yield
+    finally:
+        if group:
+            bpy.data.node_groups.remove(group)
 
 
 def export_gltf(objects, apply_modifiers=None, **kwargs):
@@ -548,23 +577,23 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
         written = modified if export_apply else [o for o in modified if o in baked]
         hidden = _evaluate(written, scope, lambda *_: None)
         counts = _instances(written, scope)
-        missing = []
-        if export_apply and counts:     # the exporter writes the instances itself, if asked to
-            if "export_gn_mesh" in bpy.ops.export_scene.gltf.get_rna_type().properties:
-                kwargs["export_gn_mesh"] = True
-                missing = [o for o, (made, listed) in counts.items() if listed < made and not listed]
-            else:
-                missing = list(counts)
-        with evaluated_meshes(bake, scope):
+        missing, curves = [], []
+        if export_apply and counts:
+            # The exporter skips instances by default, and its own option for them loses colors, shear and the
+            # place of collection instances. So they become geometry: meshes are swapped for their result (all of
+            # them, because node groups may read the instances of other objects), curves get a node group.
+            missing = [o for o in counts if o.library or o.override_library]
+            bake = [o for o in written if o.type == 'MESH' and not o.library and not o.override_library]
+            curves = [o for o in counts if o.type != 'MESH' and o not in missing]
+        with evaluated_meshes(bake, scope), _all_realized(curves):
             bpy.ops.export_scene.gltf(export_apply=export_apply, **kwargs)
 
     if missing:
-        warnings.append(f"Geometry Nodes instances of {_names(o.name for o in missing)} are not in the file. Blender's exporter "
-                        "skips them on hidden objects and inside collection instances. Show the object, or add a "
-                        "Realize Instances node.")
+        warnings.append(f"Geometry Nodes instances of {_names(o.name for o in missing)} are not in the file, because the "
+                        "object is linked from another .blend file. Make it local first.")
     if len(counts) > len(missing):
-        warnings.append("Geometry Nodes instances are in the file: " + ", ".join(
-            f"'{o.name}' ({max(n)} instances)" for o, n in list(counts.items())[:10] if o not in missing) + ".")
+        warnings.append("Geometry Nodes instances were written as part of their object: " + ", ".join(
+            f"'{o.name}' ({n} instances)" for o, n in list(counts.items())[:10] if o not in missing) + ".")
     if hidden:
         warnings.append(f"Modifiers not applied on {_names(o.name for o in hidden)}: Blender does not evaluate objects that "
                         "are disabled in the viewport or in an excluded collection. Show them, then export again.")
@@ -697,7 +726,9 @@ def procedural_inputs(material):
 
 
 def _fits(obj, action):
-    """True if the FBX exporter can play the action on the object: all channels of one slot exist there."""
+    """True if the FBX exporter can play the action on the object: assigned, or all channels of one slot exist there."""
+    if action == obj.animation_data.action:
+        return bool(getattr(obj.animation_data, "action_slot", True))
     if hasattr(action, "layers"):
         groups = [bag.fcurves for layer in action.layers for strip in layer.strips for bag in strip.channelbags]
     else:

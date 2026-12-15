@@ -539,14 +539,19 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
             if twin is None or distance > reach:
                 alone += 1
                 continue
-            # Several vertices in one place (split seams, overlapping parts): pair them in their order
-            same = sorted(index for _c, index, _d in tree.find_range(points[twin], on_plane / 100))
+            # Several vertices in one place (split seams, overlapping parts): pair each with one, nearest first
+            same = [index for _c, index, _d in tree.find_range(points[twin], on_plane)]
             if any(old[index] != old[twin] for index in same):
-                here = sorted(index for _c, index, _d in others.find_range(p, on_plane / 100))
-                if len(here) != len(same):
+                here = [index for _c, index, _d in others.find_range(p, on_plane)]
+                pairs, taken = {}, set()
+                for _d, a, b in sorted(((mirror @ points[a] - points[b]).length, a, b) for a in here for b in same):
+                    if a not in pairs and b not in taken:
+                        pairs[a] = b
+                        taken.add(b)
+                if i not in pairs:
                     alone += 1
                     continue
-                twin = same[here.index(i)]
+                twin = pairs[i]
             new = {flip(name): weight for name, weight in old[twin].items()}
             mirrored += 1
         changed = changed or new.keys() != old[i].keys() or any(abs(new[n] - old[i][n]) > 1e-6 for n in new)
