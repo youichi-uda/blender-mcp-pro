@@ -218,7 +218,7 @@ Blender
 | Geometry Nodes | Build node networks, scatter setup, array along curve |
 | Camera | Lens, DOF, tracking, auto-framing |
 | Render | Engine settings, render to file, viewport screenshot |
-| Import/Export | FBX, OBJ, GLTF/GLB, USD, STL, DAE, PLY, SVG, ABC |
+| Import/Export | FBX, OBJ, GLTF/GLB, USD, STL, DAE (up to Blender 4.5), PLY, SVG, ABC |
 | UV & Texture | 7 unwrap methods, texture baking |
 | Batch Processing | Multi-camera render, turntable |
 | Assets | Poly Haven, Sketchfab integration |
