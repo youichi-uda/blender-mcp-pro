@@ -112,6 +112,34 @@ def _moves(curve):
     return any(abs(v) > 1e-6 for k in curve.keyframe_points for v in (k.co[1], k.handle_left[1], k.handle_right[1]))
 
 
+def _clips(strips):
+    """NLA strips, also those inside meta strips."""
+    for strip in strips:
+        yield strip
+        yield from _clips(strip.strips)
+
+
+def _driver_inputs():
+    """[(object, "location" / "rotation" / "scale", owner of the driver)] for the transforms that drivers read."""
+    found = []
+    for prop in bpy.data.bl_rna.properties:
+        if prop.type != 'COLLECTION':
+            continue
+        for block in getattr(bpy.data, prop.identifier):
+            for owner in (block, getattr(block, "node_tree", None)):
+                animation = getattr(owner, "animation_data", None)
+                for variable in (v for d in animation.drivers for v in d.driver.variables) if animation else ():
+                    for target in variable.targets:
+                        path = target.data_path.removeprefix("delta_") if variable.type == 'SINGLE_PROP' else \
+                            {'LOC_DIFF': "location", 'ROTATION_DIFF': "rotation"}.get(variable.type) or \
+                            {'LOC': "location", 'ROT': "rotation", 'SCA': "scale"}.get(target.transform_type[:3], "")
+                        kind = re.match("location|rotation|scale", path)
+                        if isinstance(target.id, bpy.types.Object) and kind and (
+                                variable.type == 'SINGLE_PROP' or not target.bone_target):
+                            found.append((target.id, kind[0], block.name))
+    return found
+
+
 class _TransformKeys:
     """Which transforms are animated. Keys would put back a value that was moved into the mesh."""
 
@@ -122,8 +150,11 @@ class _TransformKeys:
         self._made_for = {}     # object name -> [(action, curves)]: also when nothing uses the action now
         for action, groups in self._groups.items():
             for slot, curves in groups:
-                if slot and slot.target_id_type == 'OBJECT':
+                if slot and slot.target_id_type == 'OBJECT' and not slot.users():
                     self._made_for.setdefault(slot.name_display, []).append((action, curves))
+        self._read = {}         # object -> {kind: driver that reads it}
+        for obj, kind, owner in _driver_inputs():
+            self._read.setdefault(obj, {}).setdefault(kind, f"read by a driver of '{owner}'")
         self._children = {}
         for obj in bpy.data.objects:
             if obj.parent:
@@ -131,25 +162,27 @@ class _TransformKeys:
         self._found = {}
 
     def _curves(self, obj):
-        """(where it is from, curve) for everything that animates the object itself."""
+        """(what it does, curve) for everything that animates the object itself."""
         animation = obj.animation_data
         if animation:
             for driver in animation.drivers:
-                yield "a driver", driver
-            for user in (animation, *(s for t in animation.nla_tracks for s in t.strips)):
+                yield "animated by a driver", driver
+            for user in (animation, *(s for t in animation.nla_tracks for s in _clips(t.strips))):
                 for slot, curves in self._groups.get(user.action, ()):
                     if slot is None or (user.action_slot and user.action_slot.handle == slot.handle):
-                        yield from ((f"action '{user.action.name}'", curve) for curve in curves)
-            for action, groups in self._groups.items() if self._every else ():
-                if _fits(obj, action):
-                    yield from ((f"action '{action.name}'", curve) for _slot, curves in groups for curve in curves)
+                        yield from ((f"animated by action '{user.action.name}'", curve) for curve in curves)
+        for action in self._groups if (self._every and animation) or obj.type == 'ARMATURE' else ():
+            curves = _fitting_curves(obj, action)
+            # glTF export writes every action of a rig
+            if (self._every and animation) or any(c.data_path.startswith("pose.bones[") for c in curves):
+                yield from ((f"animated by action '{action.name}'", curve) for curve in curves)
         for action, curves in self._made_for.get(obj.name, ()):
-            yield from ((f"action '{action.name}'", curve) for curve in curves)
+            yield from ((f"animated by action '{action.name}'", curve) for curve in curves)
 
     def of(self, obj):
-        """{"location", "rotation", "scale", "pose", "pose location": where the animation is from}"""
+        """{"location", "rotation", "scale", "pose", "pose location": what animates or reads it}"""
         if obj not in self._found:
-            found = self._found[obj] = {}
+            found = self._found[obj] = dict(self._read.get(obj, ()))
             for source, curve in self._curves(obj):
                 path = curve.data_path.removeprefix("delta_")
                 if path in ("location", "scale") or path.startswith("rotation_"):
@@ -171,24 +204,28 @@ class _TransformKeys:
             for kind in ("location", "rotation", "scale"):
                 if kind in keys:        # applying would have to change the keyed values of the child
                     return dict.fromkeys(("location", "rotation", "scale"),
-                                         f"the {kind} of its child '{child.name}' is animated by {keys[kind]}")
+                                         f"the {kind} of its child '{child.name}' is {keys[kind]}")
         keys, why = self.of(obj), {}
         if "scale" in keys:
-            why["scale"] = f"its scale is animated by {keys['scale']}"
+            why["scale"] = f"its scale is {keys['scale']}"
         elif obj.type == 'ARMATURE' and _has_transform(obj, False, False, True):
             size = [a * b for a, b in zip(obj.scale, obj.delta_scale)]
             if "pose location" in keys:
-                why["scale"] = f"its bones are moved by {keys['pose location']}, and those distances would keep the old size"
+                why["scale"] = f"the location of its bones is {keys['pose location']}, and those distances would keep the old size"
             elif any(b.location.length > 1e-6 for b in obj.pose.bones):
                 why["scale"] = "its bones are moved in Pose Mode, and those distances would keep the old size"
             elif "pose" in keys and (min(size) <= 0 or max(size) - min(size) > 1e-5 * max(size)):
-                why["scale"] = f"its pose is animated by {keys['pose']}, and its scale is not the same on all axes"
+                why["scale"] = f"its pose is {keys['pose']}, and its scale is not the same on all axes"
+            else:
+                held = next((c.name for c in self._children.get(obj, ()) if c.parent_type == 'BONE' and _constrained(c)), None)
+                if held:
+                    why["scale"] = f"'{held}' is attached to a bone and has constraints, and would move"
         if "rotation" in keys:
-            why["rotation"] = f"its rotation is animated by {keys['rotation']}"
+            why["rotation"] = f"its rotation is {keys['rotation']}"
         elif "scale" in why:
             why["rotation"] = why["scale"]
         if "location" in keys:
-            why["location"] = f"its location is animated by {keys['location']}"
+            why["location"] = f"its location is {keys['location']}"
         elif "rotation" in why:
             why["location"] = why["rotation"]
         return why
@@ -328,6 +365,8 @@ def apply_transforms(objects, location=True, rotation=True, scale=True, every_ac
     holders = {}
     try:
         for _level, members in sorted(levels.items()):
+            for obj in members:     # it can have got a transform from its parent
+                blocked[obj] = keys.blocked(obj)
             todo = [o for o in members if _has_transform(o, *allowed(o))]
             for obj in todo:    # first all copies: each one makes Blender rebuild its dependency graph
                 state._save(obj, holders)
@@ -360,7 +399,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True, every_ac
                                            "scale, and would move. Leave the transforms of the parents as they are")
                     if obj.type in _NO_TRANSFORM_DATA or (obj.type == 'EMPTY' and obj.instance_type == 'NONE'):
                         state._save_transforms(obj)
-                    elif obj in moving and all(allowed(obj)) and _keeps_shape(obj) and not _flat(world):
+                    elif obj in moving and not blocked[obj] and _keeps_shape(obj) and not _flat(world):
                         state._save(obj, holders)
                     else:
                         raise RuntimeError(
@@ -955,23 +994,24 @@ def procedural_inputs(material):
     return found
 
 
-def _fits(obj, action):
-    """True if the FBX exporter can play the action on the object: assigned, or all channels of one slot exist there."""
-    if action == obj.animation_data.action:
-        return bool(getattr(obj.animation_data, "action_slot", True))
-    if hasattr(action, "layers"):
-        groups = [bag.fcurves for layer in action.layers for strip in layer.strips for bag in strip.channelbags]
-    else:
-        groups = [action.fcurves]
-    for curves in groups:
+def _fitting_curves(obj, action):
+    """Curves of the first slot of the action whose channels all exist on the object, or none."""
+    for _slot, curves in _curve_groups(action):
         try:
             for curve in curves:
                 obj.path_resolve(curve.data_path)
         except ValueError:
             continue
         if len(curves):
-            return True
-    return False
+            return curves
+    return ()
+
+
+def _fits(obj, action):
+    """True if the FBX exporter can play the action on the object: assigned, or all channels of one slot exist there."""
+    if action == obj.animation_data.action:
+        return bool(getattr(obj.animation_data, "action_slot", True))
+    return len(_fitting_curves(obj, action)) > 0
 
 
 def _action_kinds(action):
