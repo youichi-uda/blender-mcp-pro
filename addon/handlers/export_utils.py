@@ -138,7 +138,9 @@ def _keeps_shape(obj):
 def _curve_groups(action):
     """[(slot or None, curves)] of an action on any Blender version."""
     if hasattr(action, "layers"):
-        return [(bag.slot, bag.fcurves) for layer in action.layers for strip in layer.strips for bag in strip.channelbags]
+        slots = {slot.handle: slot for slot in action.slots}        # Blender 4.4 has no bag.slot
+        return [(slots.get(bag.slot_handle), bag.fcurves)
+                for layer in action.layers for strip in layer.strips for bag in strip.channelbags]
     return [(None, action.fcurves)]
 
 
@@ -354,7 +356,7 @@ class AppliedTransforms:
     def __init__(self):
         self.applied = []       # object names
         self.unshared = {}      # object name -> name of the data it shared before
-        self.skipped = []       # names of lights, cameras, ...: nothing to apply their transform to
+        self.skipped = []       # names of lights, cameras, collection instances, ...: nothing to apply their transform to
         self.kept = {}          # object name -> (transforms that were left, reason, how to apply them by hand)
         self.reshaped = {}      # object name -> modifiers that give another shape now
         self._transforms = []   # (object, {prop: value})
@@ -456,7 +458,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
     levels = {}     # number of parents -> objects
     state = AppliedTransforms()
     for obj in dict.fromkeys(objects):
-        if obj.type in _NO_TRANSFORM_DATA:
+        if obj.type in _NO_TRANSFORM_DATA or obj.type == 'EMPTY' and obj.instance_type == 'COLLECTION':
             state.skipped.append(obj.name)
         else:
             levels.setdefault(len(_parents(obj)), []).append(obj)

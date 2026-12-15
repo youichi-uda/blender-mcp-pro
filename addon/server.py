@@ -118,12 +118,6 @@ def _process_queue():
     t0 = time.time()
     status = "ok"
     try:
-        # Create undo checkpoint so user can Ctrl+Z each AI action. It marks the file as changed, so not for reading.
-        if not cmd_name.startswith(_READ_ONLY):
-            try:
-                bpy.ops.ed.undo_push(message=f"BM Pro: {cmd_name}")
-            except Exception:
-                pass  # May fail in some contexts — non-critical
         result = dispatch_command(cmd)
         response = {"status": "ok", "result": result}
         _log(f"Command OK: {cmd_name}")
@@ -142,6 +136,16 @@ def _process_queue():
             "hint": hint,
             "traceback": traceback.format_exc(),
         }
+
+    # Undo step with the result, so that one Ctrl+Z takes back one command. It marks the file as changed and drops the
+    # redo steps, so not for commands that only read or were refused (failed Python code can have changed something).
+    result = response.get("result")
+    refused = status == "error" or isinstance(result, dict) and (result.get("status") == "error" or bool(result.get("error")))
+    if cmd_name == "execute_python" or not refused and not cmd_name.startswith(_READ_ONLY):
+        try:
+            bpy.ops.ed.undo_push(message=f"BM Pro: {cmd_name}")
+        except Exception:
+            pass  # May fail in some contexts — non-critical
 
     duration_ms = int((time.time() - t0) * 1000)
     _activity_log.append({

@@ -192,13 +192,13 @@ def link_sockets(tree, output, inp, warnings):
     before = invalid()
     link = tree.links.new(output, inp)
     # A link to a socket that is not in use is never valid; socket() has told that already.
-    if output.enabled and inp.enabled and invalid() - before:
+    if (previous or output.enabled and inp.enabled) and invalid() - before:
         tree.links.remove(link)
         for other, muted in previous:
             tree.links.new(other, inp).is_muted = muted
         raise ValueError(f"'{output.node.name}'.'{output.name}' ({output.type}) cannot be connected to "
                          f"'{inp.node.name}'.'{inp.name}' ({inp.type}): the types do not fit, the nodes would form a loop, "
-                         "or the input takes a single value and not a field.")
+                         "the input takes a single value and not a field, or one of the sockets is not in use with the node's settings.")
     for other, _muted in previous:
         warnings.append(f"The link from '{other.node.name}'.'{other.name}' to this input was replaced.")
 
@@ -289,6 +289,11 @@ def world_corners(obj):
     out = []
     family = [obj, *obj.children_recursive] if obj.type == "EMPTY" else [obj]
     parts = [(o, o.matrix_world) for o in family]
+    nodes = [o for o in family if any(m.type == "NODES" and m.show_viewport for m in getattr(o, "modifiers", ()))]
+    if nodes:       # what Geometry Nodes scatter is not in the box of the object
+        for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+            if inst.is_instance and inst.parent and inst.parent.original in nodes and inst.object.type not in ("EMPTY", "LIGHT", "CAMERA"):
+                out += [inst.matrix_world @ Vector(c) for c in inst.object.bound_box]
     for o, matrix in parts:         # grows: an instanced collection can hold other instances
         coll = o.instance_collection if o.type == "EMPTY" and o.instance_type == "COLLECTION" else None
         if coll:

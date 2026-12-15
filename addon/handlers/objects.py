@@ -289,6 +289,9 @@ def set_parent(child, parent):
     child_obj.parent = parent_obj
     child_obj.parent_type = 'OBJECT'
     child_obj.matrix_parent_inverse = to_parent.inverted() @ space
+    if parent_obj.type == 'CURVE' and parent_obj.data.use_path:     # the place on the path counts too
+        bpy.context.view_layer.update()
+        child_obj.matrix_parent_inverse = (_parent_space(child_obj) @ child_obj.matrix_parent_inverse.inverted()).inverted() @ space
 
     return checks.with_warnings({
         "child": child_obj.name,
@@ -435,16 +438,22 @@ def join_objects(object_names):
     bpy.ops.object.select_all(action='DESELECT')
     for obj in objects:
         obj.select_set(True)
+    selected = [o.name for o in selected]       # joined objects are gone afterwards
     bpy.context.view_layer.objects.active = target
     join(bpy.ops.object.join)
 
-    left = [n for n in names if n in bpy.data.objects]
+    # One that is also in another scene stays there
+    left = [n for n in names if n in bpy.context.scene.objects]
+    stays = [n for n in names if n in bpy.data.objects and n not in left]
+    if stays:
+        warnings.append(f"{', '.join(stays)} stays as it was in: "
+                        + ", ".join(s.name for s in bpy.data.scenes if any(n in s.objects for n in stays)) + ".")
     if left:
         if shared:
             copy, target.data = target.data, shared
             bpy.data.batch_remove([copy])
         for obj in bpy.context.view_layer.objects:
-            obj.select_set(obj in selected)
+            obj.select_set(obj.name in selected)
         bpy.context.view_layer.objects.active = active
         return {"error": f"Blender did not join {', '.join(left)}."}
     return checks.with_warnings({

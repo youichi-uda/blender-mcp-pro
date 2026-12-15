@@ -119,12 +119,14 @@ def import_file(filepath, format=None):
 
     existing = {coll: set(getattr(bpy.data, coll)) for coll in _IMPORTED_DATA}
     render, objects = bpy.context.scene.render, bpy.context.view_layer.objects
-    rate, active = (render.fps, render.fps_base), objects.active
+    scene, world = bpy.context.scene, _world_light()
+    rate, frames, active = (render.fps, render.fps_base), (scene.frame_start, scene.frame_end), objects.active
     selected = [o for o in objects if o.select_get()]
 
     def take_back():
         _remove_new(existing)
         render.fps, render.fps_base = rate
+        scene.frame_start, scene.frame_end = frames
         for obj in selected:
             obj.select_set(True)
         objects.active = active
@@ -137,17 +139,32 @@ def import_file(filepath, format=None):
 
     new_objects = [obj.name for obj in bpy.data.objects if obj not in existing["objects"]]
     reply = {"status": "success", "format": format, "imported_objects": new_objects, "count": len(new_objects)}
+    if _world_light() != world:
+        reply["warnings"] = [f"The file has an environment light, and Blender put it into the world of the scene ('{scene.world.name}')."]
     if not new_objects:
-        other = [f"{len(new)} {coll.replace('_', ' ')}" for coll in _IMPORTED_DATA
+        other = ["light for the world"] if "warnings" in reply else []
+        other += [f"{len(new)} {coll.replace('_', ' ')}" for coll in _IMPORTED_DATA
                  if (new := set(getattr(bpy.data, coll)) - existing[coll])]
         if 'FINISHED' not in result or not other:
             take_back()
             return _error(f"Import failed: Blender found no objects in {filepath}. The file may be empty, damaged or not {format}.")
-        reply["warnings"] = [f"The file has no objects. Blender imported only {', '.join(other)}."]
+        reply["warnings"] = reply.get("warnings", []) + [f"The file has no objects. Blender imported only {', '.join(other)}."]
     if (render.fps, render.fps_base) != rate:
         reply.setdefault("warnings", []).append(f"The scene now has the frame rate of the file: {render.fps / render.fps_base:g} fps "
                                                 f"instead of {rate[0] / rate[1]:g}. Other animation plays at another speed.")
+    if (scene.frame_start, scene.frame_end) != frames:
+        reply.setdefault("warnings", []).append(f"The scene now has the frame range of the file: {scene.frame_start} to {scene.frame_end} "
+                                                f"instead of {frames[0]} to {frames[1]}.")
     return reply
+
+
+def _world_light():
+    """What USD import can change in the world that is there."""
+    world = bpy.context.scene.world
+    tree = world.node_tree if world else None
+    nodes = [(n.name, [(i.is_linked, tuple(i.default_value) if i.type in ("RGBA", "VECTOR") else getattr(i, "default_value", None))
+                       for i in n.inputs]) for n in tree.nodes] if tree else []
+    return world, nodes
 
 
 _IMPORTED_DATA = ("objects", "meshes", "curves", "armatures", "cameras", "lights", "materials", "images", "actions", "collections")
@@ -169,12 +186,14 @@ _NOT_WRITTEN = {
 }
 
 
-def _no_faces(format, obj, graph):
+def _no_faces(format, obj, graph, modifiers=True):
     """True if the exporter writes nothing of this object because it has no faces, e.g. a curve without thickness."""
     if obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"} or any(m.type == 'NODES' for m in obj.modifiers):
         return False        # nodes can make instances
-    if format not in ("STL", "PLY", "GLTF", "GLB") or obj.type == "MESH" and format != "STL":
+    if format not in ("STL", "PLY", "GLTF", "GLB") or obj.type == "MESH" and format == "PLY":
         return False        # edges and points of a mesh are written
+    if obj.type == "MESH" and not modifiers:
+        return not len(obj.data.polygons)
     evaluated = obj.evaluated_get(graph)
     if obj.type == "MESH":
         return not len(evaluated.data.polygons)
@@ -195,14 +214,17 @@ def _rendered_objects(layer_collection):
     return found
 
 
-def _left_out(format, objects, by_name, old=False):
+def _left_out(format, objects, by_name, old=False, modifiers=True):
     """{object name: why the exporter does not write it}.
 
     by_name: only selected objects are exported. old: with an add-on of Blender 3.x, which goes by the viewport.
+    modifiers: False when the base meshes are written.
     """
     gltf = format in ("GLTF", "GLB")
     layer = bpy.context.view_layer
-    rendered = _rendered_objects(layer.layer_collection) if format in ("USD", "ABC", "STL", "PLY") and not old else None
+    # STL and PLY go by the viewport before Blender 5
+    by_render = ("USD", "ABC", "STL", "PLY") if bpy.app.version >= (5, 0, 0) else ("USD", "ABC")
+    rendered = _rendered_objects(layer.layer_collection) if format in by_render and not old else None
     graph = bpy.context.evaluated_depsgraph_get()
     found = {}
     for obj in objects:
@@ -217,7 +239,7 @@ def _left_out(format, objects, by_name, old=False):
             found[obj.name] = f"it is disabled in renders, and {format} export skips that"
         elif by_name and not obj.select_get() or format == "FBX" and by_name and not obj.visible_get():
             found[obj.name] = "it is hidden in the viewport"
-        elif _no_faces(format, obj, graph):
+        elif _no_faces(format, obj, graph, modifiers):
             found[obj.name] = "it has no faces (a curve needs a bevel, an extrusion or a fill)"
         elif (format == "OBJ" or old) and (obj.hide_get() or not obj.evaluated_get(graph).is_evaluated):
             found[obj.name] = "it is hidden in the viewport"
@@ -283,6 +305,8 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         raise ValueError(_no_operator(format, "export"))
     if os.path.isdir(path):
         raise ValueError(f"{path} is a folder. Add a file name.")
+    if os.path.isfile(path) and os.path.splitext(path)[1].lower() not in ("", *_EXTENSIONS):
+        raise ValueError(f"{path} exists and is no file of an export format. Choose another name.")
 
     bpy.context.view_layer.update()     # objects linked a moment ago are missing without this
     by_name = object_names is not None
@@ -300,7 +324,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         objects = list(bpy.context.scene.objects)
 
     with export_utils.object_mode_and_selection(objects if by_name else None), _camera_kept():
-        left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS)
+        left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers is not False)
         if by_name and len(left_out) == len(objects):
             raise ValueError("Nothing to export. " + " ".join(_left_out_warnings(left_out)))
         os.makedirs(os.path.dirname(path), exist_ok=True)

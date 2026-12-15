@@ -528,7 +528,7 @@ def prepare_for_export(
         warnings += transforms.warnings()
         if transforms.skipped:
             actions_taken.append(f"Left the transforms of {export_utils._names(transforms.skipped)} as they are "
-                                 "(lights, cameras and volumes have no geometry to apply them to)")
+                                 "(lights, cameras, volumes and collection instances have no geometry to apply them to)")
         if transforms.unshared:
             actions_taken.append(
                 f"Gave {export_utils._names(transforms.unshared)} an own copy of the mesh "

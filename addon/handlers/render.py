@@ -93,6 +93,8 @@ def output_settings_kept(scene):
     """Put the output path and format of the scene back: a single picture has its own."""
     render, settings = scene.render, scene.render.image_settings
     path, values = render.filepath, [(name, getattr(settings, name)) for name in _KEPT if hasattr(settings, name)]
+    space = getattr(settings, "linear_colorspace_settings", None)
+    space_name = space and space.name
     try:
         yield
     finally:
@@ -100,6 +102,9 @@ def output_settings_kept(scene):
         for name, value in values:
             with contextlib.suppress(TypeError):    # e.g. no color depth for video
                 setattr(settings, name, value)
+        if space:       # a change of the format resets it
+            with contextlib.suppress(TypeError):
+                space.name = space_name
 
 
 def camera_markers(scene):
@@ -176,6 +181,9 @@ class Frame:
         render.resolution_percentage = 100
         if self.samples is not None:
             self.samples = set_samples(scene, self.samples, self.warnings)
+        suffixes = _view_suffixes(scene)
+        if suffixes:
+            self.warnings.append(f"Stereoscopy writes one file per view, with {', '.join(suffixes)} behind the name. The reply has the first.")
         if render.use_border:
             self.warnings.append("The scene has a render region (Ctrl+B), so only that part is rendered.")
 
@@ -198,11 +206,34 @@ def render_still(scene, path, format):
     return _written(scene, path, lambda: bpy.ops.render.render(write_still=True))
 
 
+def _view_suffixes(scene):
+    """What Blender puts behind the name when every view of a stereo render gets its own file."""
+    render = scene.render
+    if not render.use_multiview or render.image_settings.views_format != 'INDIVIDUAL':
+        return []
+    stereo = render.views_format == 'STEREO_3D'
+    return [view.file_suffix for view in render.views if view.use and (not stereo or view.name in ("left", "right"))]
+
+
+def _size(scene, path):
+    """Width and height of the picture that was written."""
+    render = scene.render
+    if render.use_border and render.use_crop_to_border:
+        image = bpy.data.images.load(path, check_existing=False)
+        try:
+            return list(image.size)
+        finally:
+            bpy.data.images.remove(image)
+    return [render.resolution_x, render.resolution_y]
+
+
 def _written(scene, path, render):
     """Run an operator that writes a picture to scene.render.filepath. Returns the path of the file."""
     # Blender puts its own extension in the place of another picture extension, or behind the name
     own = scene.render.file_extension
-    places = list(dict.fromkeys([path, path + own, os.path.splitext(path)[0] + own]))
+    stem, ext = os.path.splitext(path)
+    places = [name for suffix in _view_suffixes(scene) for name in (stem + suffix + ext, stem + suffix + own, path + suffix + own)]
+    places = list(dict.fromkeys([*places, path, path + own, stem + own]))
     before = {place: os.stat(place).st_mtime_ns for place in places if os.path.isfile(place)}
     result = render()
     written = [p for p in places if os.path.isfile(p) and os.stat(p).st_mtime_ns != before.get(p)]
@@ -352,6 +383,7 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
         finally:
             used, scene.camera = scene.camera, camera
         image_base64 = _image_to_thumbnail_base64(written)
+        real_size = _size(scene, written)
 
     if strips_render(scene):
         frame.warnings.append("The picture shows the Video Sequencer, because it has strips. Turn off Post Processing > Sequencer in the "
@@ -363,7 +395,7 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
         frame.warnings.append(f"'{ext}' is no picture format these tools write, so the file is a PNG.")
     reply = {
         "filepath": written,
-        "resolution": [scene.render.resolution_x, scene.render.resolution_y],
+        "resolution": real_size,
         "engine": scene.render.engine,
         "samples": frame.samples,
         "image_base64": image_base64,
