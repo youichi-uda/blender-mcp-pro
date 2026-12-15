@@ -1,6 +1,7 @@
 """Blender addon handler for Python code execution."""
 
 import io
+import json
 import sys
 import traceback
 import math
@@ -52,11 +53,16 @@ def execute_python(code: str) -> dict:
         }
 
         if result is not None:
-            response["result"] = result
+            try:
+                json.dumps(result, default=str)
+                response["result"] = result
+            except (TypeError, ValueError, RecursionError) as e:
+                response["result"] = repr(result)
+                response["warnings"] = [f"The code ran, but __result__ is no JSON data ({e}), so result is its repr()."]
 
         return response
 
-    except Exception:
+    except (Exception, SystemExit, KeyboardInterrupt):      # exit() must not end Blender
         sys.stdout = old_stdout
         sys.stderr = old_stderr
 
@@ -67,6 +73,7 @@ def execute_python(code: str) -> dict:
             "stdout": stdout_capture.getvalue(),
             "stderr": stderr_capture.getvalue(),
             "error": tb,
+            "note": "What the code did before the error stays in the scene.",
         }
 
         if hint:

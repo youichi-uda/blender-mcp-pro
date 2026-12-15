@@ -4,6 +4,7 @@ import json
 import threading
 import queue
 import struct
+import sys
 import time
 import traceback
 import uuid
@@ -80,6 +81,7 @@ def _log(msg):
 
 
 _TIMER_INTERVAL = 0.05  # 50ms — same responsiveness as old modal
+_RESULT_TIMEOUT = 120.0  # the MCP server waits 130 seconds
 _WATCHDOG_INTERVAL = 2.0  # check every 2s that the processor is alive
 
 
@@ -108,6 +110,7 @@ def _process_queue():
             if request_id not in _pending_results:
                 _log(f"Skipping stale command: {cmd_name}")
                 return _TIMER_INTERVAL
+            _pending_results[request_id]["started"] = True
 
     t0 = time.time()
     status = "ok"
@@ -210,19 +213,7 @@ def _handle_connection(conn):
 
         event = threading.Event()
         with _results_lock:
-            # Clean up stale pending results (older than 60s)
-            stale = [
-                rid for rid, info in _pending_results.items()
-                if info.get("_timestamp", 0) < time.time() - 60
-            ]
-            for rid in stale:
-                _pending_results.pop(rid, None)
-
-            _pending_results[request_id] = {
-                "event": event,
-                "result": None,
-                "_timestamp": time.time(),
-            }
+            _pending_results[request_id] = {"event": event, "result": None, "started": False}
 
         # Kick-start timers if they appear dead
         _ensure_timer_alive()
@@ -230,18 +221,24 @@ def _handle_connection(conn):
         _command_queue.put(cmd)
         _log(f"Enqueued {cmd.get('command')} (id={request_id[:8]}), queue size={_command_queue.qsize()}")
 
-        if event.wait(timeout=120.0):
-            with _results_lock:
-                result = _pending_results.pop(request_id)["result"]
-            send_all(conn, json.dumps(result, default=str))
-        else:
-            with _results_lock:
-                _pending_results.pop(request_id, None)
-            send_all(conn, json.dumps({
+        event.wait(timeout=_RESULT_TIMEOUT)
+        with _results_lock:     # from here on a command that did not start will be skipped
+            pending = _pending_results.pop(request_id)
+        result = pending["result"]
+        if result is None and pending["started"]:
+            result = {
                 "status": "error",
-                "message": "Timeout waiting for Blender response.",
-                "hint": "Blender may be busy or the operation is blocking.",
-            }))
+                "message": f"Blender is still working on {cmd.get('command')} after {_RESULT_TIMEOUT:.0f} seconds. It was not cancelled "
+                           "and can still finish.",
+                "hint": "Wait, then look at the scene or the output file before you call it again.",
+            }
+        elif result is None:
+            result = {
+                "status": "error",
+                "message": f"Blender did not start {cmd.get('command')} within {_RESULT_TIMEOUT:.0f} seconds, and will not run it any more.",
+                "hint": "Blender may be busy with something else. Nothing was changed, so you can call it again.",
+            }
+        send_all(conn, json.dumps(result, default=str))
     except Exception as e:
         # Clean up pending result on error
         if request_id:
@@ -262,36 +259,37 @@ def _handle_connection(conn):
             pass
 
 
-def _socket_thread():
-    global _server_socket
+def _open_socket():
+    """Listen on PORT; OSError if another program (or another Blender) has it."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        _server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        _server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        _server_socket.settimeout(1.0)
-        _server_socket.bind(("localhost", PORT))
-        _server_socket.listen(5)
+        # On Windows SO_REUSEADDR would let two programs listen on the same port
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR if exclusive is None else exclusive, 1)
+        sock.settimeout(1.0)
+        sock.bind(("localhost", PORT))
+        sock.listen(5)
+    except OSError:
+        sock.close()
+        raise
+    return sock
 
+
+def _socket_thread(sock):
+    global _last_error
+    with sock:
         while not _stop_event.is_set():
             try:
-                conn, addr = _server_socket.accept()
+                conn, addr = sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as e:
+                if not _stop_event.is_set():
+                    _last_error = f"The server stopped listening: {e}. Stop and start it again."
                 break
 
             t = threading.Thread(target=_handle_connection, args=(conn,), daemon=True)
             t.start()
-
-    except Exception as e:
-        global _last_error
-        _last_error = str(e)
-    finally:
-        if _server_socket:
-            try:
-                _server_socket.close()
-            except Exception:
-                pass
-            _server_socket = None
 
 
 ERROR_HINTS = {
@@ -323,8 +321,13 @@ class BMPRO_OT_ModalServer(bpy.types.Operator):
 
 
 def start(context):
-    global _running, _server_thread, _last_error, _modal_alive_time
+    global _running, _server_thread, _server_socket, _last_error, _modal_alive_time
     if _running:
+        return
+    try:
+        sock = _open_socket()
+    except OSError as e:
+        _last_error = f"Could not open port {PORT}: {e}. If another Blender runs the server, stop it there first."
         return
     # Clear previous log
     try:
@@ -349,7 +352,8 @@ def start(context):
     with _results_lock:
         _pending_results.clear()
 
-    _server_thread = threading.Thread(target=_socket_thread, daemon=True)
+    _server_socket = sock
+    _server_thread = threading.Thread(target=_socket_thread, args=(sock,), daemon=True)
     _server_thread.start()
 
     # Register timer-based command processor + watchdog (persistent survives undo/file-load)

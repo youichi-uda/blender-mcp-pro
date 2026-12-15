@@ -107,6 +107,10 @@ class BMPRO_OT_StartServer(bpy.types.Operator):
 
     def execute(self, context):
         server.start(context)
+        state = server.get_server_state()
+        if not state["running"]:
+            self.report({"ERROR"}, state["last_error"])
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
