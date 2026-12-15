@@ -1,24 +1,18 @@
 """Blender addon handler for rig diagnostics and repair operations."""
 
+import math
 import re
 
 import bpy
 from mathutils import Matrix, Vector
 from mathutils.kdtree import KDTree
 
+from . import checks
+from .rigging import _edit_bones, _meshes_of, _sync
 
-def _meshes_of(armature_obj):
-    """Local mesh objects that follow the armature: parented to it, or with an Armature modifier on it.
 
-    Objects that share a mesh also share its vertex groups, so each mesh is returned once.
-    """
-    found = {}
-    for obj in bpy.data.objects:
-        if obj.type == 'MESH' and not obj.data.library and (
-                obj.parent == armature_obj
-                or any(m.type == 'ARMATURE' and m.object == armature_obj for m in obj.modifiers)):
-            found.setdefault(obj.data, obj)
-    return list(found.values())
+# Names that say left or right, but not "Bright" or "copyright"
+_SIDE = re.compile(r'(?<![A-Za-z])(left|right)(?![a-z])|Left(?![a-z])|Right(?![a-z])|LEFT|RIGHT')
 
 
 def diagnose_rig(armature_name):
@@ -38,6 +32,7 @@ def diagnose_rig(armature_name):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
+    _sync(armature_obj)
     issues = []
 
     # --- Bone naming check ---
@@ -86,8 +81,7 @@ def diagnose_rig(armature_name):
     # Non-standard naming (bones that look like they should be L/R but don't use Blender convention)
     non_standard = []
     for name in bone_names:
-        lower = name.lower()
-        if any(s in lower for s in ['left', 'right']) and not (name.endswith('.L') or name.endswith('.R')):
+        if _SIDE.search(name) and not (name.endswith('.L') or name.endswith('.R')):
             non_standard.append(name)
     if non_standard:
         issues.append({
@@ -111,9 +105,12 @@ def diagnose_rig(armature_name):
     deform_bones = {b.name for b in armature_obj.data.bones if b.use_deform}
     skinned_meshes = [
         obj for obj in bpy.data.objects
-        if obj.type == 'MESH' and obj.parent == armature_obj
-        and any(m.type == 'ARMATURE' for m in obj.modifiers)
+        if obj.type == 'MESH'
+        and any(m.type == 'ARMATURE' and armature_obj in (m.object, obj.parent) for m in obj.modifiers)
     ]
+    for mesh_obj in skinned_meshes:
+        if mesh_obj.mode == 'EDIT':
+            mesh_obj.update_from_editmode()
 
     for mesh_obj in skinned_meshes:
         vgroup_names = {vg.name for vg in mesh_obj.vertex_groups}
@@ -187,54 +184,55 @@ def diagnose_rig(armature_name):
 
     # --- Constraint issues ---
     constraint_issues = []
-    bpy.context.view_layer.objects.active = armature_obj
     for pbone in armature_obj.pose.bones:
         for con in pbone.constraints:
-            if hasattr(con, 'target') and con.target is None:
+            if hasattr(con, 'target') and con.target is None or hasattr(con, 'targets') and not len(con.targets):
                 constraint_issues.append({
                     "bone": pbone.name,
                     "constraint": con.name,
                     "type": con.type,
                     "issue": "missing_target",
                 })
-            if hasattr(con, 'subtarget') and con.target and con.subtarget:
-                if con.subtarget not in con.target.data.bones:
+            for pointer, sub in (("target", "subtarget"), ("pole_target", "pole_subtarget")):
+                target, name = getattr(con, pointer, None), getattr(con, sub, "")
+                if not target or not name:
+                    continue
+                # An armature has bones, a mesh or lattice vertex groups; other targets ignore the subtarget
+                names = {'ARMATURE': getattr(target.data, "bones", ()), 'MESH': target.vertex_groups,
+                         'LATTICE': target.vertex_groups}.get(target.type)
+                if names is not None and name not in names:
                     constraint_issues.append({
                         "bone": pbone.name,
                         "constraint": con.name,
                         "type": con.type,
                         "issue": "missing_subtarget",
-                        "subtarget": con.subtarget,
+                        "subtarget": name,
                     })
 
     if constraint_issues:
         issues.append({
             "type": "constraint_issues",
             "severity": "error",
-            "message": f"{len(constraint_issues)} constraint(s) with missing targets",
+            "message": f"{len(constraint_issues)} constraint(s) with missing targets or subtargets",
             "details": constraint_issues,
         })
 
     # --- Bone roll symmetry check ---
     roll_issues = []
-    bpy.context.view_layer.objects.active = armature_obj
-    bpy.ops.object.mode_set(mode='EDIT')
-    try:
-        for ebone in armature_obj.data.edit_bones:
-            mirror = _mirror_name(ebone.name)
-            if mirror:
-                mirror_bone = armature_obj.data.edit_bones.get(mirror)
-                if mirror_bone:
-                    # Symmetric bones should have opposite rolls (with some tolerance)
-                    if abs(ebone.roll + mirror_bone.roll) > 0.05:
-                        roll_issues.append({
-                            "bone": ebone.name,
-                            "roll": round(ebone.roll, 4),
-                            "mirror_bone": mirror_bone.name,
-                            "mirror_roll": round(mirror_bone.roll, 4),
-                        })
-    finally:
-        bpy.ops.object.mode_set(mode='OBJECT')
+    rolls = {b.name: bpy.types.Bone.AxisRollFromMatrix(b.matrix_local.to_3x3())[1] for b in armature_obj.data.bones}
+    pairs = set()
+    for name, roll in rolls.items():
+        mirror = _mirror_name(name)
+        if mirror in rolls and frozenset((name, mirror)) not in pairs:
+            pairs.add(frozenset((name, mirror)))
+            # Symmetric bones should have opposite rolls (with some tolerance); a full turn is no difference
+            if abs(math.remainder(roll + rolls[mirror], 2 * math.pi)) > 0.05:
+                roll_issues.append({
+                    "bone": name,
+                    "roll": round(roll, 4),
+                    "mirror_bone": mirror,
+                    "mirror_roll": round(rolls[mirror], 4),
+                })
 
     if roll_issues:
         issues.append({
@@ -287,8 +285,7 @@ def fix_bone_names(armature_name, convention="BLENDER"):
         "UE": ("l_", "r_"),
         "UNITY": ("_L", "_R"),
     }
-    if convention not in conventions:
-        return {"status": "error", "message": f"Unknown convention '{convention}'. Valid: {list(conventions.keys())}"}
+    convention = checks.choice("convention", convention, conventions)
 
     l_suffix, r_suffix = conventions[convention]
     is_prefix = convention == "UE"
@@ -302,15 +299,14 @@ def fix_bone_names(armature_name, convention="BLENDER"):
         (re.compile(r'^(Right|right|R|r)[\.\-_ ](.+)$'), False),
     ]
 
+    _sync(armature_obj)
     renames = {}  # old_name -> new_name
+    warnings = []
     meshes = _meshes_of(armature_obj)
     groups_before = [[vg.name for vg in obj.vertex_groups] for obj in meshes]
 
-    bpy.context.view_layer.objects.active = armature_obj
-    bpy.ops.object.mode_set(mode='EDIT')
-
-    try:
-        for ebone in armature_obj.data.edit_bones:
+    with _edit_bones(armature_obj) as edit_bones:
+        for ebone in edit_bones:
             name = ebone.name
             # Skip if already in target convention
             if is_prefix:
@@ -340,9 +336,12 @@ def fix_bone_names(armature_name, convention="BLENDER"):
                     if new_name != name:
                         ebone.name = new_name
                         renames[name] = ebone.name      # ".001" when the name was taken
+                        if ebone.name != new_name:
+                            warnings.append(f"'{name}' became '{ebone.name}' because another bone has the name '{new_name}'.")
                     break
-    finally:
-        bpy.ops.object.mode_set(mode='OBJECT')
+            else:
+                if _SIDE.search(name):
+                    warnings.append(f"'{name}' names a side in a form that is not known here and was not renamed.")
 
     # Vertex groups: rename what Blender left alone, then count what changed
     vg_renames = {}
@@ -355,7 +354,7 @@ def fix_bone_names(armature_name, convention="BLENDER"):
             if changed:
                 vg_renames[mesh_obj.name] = changed
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "armature": armature_name,
         "convention": convention,
@@ -363,7 +362,7 @@ def fix_bone_names(armature_name, convention="BLENDER"):
         "vertex_groups_renamed": sum(vg_renames.values()),
         "vertex_groups_renamed_per_mesh": vg_renames,
         "renames": renames,
-    }
+    }, warnings)
 
 
 def normalize_weights(object_name, armature_name=None, limit_per_vertex=4):
@@ -374,75 +373,91 @@ def normalize_weights(object_name, armature_name=None, limit_per_vertex=4):
     2. Limit to N highest-weight bones per vertex (default 4)
     3. Normalize so weights sum to 1.0
 
-    If armature_name is provided, only deform bone groups are processed.
+    Only the groups of deform bones are processed. The rig is armature_name, or
+    the one that the mesh follows. A mesh without a rig: all groups. Locked
+    groups keep their weights; the others share the rest.
     """
     obj = bpy.data.objects.get(object_name)
     if obj is None or obj.type != 'MESH':
         return {"status": "error", "message": f"Mesh object '{object_name}' not found"}
+    limit_per_vertex = checks.number("limit_per_vertex", limit_per_vertex, low=1, integer=True)
+    if obj.mode == 'EDIT':
+        return {"status": "error", "message": f"Mesh '{object_name}' is in Edit Mode. Switch to Object Mode first."}
 
-    deform_groups = None
     if armature_name:
-        armature_obj = bpy.data.objects.get(armature_name)
-        if armature_obj and armature_obj.type == 'ARMATURE':
-            deform_groups = {b.name for b in armature_obj.data.bones if b.use_deform}
+        rigs = [bpy.data.objects.get(armature_name)]
+        if rigs[0] is None or rigs[0].type != 'ARMATURE':
+            return {"status": "error", "message": f"Armature '{armature_name}' not found"}
+    else:
+        rigs = [m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object]
+        if not rigs and obj.parent and obj.parent.type == 'ARMATURE':
+            rigs = [obj.parent]
+    for rig in rigs:
+        _sync(rig)
+    deform_groups = {b.name for rig in rigs for b in rig.data.bones if b.use_deform}
 
-    # Determine which group indices are deform groups
-    deform_indices = set()
-    for i, vg in enumerate(obj.vertex_groups):
-        if deform_groups is None or vg.name in deform_groups:
-            deform_indices.add(i)
+    warnings = []
+    deform_indices = {vg.index for vg in obj.vertex_groups if vg.name in deform_groups}
+    if not deform_indices:
+        if armature_name:
+            return {"status": "error", "message": f"No vertex group of '{object_name}' belongs to a deform bone of '{armature_name}'."}
+        deform_indices = {vg.index for vg in obj.vertex_groups}
+        if deform_indices:
+            warnings.append("No vertex group belongs to a bone of a rig, so all vertex groups were normalized together. "
+                            "Give armature_name to leave groups that are not bones alone.")
+    locked = {i for i in deform_indices if obj.vertex_groups[i].lock_weight}
+    if locked:
+        warnings.append(f"Locked vertex groups kept their weights: {', '.join(obj.vertex_groups[i].name for i in sorted(locked))}.")
 
     cleaned_count = 0
     limited_count = 0
     normalized_count = 0
+    unweighted_count = 0
+    off_count = 0
 
     for vert in obj.data.vertices:
-        # Collect deform weights
-        deform_entries = []
-        other_entries = []
-        for g in vert.groups:
-            if g.group in deform_indices:
-                deform_entries.append((g.group, g.weight))
-            else:
-                other_entries.append((g.group, g.weight))
+        entries = {g.group: g.weight for g in vert.groups if g.group in deform_indices}
+        fixed = [w for gi, w in entries.items() if gi in locked and w > 0]
+        free = {gi: w for gi, w in entries.items() if gi not in locked}
 
         # Remove zero weights
-        original_len = len(deform_entries)
-        deform_entries = [(gi, w) for gi, w in deform_entries if w > 0.001]
-        if len(deform_entries) < original_len:
+        kept = {gi: w for gi, w in free.items() if w > 0.001}
+        if not kept and not fixed:
+            kept = {gi: w for gi, w in free.items() if w > 0}     # very small is better than none
+        if len(kept) < len(free):
             cleaned_count += 1
 
         # Limit influences
-        if len(deform_entries) > limit_per_vertex:
-            deform_entries.sort(key=lambda x: x[1], reverse=True)
-            deform_entries = deform_entries[:limit_per_vertex]
+        room = max(limit_per_vertex - len(fixed), 0)
+        if len(kept) > room:
+            kept = dict(sorted(kept.items(), key=lambda x: x[1], reverse=True)[:room])
             limited_count += 1
 
-        # Normalize
-        total = sum(w for _, w in deform_entries)
-        if total > 0 and abs(total - 1.0) > 0.001:
-            deform_entries = [(gi, w / total) for gi, w in deform_entries]
+        # Normalize to what the locked groups leave
+        rest = 1.0 - sum(fixed)
+        total = sum(kept.values())
+        if kept and abs(total - max(rest, 0.0)) > 0.001:
+            kept = {gi: w * rest / total for gi, w in kept.items()} if rest > 0.001 else {}
             normalized_count += 1
-        elif total == 0 and deform_entries:
-            # All near-zero, distribute evenly
-            even = 1.0 / len(deform_entries)
-            deform_entries = [(gi, even) for gi, _ in deform_entries]
-            normalized_count += 1
+        if not kept and not fixed:
+            unweighted_count += 1
+        elif abs(sum(kept.values()) - rest) > 0.002:
+            off_count += 1
 
-        # Apply changes
-        # First remove all deform group assignments for this vertex
-        for gi in deform_indices:
-            if gi < len(obj.vertex_groups):
-                try:
-                    obj.vertex_groups[gi].remove([vert.index])
-                except RuntimeError:
-                    pass
+        for gi, w in free.items():
+            if gi not in kept:
+                obj.vertex_groups[gi].remove([vert.index])
+            elif kept[gi] != w:
+                obj.vertex_groups[gi].add([vert.index], kept[gi], 'REPLACE')
 
-        # Re-assign cleaned weights
-        for gi, w in deform_entries:
-            obj.vertex_groups[gi].add([vert.index], w, 'REPLACE')
+    if unweighted_count:
+        warnings.append(f"{unweighted_count} {'vertex has' if unweighted_count == 1 else 'vertices have'} no weights at all "
+                        "and will not follow the bones.")
+    if off_count:
+        warnings.append(f"{off_count} {'vertex does' if off_count == 1 else 'vertices do'} not sum to 1 because of the locked groups.")
+    warnings.append(checks.shared_note(obj))
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "total_vertices": len(obj.data.vertices),
@@ -450,7 +465,7 @@ def normalize_weights(object_name, armature_name=None, limit_per_vertex=4):
         "influences_limited": limited_count,
         "weights_normalized": normalized_count,
         "limit_per_vertex": limit_per_vertex,
-    }
+    }, warnings)
 
 
 def _bones_without_weights(mesh_obj, bone_names):
@@ -612,46 +627,41 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
             return {"status": "error", "message": f"Mesh '{editing[0]}' is in Edit Mode. Switch to Object Mode "
                                                   "first. Nothing was changed."}
 
-    bpy.context.view_layer.objects.active = armature_obj
-    bpy.ops.object.mode_set(mode='EDIT')
+    def flip(name):
+        return name[:-len(src_suffix)] + dst_suffix
 
-    created = []
-    try:
-        edit_bones = armature_obj.data.edit_bones
+    with _edit_bones(armature_obj) as edit_bones:
         source_bones = [b for b in edit_bones if b.name.endswith(src_suffix)]
+        pairs = [(src, edit_bones.get(flip(src.name)) or edit_bones.new(flip(src.name))) for src in source_bones]
+        for _src, dst in pairs:
+            dst.use_connect = False     # connected ends would move each other
 
-        for src in source_bones:
-            dst_name = src.name[:-len(src_suffix)] + dst_suffix
-            dst = edit_bones.get(dst_name)
-
-            if dst is None:
-                dst = edit_bones.new(dst_name)
-
+        for src, dst in pairs:
             # Mirror positions (flip X)
             dst.head = (-src.head.x, src.head.y, src.head.z)
             dst.tail = (-src.tail.x, src.tail.y, src.tail.z)
             dst.roll = -src.roll
-            dst.use_connect = src.use_connect
             dst.use_deform = src.use_deform
 
-            # Mirror parent
-            if src.parent:
-                parent_name = src.parent.name
-                if parent_name.endswith(src_suffix):
-                    mirror_parent_name = parent_name[:-len(src_suffix)] + dst_suffix
-                    mirror_parent = edit_bones.get(mirror_parent_name)
-                    if mirror_parent:
-                        dst.parent = mirror_parent
-                else:
-                    # Center bone, same parent
-                    dst.parent = src.parent
+            # Mirror parent; a center bone is the parent of both sides
+            if src.parent and src.parent.name.endswith(src_suffix):
+                dst.parent = edit_bones[flip(src.parent.name)]
+            else:
+                dst.parent = src.parent
 
-            created.append(dst_name)
-    finally:
-        bpy.ops.object.mode_set(mode='OBJECT')
+        for src, dst in pairs:
+            dst.use_connect = src.use_connect
+        created = [dst.name for _src, dst in pairs]
 
     meshes = _meshes_of(armature_obj)
     weights, warnings = [], []
+    if not created:
+        warnings.append(f"No bone name ends in {src_suffix}, so nothing was mirrored. fix_bone_names changes names like "
+                        "Arm_L or l_Arm to Arm.L.")
+    constrained = [pb.name for pb in armature_obj.pose.bones if pb.name.endswith(src_suffix) and len(pb.constraints)
+                   and not len(armature_obj.pose.bones[flip(pb.name)].constraints)]
+    if constrained:
+        warnings.append(f"The constraints of {', '.join(constrained)} were not mirrored (constraints never are).")
     if mirror_weights and created:
         weights = [_mirror_weights(m, armature_obj, src_suffix, dst_suffix)
                    for m in meshes if len(m.data.vertices)]

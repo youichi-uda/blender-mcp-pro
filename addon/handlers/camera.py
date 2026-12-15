@@ -7,6 +7,7 @@ from . import checks
 
 def create_camera(name=None, location=(0, 0, 5), rotation=(0, 0, 0), lens=50.0):
     """Create a camera and add it to the scene."""
+    asked = name
     if name is None:
         name = "Camera"
     checks.text("name", name)
@@ -23,7 +24,7 @@ def create_camera(name=None, location=(0, 0, 5), rotation=(0, 0, 0), lens=50.0):
     cam_obj.rotation_euler = rotation
 
     bpy.context.collection.objects.link(cam_obj)
-    warnings += [checks.differs("name", name, cam_obj.name), checks.seen_note(cam_obj)]
+    warnings += [checks.differs("name", asked, cam_obj.name) if asked else None, checks.seen_note(cam_obj)]
 
     return checks.with_warnings({
         "status": "success",

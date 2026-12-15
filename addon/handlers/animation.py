@@ -270,6 +270,10 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
             owner.animation_data_clear()
         raise
     warnings += _key_warnings(struct, name, owner, path, index)
+    if owner != obj:
+        shared = [o.name for o in bpy.data.objects if o != obj and (o.data == owner or owner in [s.material for s in o.material_slots])]
+        if shared:
+            warnings.append(f"'{owner.name}' is also used by {', '.join(shared[:10])}: it is animated there too.")
     return checks.with_warnings({
         "status": "ok",
         "object": object_name,

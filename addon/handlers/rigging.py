@@ -2,70 +2,174 @@
 
 import json
 import math
+import re
+from contextlib import contextmanager
 
 import bpy
 import mathutils
 
+from . import checks
+
+
+# ------------------------------------------------------------
+# Working on objects without disturbing the user
+# ------------------------------------------------------------
+
+@contextmanager
+def _object_mode(*objects):
+    """Object Mode with only these objects selected and visible, the last one active.
+
+    Afterwards mode, active object, selection and visibility are as before.
+    """
+    view_layer = bpy.context.view_layer
+    scene_objects = bpy.context.scene.collection.objects
+    modes = [(o, o.mode) for o in objects]
+    active = view_layer.objects.active
+    mode = active.mode if active else 'OBJECT'
+    if mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    selected = [o for o in view_layer.objects if o.select_get()]
+    hidden, linked = [], []
+    try:
+        for obj in objects:
+            if not obj.visible_get():
+                hidden.append((obj, obj.hide_get(), obj.hide_viewport))
+                obj.hide_set(False)
+                obj.hide_viewport = False
+                view_layer.update()
+            if not obj.visible_get() and obj.name not in scene_objects:
+                scene_objects.link(obj)
+                linked.append(obj)
+                view_layer.update()
+        for obj in selected:
+            obj.select_set(False)
+        for obj in objects:
+            obj.select_set(True)
+        view_layer.objects.active = objects[-1]
+        yield
+    finally:
+        now = view_layer.objects.active
+        if now and now.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        for obj in objects:
+            obj.select_set(False)
+        for obj, own_mode in modes:
+            if obj != active and obj.mode != own_mode:      # a rig in Pose Mode while its mesh is painted
+                view_layer.objects.active = obj
+                bpy.ops.object.mode_set(mode=own_mode)
+        view_layer.objects.active = active
+        for obj in linked:
+            scene_objects.unlink(obj)
+        for obj, hide, hide_viewport in hidden:
+            obj.hide_viewport = hide_viewport
+            if obj.name in view_layer.objects:
+                obj.hide_set(hide)
+        for obj in selected:
+            obj.select_set(True)
+        if mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode=mode)
+
+
+@contextmanager
+def _edit_bones(armature_obj):
+    """The edit bones of an armature. A rig that the user is editing stays in Edit Mode."""
+    if armature_obj.data.is_editmode:
+        yield armature_obj.data.edit_bones
+        _sync(armature_obj)
+    else:
+        with _object_mode(armature_obj):
+            bpy.ops.object.mode_set(mode='EDIT')
+            yield armature_obj.data.edit_bones
+
+
+def _sync(armature_obj):
+    """Bring bones and pose up to date with a rig that is in Edit Mode."""
+    if armature_obj.mode == 'EDIT':
+        armature_obj.update_from_editmode()
+
+
+def _meshes_of(armature_obj):
+    """Local mesh objects that follow the armature: parented to it, or with an Armature modifier on it.
+
+    Objects that share a mesh also share its vertex groups, so each mesh is returned once.
+    """
+    found = {}
+    for obj in bpy.data.objects:
+        if obj.type == 'MESH' and not obj.data.library and (
+                obj.parent == armature_obj
+                or any(m.type == 'ARMATURE' and m.object == armature_obj for m in obj.modifiers)):
+            found.setdefault(obj.data, obj)
+    return list(found.values())
+
+
+def _shape(edit_bones):
+    return {b.name: (b.head.copy(), b.tail.copy()) for b in edit_bones}
+
+
+def _moved(before, edit_bones, skip):
+    """Names of the bones, other than *skip*, that Blender moved along with the changed one."""
+    return [name for name, (head, tail) in _shape(edit_bones).items() if name != skip and name in before
+            and ((head - before[name][0]).length > 1e-6 or (tail - before[name][1]).length > 1e-6)]
+
 
 def create_armature(name="Armature", location=(0, 0, 0)):
     """Create an armature data block and object, link to the active scene."""
+    checks.text("name", name)
+    location = checks.vector("location", location)
     armature_data = bpy.data.armatures.new(name)
     armature_obj = bpy.data.objects.new(name, armature_data)
-    armature_obj.location = mathutils.Vector(location)
+    armature_obj.location = location
 
-    collection = bpy.context.collection
-    collection.objects.link(armature_obj)
+    bpy.context.collection.objects.link(armature_obj)
+    seen = checks.seen_note(armature_obj)
+    if bpy.context.mode == 'OBJECT' and not seen:
+        bpy.context.view_layer.objects.active = armature_obj
 
-    bpy.context.view_layer.objects.active = armature_obj
-
-    return {
+    return checks.with_warnings({
         "status": "success",
         "name": armature_obj.name,
         "location": list(armature_obj.location),
-    }
+    }, [checks.differs("name", name, armature_obj.name), seen])
 
 
 def add_bone(armature_name, bone_name, head=(0, 0, 0), tail=(0, 0, 1), parent_bone=None):
-    """Add a bone to an armature with specified head/tail positions and optional parent."""
+    """Add a bone to an armature with specified head/tail positions (armature space) and optional parent."""
     armature_obj = bpy.data.objects.get(armature_name)
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
-    bpy.context.view_layer.objects.active = armature_obj
-    bpy.ops.object.mode_set(mode='EDIT')
+    checks.text("bone_name", bone_name)
+    head = checks.vector("head", head)
+    tail = checks.vector("tail", tail)
+    if (mathutils.Vector(tail) - mathutils.Vector(head)).length <= 1e-6:
+        raise ValueError(f"The bone would have no length: head and tail are both at {head}.")
+    _sync(armature_obj)
+    if parent_bone is not None and parent_bone not in armature_obj.data.bones:
+        return {"status": "error", "message": f"Parent bone '{parent_bone}' not found"}
 
-    try:
-        edit_bones = armature_obj.data.edit_bones
+    with _edit_bones(armature_obj) as edit_bones:
         bone = edit_bones.new(bone_name)
-        bone.head = mathutils.Vector(head)
-        bone.tail = mathutils.Vector(tail)
-
+        bone.head = head
+        bone.tail = tail
         if parent_bone is not None:
-            parent = edit_bones.get(parent_bone)
-            if parent is None:
-                bpy.ops.object.mode_set(mode='OBJECT')
-                return {"status": "error", "message": f"Parent bone '{parent_bone}' not found"}
-            bone.parent = parent
-
+            bone.parent = edit_bones[parent_bone]
         actual_name = bone.name
-    finally:
-        bpy.ops.object.mode_set(mode='OBJECT')
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "armature": armature_name,
         "bone_name": actual_name,
-        "head": list(head),
-        "tail": list(tail),
+        "head": head,
+        "tail": tail,
         "parent_bone": parent_bone,
-    }
+    }, [checks.differs("bone_name", bone_name, actual_name), checks.shared_note(armature_obj)])
 
 
 def set_bone_property(armature_name, bone_name, property, value):
     """Set a property on a bone in edit mode.
 
-    Supported properties: head, tail, roll, use_connect, use_deform,
-    envelope_distance, head_radius, tail_radius.
+    Supported properties: head, tail (armature space), roll (radians), use_connect,
+    use_deform, envelope_distance, head_radius, tail_radius.
     """
     armature_obj = bpy.data.objects.get(armature_name)
     if armature_obj is None or armature_obj.type != 'ARMATURE':
@@ -78,29 +182,57 @@ def set_bone_property(armature_name, bone_name, property, value):
     if property not in valid_properties:
         return {"status": "error", "message": f"Invalid property '{property}'. Valid: {sorted(valid_properties)}"}
 
-    bpy.context.view_layer.objects.active = armature_obj
-    bpy.ops.object.mode_set(mode='EDIT')
+    _sync(armature_obj)
+    data_bone = armature_obj.data.bones.get(bone_name)
+    if data_bone is None:
+        return {"status": "error", "message": f"Bone '{bone_name}' not found"}
 
-    try:
-        bone = armature_obj.data.edit_bones.get(bone_name)
-        if bone is None:
-            bpy.ops.object.mode_set(mode='OBJECT')
-            return {"status": "error", "message": f"Bone '{bone_name}' not found"}
+    if property in ("head", "tail"):
+        value = checks.vector(property, value)
+    elif property in ("use_connect", "use_deform"):
+        value = checks.flag(property, value)
+    else:
+        checks.number(property, value, low=None if property == "roll" else 0)
 
-        if property in ("head", "tail"):
-            setattr(bone, property, mathutils.Vector(value))
-        else:
-            setattr(bone, property, value)
-    finally:
-        bpy.ops.object.mode_set(mode='OBJECT')
+    # Connected bones share a joint: what else gets a new end, and does every bone keep a length?
+    parent = data_bone.parent
+    ends = []       # (bone, its one end, its other end)
+    if property == "use_connect" and value:
+        if parent is None:
+            raise ValueError(f"Bone '{bone_name}' has no parent to connect to.")
+        ends.append((bone_name, parent.tail_local, data_bone.tail_local))
+    elif property == "tail":
+        ends.append((bone_name, value, data_bone.head_local))
+        ends += [(c.name, value, c.tail_local) for c in data_bone.children if c.use_connect]
+    elif property == "head":
+        ends.append((bone_name, value, data_bone.tail_local))
+        if data_bone.use_connect and parent:
+            ends.append((parent.name, value, parent.head_local))
+    for name, a, b in ends:
+        if (mathutils.Vector(a) - mathutils.Vector(b)).length <= 1e-6:
+            raise ValueError(f"Bone '{name}' would have no length: its head and tail would both be at {list(a)}.")
 
-    return {
+    warnings = []
+    with _edit_bones(armature_obj) as edit_bones:
+        before = _shape(edit_bones)
+        bone = edit_bones[bone_name]
+        actual = checks.assign(bone, property, value, warnings=warnings)
+        if property == "use_connect" and (bone.head - before[bone_name][0]).length > 1e-6:
+            warnings.append(f"The head moved to the tail of '{parent.name}': {[round(c, 5) for c in bone.head]}.")
+        moved = _moved(before, edit_bones, bone_name)
+    if moved:
+        warnings.append(f"Connected bones moved along: {', '.join(moved)}.")
+    if property == "roll" and abs(value) > 2 * math.pi:
+        warnings.append(f"roll is in radians: {value:g} is {math.degrees(value) % 360:.4g} degrees.")
+    warnings.append(checks.shared_note(armature_obj))
+
+    return checks.with_warnings({
         "status": "success",
         "armature": armature_name,
         "bone_name": bone_name,
         "property": property,
-        "value": value,
-    }
+        "value": value if checks.same(value, actual) else actual,
+    }, warnings)
 
 
 def delete_bone(armature_name, bone_name):
@@ -109,24 +241,38 @@ def delete_bone(armature_name, bone_name):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
-    bpy.context.view_layer.objects.active = armature_obj
-    bpy.ops.object.mode_set(mode='EDIT')
+    _sync(armature_obj)
+    bone = armature_obj.data.bones.get(bone_name)
+    if bone is None:
+        return {"status": "error", "message": f"Bone '{bone_name}' not found"}
+    children = [c.name for c in bone.children]
+    warnings = []
+    if children:
+        warnings.append(f"Its children {', '.join(children)} now belong to "
+                        + (f"'{bone.parent.name}'." if bone.parent else "no parent."))
+    for mesh_obj in _meshes_of(armature_obj):
+        group = mesh_obj.vertex_groups.get(bone_name)
+        if group:
+            count = sum(1 for v in mesh_obj.data.vertices for g in v.groups if g.group == group.index and g.weight > 0)
+            warnings.append(f"Mesh '{mesh_obj.name}' still has the vertex group '{bone_name}' ({count} vertices with "
+                            "weight), which moves nothing now.")
+    for obj in bpy.data.objects:
+        owners = [(obj.name, obj)] + [(f"{obj.name} / {pb.name}", pb) for pb in (obj.pose.bones if obj.pose else ())
+                                      if not (obj == armature_obj and pb.name == bone_name)]
+        for label, owner in owners:
+            for c in owner.constraints:
+                if any(getattr(c, t, None) == armature_obj and getattr(c, s, "") == bone_name
+                       for t, s in (("target", "subtarget"), ("pole_target", "pole_subtarget"))):
+                    warnings.append(f"Constraint '{c.name}' of '{label}' still points to '{bone_name}'.")
 
-    try:
-        bone = armature_obj.data.edit_bones.get(bone_name)
-        if bone is None:
-            bpy.ops.object.mode_set(mode='OBJECT')
-            return {"status": "error", "message": f"Bone '{bone_name}' not found"}
+    with _edit_bones(armature_obj) as edit_bones:
+        edit_bones.remove(edit_bones[bone_name])
 
-        armature_obj.data.edit_bones.remove(bone)
-    finally:
-        bpy.ops.object.mode_set(mode='OBJECT')
-
-    return {
+    return checks.with_warnings({
         "status": "success",
         "armature": armature_name,
         "deleted_bone": bone_name,
-    }
+    }, [*warnings, checks.shared_note(armature_obj)])
 
 
 def list_bones(armature_name):
@@ -135,6 +281,7 @@ def list_bones(armature_name):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
+    _sync(armature_obj)
     bones_info = []
     for bone in armature_obj.data.bones:
         bone_data = {
@@ -169,28 +316,49 @@ def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
-    method_map = {
-        "AUTOMATIC": 'ARMATURE_AUTO',
-        "EMPTY": 'ARMATURE_NAME',
-        "ENVELOPE": 'ARMATURE_ENVELOPE',
-    }
-    parent_type = method_map.get(method)
-    if parent_type is None:
-        return {"status": "error", "message": f"Invalid method '{method}'. Valid: AUTOMATIC, EMPTY, ENVELOPE"}
+    method = checks.choice("method", method, ("AUTOMATIC", "EMPTY", "ENVELOPE"))
+    parent_type = {"AUTOMATIC": 'ARMATURE_AUTO', "EMPTY": 'ARMATURE_NAME', "ENVELOPE": 'ARMATURE_ENVELOPE'}[method]
+    _sync(armature_obj)
+    if not any(b.use_deform for b in armature_obj.data.bones):
+        reason = "has no deform bones (use_deform is off on all)" if armature_obj.data.bones else "has no bones yet"
+        return {"status": "error", "message": f"Armature '{armature_name}' {reason}, so it cannot move '{mesh_name}'."}
+    above = armature_obj
+    while above:
+        if above == mesh_obj:
+            return {"status": "error", "message": f"Armature '{armature_name}' is itself a child of '{mesh_name}'."}
+        above = above.parent
 
-    bpy.ops.object.select_all(action='DESELECT')
-    mesh_obj.select_set(True)
-    armature_obj.select_set(True)
-    bpy.context.view_layer.objects.active = armature_obj
+    bpy.context.view_layer.update()
+    place = mesh_obj.matrix_world.copy()
+    with _object_mode(mesh_obj, armature_obj):
+        bpy.ops.object.parent_set(type=parent_type)
+        bpy.context.view_layer.update()
+        # A mesh that had another parent would jump
+        if any(abs(a - b) > 1e-5 for ra, rb in zip(place, mesh_obj.matrix_world) for a, b in zip(ra, rb)):
+            mesh_obj.matrix_world = place
+    if mesh_obj.parent != armature_obj:
+        return {"status": "error", "message": f"Blender did not parent '{mesh_name}' to '{armature_name}'."}
 
-    bpy.ops.object.parent_set(type=parent_type)
+    warnings = []
+    if method != "EMPTY":
+        bones = {b.name for b in armature_obj.data.bones if b.use_deform}
+        groups = {g.index for g in mesh_obj.vertex_groups if g.name in bones}
+        vertices = mesh_obj.data.vertices
+        bare = sum(1 for v in vertices if not any(g.group in groups and g.weight > 0 for g in v.groups))
+        if bare:
+            why = ("The envelopes of the bones do not reach them." if method == "ENVELOPE"
+                   else "Blender's bone heat found no solution for them.")
+            warnings.append(f"{bare} of {len(vertices)} vertices got no weight and do not follow the bones. {why}")
+    others = [m.object.name for m in mesh_obj.modifiers if m.type == 'ARMATURE' and m.object and m.object != armature_obj]
+    if others:
+        warnings.append(f"'{mesh_name}' also has an Armature modifier for {', '.join(repr(o) for o in others)}: both move it.")
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "mesh": mesh_name,
         "armature": armature_name,
         "method": method,
-    }
+    }, warnings)
 
 
 # ------------------------------------------------------------
@@ -257,7 +425,9 @@ def _coerce_constraint_value(c, name, value, degrees):
         raise ValueError(f"{name}: setting {prop.fixed_type.identifier} pointers is not supported")
     if t == "BOOLEAN":
         if getattr(prop, "is_array", False) and prop.array_length > 0:
-            return [bool(v) for v in value]
+            if not isinstance(value, (list, tuple)) or len(value) != prop.array_length:
+                raise ValueError(f"{name}: expected {prop.array_length} true/false values")
+            return [checks.flag(name, v) for v in value]
         if isinstance(value, str):
             v = value.strip().lower()
             if v in _TRUE:
@@ -265,13 +435,15 @@ def _coerce_constraint_value(c, name, value, degrees):
             if v in _FALSE:
                 return False
             raise ValueError(f"{name}: expected true/false, got {value!r}")
-        return bool(value)
+        return checks.flag(name, value)
     if t == "INT":
         if getattr(prop, "is_array", False) and prop.array_length > 0:
-            return [int(float(v)) for v in value]
-        return int(float(value))
+            return [checks.number(name, float(v), integer=True) for v in value]
+        return checks.number(name, float(value), integer=True)
     if t == "FLOAT":
-        conv = (lambda x: math.radians(float(x))) if (degrees and prop.unit == "ROTATION") else float
+        def conv(x):
+            x = checks.number(name, float(x))
+            return math.radians(x) if degrees and prop.unit == "ROTATION" else x
         if getattr(prop, "is_array", False) and prop.array_length > 0:
             if not isinstance(value, (list, tuple)) or len(value) != prop.array_length:
                 raise ValueError(f"{name}: expected {prop.array_length} numbers")
@@ -296,7 +468,32 @@ def _coerce_constraint_value(c, name, value, degrees):
     raise ValueError(f"{name}: properties of type {t} are not supported")
 
 
-def _apply_constraint_props(c, props, degrees=False):
+def _check_subtargets(c, values):
+    """A bone or vertex group that does not exist would be accepted by Blender and do nothing."""
+    owner = c.id_data
+    bone = next((pb.name for pb in (owner.pose.bones if owner.pose else ())
+                 if any(x.as_pointer() == c.as_pointer() for x in pb.constraints)), None)
+    for pointer, sub in (("target", "subtarget"), ("pole_target", "pole_subtarget")):
+        name = values.get(sub)
+        if not name:
+            continue
+        target = values[pointer] if pointer in values else getattr(c, pointer, None)
+        if target is None:
+            continue    # the target may follow in a later call
+        if target.type == 'ARMATURE':
+            _sync(target)
+            names, what = target.data.bones, "bone"
+            if target == owner and name == bone:
+                raise ValueError(f"{sub}: bone '{name}' cannot be its own target (the constraint is on the bone itself)")
+        elif target.type in ('MESH', 'LATTICE'):
+            names, what = target.vertex_groups, "vertex group"
+        else:
+            raise ValueError(f"{sub}: '{target.name}' is a {target.type} and has no bones or vertex groups")
+        if name not in names:
+            raise ValueError(f"{sub}: {what} '{name}' not found in '{target.name}'")
+
+
+def _apply_constraint_props(c, props, degrees=False, warnings=None):
     """Validate every property first, then set them all. Returns the error list (empty on success)."""
     prepared, errors = [], []
     for raw_name, value in props.items():
@@ -305,8 +502,15 @@ def _apply_constraint_props(c, props, degrees=False):
             prepared.append((name, _coerce_constraint_value(c, name, value, degrees)))
         except (ValueError, TypeError) as e:
             errors.append(str(e))
+    if not errors:
+        try:
+            _check_subtargets(c, dict(prepared))
+        except ValueError as e:
+            errors.append(str(e))
     if errors:
         return errors
+    old = [(name, _rna_value(getattr(c, name)) if not isinstance(getattr(c, name), (bpy.types.ID, set)) else getattr(c, name))
+           for name, _value in prepared]
     # Targets first: subtarget/pole_subtarget need the target to be set.
     order = {"target": 0, "pole_target": 0}
     for name, value in sorted(prepared, key=lambda nv: order.get(nv[0], 1)):
@@ -314,7 +518,34 @@ def _apply_constraint_props(c, props, degrees=False):
             setattr(c, name, value)
         except (TypeError, ValueError, AttributeError) as e:
             errors.append(f"{name}: {e}")
+    if errors:
+        for name, value in sorted(old, key=lambda nv: order.get(nv[0], 1)):
+            setattr(c, name, value)
+    elif warnings is not None:
+        warnings += [checks.differs(name, sorted(value) if isinstance(value, set) else value, getattr(c, name)) for name, value in prepared]
     return errors
+
+
+def _idle_notes(c, props):
+    """Why a constraint does nothing, or ignores a value that was just given."""
+    notes = []
+    if hasattr(c, "targets") and not len(c.targets):
+        notes.append(f"'{c.name}' has no targets, so it does nothing. Its list of targets cannot be set with this tool.")
+    elif hasattr(c, "target") and c.target is None:
+        notes.append(f"'{c.name}' has no target, so it does nothing yet.")
+    elif hasattr(c, "is_valid") and not c.is_valid:
+        notes.append(f"Blender marks '{c.name}' as invalid, so it does nothing. Check target and subtarget.")
+    if c.type.startswith("LIMIT_"):
+        off = set()
+        for name in props:
+            m = re.fullmatch(r"(min|max)_([xyz])", name)
+            if m:
+                switch = next((n for n in (f"use_{name}", f"use_limit_{m.group(2)}") if hasattr(c, n)), None)
+                if switch and not getattr(c, switch):
+                    off.add(switch)
+        if off:
+            notes.append(f"These limits are not switched on and have no effect: set {', '.join(sorted(off))} to true.")
+    return notes
 
 
 def _rna_value(v):
@@ -356,10 +587,7 @@ def _get_pose_bone(armature_name, bone_name):
     armature_obj = bpy.data.objects.get(armature_name)
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return None, None, {"status": "error", "message": f"Armature '{armature_name}' not found"}
-    if armature_obj.mode == 'EDIT':
-        # Pose bones are rebuilt from edit bones when leaving Edit Mode.
-        bpy.context.view_layer.objects.active = armature_obj
-        bpy.ops.object.mode_set(mode='OBJECT')
+    _sync(armature_obj)
     pose_bone = armature_obj.pose.bones.get(bone_name) if armature_obj.pose else None
     if pose_bone is None:
         return armature_obj, None, {
@@ -419,8 +647,7 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
         target = None
         action = "created"
     elif if_exists == "replace":
-        pose_bone.constraints.remove(existing)
-        target = None
+        target = None       # the old one goes when the new one is complete
         action = "replaced"
     else:
         target = existing
@@ -436,7 +663,8 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
         if name:
             target.name = name
 
-    errors = _apply_constraint_props(target, props, degrees=bool(degrees))
+    warnings = []
+    errors = _apply_constraint_props(target, props, bool(degrees), warnings)
     if errors:
         settable = _settable(target)
         if created:
@@ -446,6 +674,14 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
             "message": ("No constraint added: " if created else "Constraint not changed: ") + "; ".join(errors),
             "settable_properties": settable,
         }
+
+    if action == "replaced":
+        pose_bone.constraints.remove(existing)
+        if "name" not in props:
+            target.name = name or re.sub(r"\.\d{3}$", "", target.name)
+    elif created and name and "name" not in props:
+        warnings.append(checks.differs("name", name, target.name))
+    warnings += _idle_notes(target, props)
 
     same_type = [c.name for c in pose_bone.constraints if c.type == ctype]
     result = {
@@ -460,7 +696,7 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
     if len(same_type) > 1:
         result["warning"] = (f"'{bone_name}' now has {len(same_type)} {ctype} constraints {same_type}; "
                              "remove extras with remove_bone_constraint")
-    return result
+    return checks.with_warnings(result, warnings)
 
 
 def set_bone_constraint_properties(armature_name, bone_name, constraint_name, properties, degrees=False):
@@ -469,6 +705,8 @@ def set_bone_constraint_properties(armature_name, bone_name, constraint_name, pr
         props = _parse_props(properties)
     except ValueError as e:
         return {"status": "error", "message": str(e)}
+    if not props:
+        return {"status": "error", "message": "properties is empty: nothing to set"}
     armature_obj, pose_bone, err = _get_pose_bone(armature_name, bone_name)
     if err:
         return err
@@ -476,26 +714,27 @@ def set_bone_constraint_properties(armature_name, bone_name, constraint_name, pr
     if c is None:
         return {"status": "error", "message": f"Constraint '{constraint_name}' not found on '{bone_name}'. "
                                               f"Constraints: {[x.name for x in pose_bone.constraints]}"}
-    errors = _apply_constraint_props(c, props, degrees=bool(degrees))
+    warnings = []
+    errors = _apply_constraint_props(c, props, bool(degrees), warnings)
     if errors:
         return {"status": "error", "message": "; ".join(errors), "settable_properties": _settable(c)}
-    return {"status": "success", "armature": armature_name, "bone_name": bone_name, "constraint": _constraint_info(c)}
+    warnings += _idle_notes(c, props)
+    return checks.with_warnings({"status": "success", "armature": armature_name, "bone_name": bone_name,
+                                 "constraint": _constraint_info(c)}, warnings)
 
 
 def remove_bone_constraint(armature_name, bone_name, constraint_name=None, constraint_type=None):
-    """Remove a bone constraint by name, or every constraint of a type."""
+    """Remove a bone constraint by name, or every constraint of a type. With both, both must match."""
     if not constraint_name and not constraint_type:
         return {"status": "error", "message": "Give constraint_name or constraint_type"}
     armature_obj, pose_bone, err = _get_pose_bone(armature_name, bone_name)
     if err:
         return err
-    if constraint_name:
-        doomed = [c for c in pose_bone.constraints if c.name == constraint_name]
-    else:
-        doomed = [c for c in pose_bone.constraints if c.type == str(constraint_type).upper()]
+    doomed = [c for c in pose_bone.constraints if constraint_name in (None, "", c.name)
+              and (not constraint_type or c.type == str(constraint_type).upper())]
     if not doomed:
         return {"status": "error", "message": f"No matching constraint on '{bone_name}'. "
-                                              f"Constraints: {[x.name for x in pose_bone.constraints]}"}
+                                              f"Constraints: {[f'{x.name} ({x.type})' for x in pose_bone.constraints]}"}
     names = [c.name for c in doomed]
     for c in doomed:
         pose_bone.constraints.remove(c)
@@ -514,6 +753,7 @@ def list_bone_constraints(armature_name, bone_name=None):
             return err
         bones = [pose_bone]
     else:
+        _sync(armature_obj)
         bones = [pb for pb in armature_obj.pose.bones if len(pb.constraints)]
     return {
         "status": "success",
@@ -528,18 +768,25 @@ def create_vertex_group(object_name, group_name, vertex_indices=None, weight=1.0
     if obj is None or obj.type != 'MESH':
         return {"status": "error", "message": f"Mesh object '{object_name}' not found"}
 
+    checks.text("group_name", group_name)
+    checks.number("weight", weight, low=0)
+    if obj.mode == 'EDIT':
+        return {"status": "error", "message": f"Mesh '{object_name}' is in Edit Mode. Switch to Object Mode first."}
+    count = len(obj.data.vertices)
+    vertices = sorted({checks.number("vertex_indices", i, low=0, high=count - 1, integer=True) for i in vertex_indices or ()})
+
     vgroup = obj.vertex_groups.new(name=group_name)
+    if vertices:
+        vgroup.add(vertices, weight, 'REPLACE')
+    actual = min(weight, 1.0)
 
-    if vertex_indices is not None and len(vertex_indices) > 0:
-        vgroup.add(vertex_indices, weight, 'REPLACE')
-
-    return {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "group_name": vgroup.name,
-        "vertex_count": len(vertex_indices) if vertex_indices else 0,
-        "weight": weight,
-    }
+        "vertex_count": len(vertices),
+        "weight": actual,
+    }, [checks.differs("group_name", group_name, vgroup.name), checks.differs("weight", weight, actual)])
 
 
 HANDLERS = {

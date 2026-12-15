@@ -9,6 +9,7 @@ def create_light(type="POINT", name=None, location=(0, 0, 0), rotation=(0, 0, 0)
                  energy=10.0, color=(1, 1, 1)):
     """Create a light of the given type and add it to the scene."""
     type = checks.choice("type", type, ("POINT", "SUN", "SPOT", "AREA"))
+    asked = name
     if name is None:
         name = f"{type.capitalize()}_Light"
     checks.text("name", name)
@@ -33,7 +34,7 @@ def create_light(type="POINT", name=None, location=(0, 0, 0), rotation=(0, 0, 0)
     light_obj.rotation_euler = rotation
 
     bpy.context.collection.objects.link(light_obj)
-    warnings += [checks.differs("name", name, light_obj.name), checks.seen_note(light_obj)]
+    warnings += [checks.differs("name", asked, light_obj.name) if asked else None, checks.seen_note(light_obj)]
 
     return checks.with_warnings({
         "status": "success",

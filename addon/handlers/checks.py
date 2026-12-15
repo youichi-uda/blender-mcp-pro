@@ -274,6 +274,7 @@ def shared_note(obj):
 
 def seen_note(obj):
     """A sentence when a new object is in a collection that the view layer leaves out, or None."""
+    bpy.context.view_layer.update()
     if obj.name in bpy.context.view_layer.objects:
         return None
     return (f"'{obj.name}' is in collection '{obj.users_collection[0].name}', which is excluded from the view layer, "
