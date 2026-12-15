@@ -514,6 +514,18 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
            for v in mesh_obj.data.vertices]
     mirror = Matrix.Scale(-1, 3, Vector((1, 0, 0)))
     mirrored = centre = alone = 0
+    pairs = {}      # vertex -> its twin, or None, where several vertices with different weights share a place
+
+    def spread(kd, found):
+        """All vertices connected to the found ones by steps of on_plane."""
+        found, queue = set(found), list(found)
+        while queue:
+            for _c, index, _d in kd.find_range(points[queue.pop()], on_plane):
+                if index not in found:
+                    found.add(index)
+                    queue.append(index)
+        return found
+
     changed = False
 
     for i, p in enumerate(points):
@@ -540,18 +552,19 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
                 alone += 1
                 continue
             # Several vertices in one place (split seams, overlapping parts): pair each with one, nearest first
-            same = [index for _c, index, _d in tree.find_range(points[twin], on_plane)]
-            if any(old[index] != old[twin] for index in same):
-                here = [index for _c, index, _d in others.find_range(p, on_plane)]
-                pairs, taken = {}, set()
+            if i not in pairs and any(old[index] != old[twin] for _c, index, _d in tree.find_range(points[twin], on_plane)):
+                here = spread(others, [i])
+                same = spread(tree, {tree.find(mirror @ points[a])[1] for a in here})
+                taken = set()
+                pairs.update(dict.fromkeys(here))
                 for _d, a, b in sorted(((mirror @ points[a] - points[b]).length, a, b) for a in here for b in same):
-                    if a not in pairs and b not in taken:
+                    if pairs[a] is None and b not in taken:
                         pairs[a] = b
                         taken.add(b)
-                if i not in pairs:
-                    alone += 1
-                    continue
-                twin = pairs[i]
+            twin = pairs.get(i, twin)
+            if twin is None:
+                alone += 1
+                continue
             new = {flip(name): weight for name, weight in old[twin].items()}
             mirrored += 1
         changed = changed or new.keys() != old[i].keys() or any(abs(new[n] - old[i][n]) > 1e-6 for n in new)
