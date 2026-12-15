@@ -148,8 +148,7 @@ def _modifier_option(format, objects, apply_modifiers):
         applied = True
         warnings.append(f"{format} export always applies modifiers; apply_modifiers=False has no effect.")
     if format == "FBX" and applied:
-        dropped = [o.name for o in objects if o.type == 'MESH' and export_utils.has_shape_keys(o)
-                   and export_utils.live_modifiers(o)]
+        dropped = [o.name for o in objects if export_utils.fbx_drops_shape_keys(o)]
         if dropped:
             warnings.append(f"Shape keys of {export_utils._names(dropped)} were not exported: FBX export drops them "
                             "from meshes with modifiers. Use apply_modifiers=False to keep them.")
@@ -201,7 +200,7 @@ def export_object(object_names, filepath, format=None, apply_modifiers=None):
 
     if missing:
         return {"status": "error", "message": f"Objects not found: {missing}"}
-    objects = [bpy.data.objects[name] for name in object_names]
+    objects = [bpy.data.objects[name] for name in dict.fromkeys(object_names)]
 
     major = _get_blender_major_version()
     options, old_options, reply = _modifier_option(format, objects, apply_modifiers)

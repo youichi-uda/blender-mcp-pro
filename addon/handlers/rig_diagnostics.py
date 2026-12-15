@@ -466,7 +466,8 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
 
     Only vertex groups named after bones of the rig are changed. Vertices on
     the plane get the average of both sides. Destination vertices without a
-    mirrored twin keep their weights.
+    mirrored twin keep their weights. Returns {"mesh", "skipped": reason} and
+    changes nothing when it is not clear which half to copy.
     """
     bones = armature_obj.data.bones
     groups = mesh_obj.vertex_groups
@@ -477,15 +478,28 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
                 return name[:-len(a)] + b
         return name
 
+    # Usually .L is on +X, but imported rigs can face the other way: look where the source bones are.
+    source = [b for b in bones if b.name.endswith(src_suffix)]
+    lean = sum(b.head_local.x + b.tail_local.x for b in source)
+    if abs(lean) <= 1e-6 * sum(b.length for b in source):
+        return {"mesh": mesh_obj.name, "skipped": f"the {src_suffix} bones are not on one side of the armature's X = 0"}
+    sign = 1 if lean > 0 else -1
+    to_rig = armature_obj.matrix_world.inverted() @ mesh_obj.matrix_world
+    points = [to_rig @ v.co for v in mesh_obj.data.vertices]
+    source_groups = {vg.index for vg in groups if vg.name in bones and vg.name.endswith(src_suffix)}
+    side = [0.0, 0.0]       # weight of the source bones on their own half, on the other half
+    for p, v in zip(points, mesh_obj.data.vertices):
+        side[p.x * sign < 0] += sum(g.weight for g in v.groups if g.group in source_groups)
+    if side[1] > side[0]:
+        return {"mesh": mesh_obj.name,
+                "skipped": f"most of its {src_suffix} weights are on the other half than the {src_suffix} bones"}
+
     created = []
     for name in [vg.name for vg in groups]:
         if name in bones and name.endswith(src_suffix) and flip(name) not in groups:
             created.append(groups.new(name=flip(name)).name)
 
-    to_rig = armature_obj.matrix_world.inverted() @ mesh_obj.matrix_world
-    sign = 1 if src_suffix == ".L" else -1      # .L is +X in Blender
-    points = [to_rig @ v.co for v in mesh_obj.data.vertices]
-    size = max((max(p[i] for p in points) - min(p[i] for p in points) for i in range(3)), default=0)
+    size = max(max(p[i] for p in points) - min(p[i] for p in points) for i in range(3))
     on_plane, reach = size * 1e-5, size * 1e-3
 
     tree = KDTree(len(points))
@@ -529,6 +543,8 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
             if name not in new:
                 groups[name].remove([i])
         for name, weight in new.items():
+            if name not in groups:      # .R weights on the .L half of a mesh without an .L group
+                created.append(groups.new(name=name).name)
             groups[name].add([i], weight, 'REPLACE')
 
     return {
@@ -612,9 +628,12 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
     meshes = _meshes_of(armature_obj)
     weights, warnings = [], []
     if mirror_weights and created:
-        weights = [_mirror_weights(m, armature_obj, src_suffix, dst_suffix) for m in meshes]
+        weights = [_mirror_weights(m, armature_obj, src_suffix, dst_suffix)
+                   for m in meshes if len(m.data.vertices)]
         for w in weights:
-            if w["vertices_without_twin"]:
+            if "skipped" in w:
+                warnings.append(f"Weights of mesh '{w['mesh']}' were not mirrored: {w['skipped']}. Its weights are unchanged.")
+            elif w["vertices_without_twin"]:
                 warnings.append(f"Mesh '{w['mesh']}' is not symmetrical: {w['vertices_without_twin']} vertex(es) on the "
                                 f"{dst_suffix} side have no mirrored twin and kept their old weights.")
 
@@ -642,7 +661,7 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
         "direction": direction,
         "bones_mirrored": len(created),
         "bones": created,
-        "weights_mirrored": bool(weights),
+        "weights_mirrored": any("skipped" not in w for w in weights),
         "meshes": weights,
         "warnings": warnings,
     }

@@ -496,13 +496,16 @@ def prepare_for_export(
             return {"status": "error", "message": f"{e} Nothing was changed.", "format": format, "errors": errors}
         for name in transforms.applied:
             actions_taken.append(f"Applied transforms on '{name}'")
+        if transforms.skipped:
+            actions_taken.append(f"Left the transforms of {export_utils._names(transforms.skipped)} as they are "
+                                 "(lights, cameras and volumes have no geometry to apply them to)")
         if transforms.unshared:
             actions_taken.append(
                 f"Gave {export_utils._names(transforms.unshared)} an own copy of the mesh "
                 "(it was shared with other objects). Use apply_transforms=False to keep shared meshes")
 
     # 2. Triangulate
-    added = []
+    added, reused = [], []
     try:
         for obj in targets:
             if not triangulate or obj.type != 'MESH':
@@ -514,9 +517,13 @@ def prepare_for_export(
                     warnings.append(f"'{obj.name}' has shape keys, so no triangulate modifier was added "
                                     "(FBX export would drop the shape keys). It keeps its quads/ngons")
                 continue
-            old = obj.modifiers.get("Export_Triangulate")
-            if old:     # from an earlier call: it must stay the last modifier
-                obj.modifiers.move(obj.modifiers.find(old.name), len(obj.modifiers) - 1)
+            old = next((m for m in obj.modifiers
+                        if m.type == 'TRIANGULATE' and m.name.startswith("Export_Triangulate")), None)
+            if old:     # from an earlier call: it must be on, and the last modifier
+                index = obj.modifiers.find(old.name)
+                reused.append((obj, old, index, old.show_viewport, old.show_render))
+                old.show_viewport = old.show_render = True
+                obj.modifiers.move(index, len(obj.modifiers) - 1)
                 continue
             mod = obj.modifiers.new("Export_Triangulate", 'TRIANGULATE')
             added.append((obj, mod))
@@ -527,6 +534,9 @@ def prepare_for_export(
         message = f"Could not triangulate '{obj.name}': {e}. Nothing was changed."
         for other, mod in added:
             other.modifiers.remove(mod)
+        for other, mod, index, viewport, render in reused:
+            mod.show_viewport, mod.show_render = viewport, render
+            other.modifiers.move(other.modifiers.find(mod.name), index)
         if transforms:
             transforms.rollback()
         return {"status": "error", "message": message, "format": format, "errors": errors}
@@ -569,7 +579,8 @@ def _export_warnings(targets, format):
             warnings.append(f"'{obj.name}' has no UV map — textures will not display correctly")
 
         # Unapplied modifiers
-        unapplied = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.name != "Export_Triangulate"]
+        unapplied = [m.name for m in obj.modifiers if m.type != 'ARMATURE'
+                     and not (m.type == 'TRIANGULATE' and m.name.startswith("Export_Triangulate"))]
         if unapplied:
             message = f"'{obj.name}' has unapplied modifiers: {', '.join(unapplied)}. "
             if gltf and export_utils.has_shape_keys(obj):
@@ -589,9 +600,10 @@ def _export_warnings(targets, format):
             warnings.append(f"'{obj.name}' has negative scale — normals may be flipped")
 
         # Flipped normals, measured on the mesh as it will be exported
+        base_only = gltf and export_utils.has_shape_keys(obj)   # glTF leaves its modifiers out
         evaluated = obj.evaluated_get(depsgraph)
         try:
-            inward, faces, mixed = export_utils.flipped_normals(evaluated.to_mesh())
+            inward, faces, mixed = export_utils.flipped_normals(mesh if base_only else evaluated.to_mesh())
         except Exception as e:
             warnings.append(f"'{obj.name}': the normals could not be checked ({e})")
             inward = mixed = 0

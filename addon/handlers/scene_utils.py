@@ -138,12 +138,13 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
 
     If object_names is None, applies to all mesh objects of the current view layer.
     Objects that share a mesh get their own copy of it first. All or nothing:
-    on an error the scene is put back.
+    on an error the scene is put back. Lights, cameras and other objects without
+    geometry are left as they are and listed in "skipped".
     """
     if object_names:
         targets = []
         errors = []
-        for name in object_names:
+        for name in dict.fromkeys(object_names):
             obj = bpy.data.objects.get(name)
             if obj is None:
                 errors.append(f"Object '{name}' not found")
@@ -162,8 +163,9 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
 
     return {
         "status": "success",
-        "applied_count": len(targets),
-        "objects": [obj.name for obj in targets],
+        "applied_count": len(targets) - len(result.skipped),
+        "objects": [obj.name for obj in targets if obj.name not in result.skipped],
+        "skipped": result.skipped,
         "made_single_user": sorted(result.unshared),
         "transforms": {"location": location, "rotation": rotation, "scale": scale},
         "errors": errors,

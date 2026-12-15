@@ -21,7 +21,11 @@ _TRANSFORM_PROPS = (
     "location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale",
     "delta_location", "delta_rotation_euler", "delta_rotation_quaternion", "delta_scale",
     "matrix_parent_inverse",
+    "empty_display_size", "empty_image_offset",     # applying a scale changes the size of an empty
 )
+
+# Blender has nothing to apply a transform to on these
+_NO_TRANSFORM_DATA = {'LIGHT', 'CAMERA', 'SPEAKER', 'LIGHT_PROBE', 'VOLUME'}
 
 
 def _real_users(data):
@@ -29,17 +33,38 @@ def _real_users(data):
 
 
 def _has_transform(obj, location, rotation, scale):
-    if location and any(obj.location):
+    if location and (any(obj.location) or any(obj.delta_location)):
         return True
-    if scale and any(s != 1 for s in obj.scale):
+    if scale and any(s != 1 for s in (*obj.scale, *obj.delta_scale)):
         return True
     if rotation:
         if obj.rotation_mode == 'QUATERNION':
-            return tuple(obj.rotation_quaternion) != (1, 0, 0, 0)
+            none = (1, 0, 0, 0)
+            return tuple(obj.rotation_quaternion) != none or tuple(obj.delta_rotation_quaternion) != none
         if obj.rotation_mode == 'AXIS_ANGLE':
             return obj.rotation_axis_angle[0] != 0
-        return any(obj.rotation_euler)
+        return any(obj.rotation_euler) or any(obj.delta_rotation_euler)
     return False
+
+
+def _parents(obj):
+    found = []
+    while obj.parent:
+        obj = obj.parent
+        found.append(obj)
+    return found
+
+
+def _remap_shape_key_drivers(old, new):
+    """Point driver variables from one Key data-block to another (ID.user_remap does not reach them)."""
+    for user in bpy.data.user_map(subset=[old]).get(old, ()):
+        for owner in (user, getattr(user, "node_tree", None)):
+            animation = getattr(owner, "animation_data", None)
+            for curve in animation.drivers if animation else ():
+                for variable in curve.driver.variables:
+                    for target in variable.targets:
+                        if target.id == old:
+                            target.id = new
 
 
 class TransformError(RuntimeError):
@@ -52,7 +77,7 @@ class AppliedTransforms:
     def __init__(self):
         self.applied = []       # object names
         self.unshared = {}      # object name -> name of the data it shared before
-        self.skipped = []       # object names Blender had nothing to apply to
+        self.skipped = []       # names of lights, cameras, ...: nothing to apply their transform to
         self._transforms = []   # (object, {prop: value})
         self._data = []         # (object, holder of the original data, backup or None)
 
@@ -61,7 +86,7 @@ class AppliedTransforms:
             values = {}
             for prop in _TRANSFORM_PROPS:
                 value = getattr(o, prop)
-                values[prop] = value.copy() if hasattr(value, "copy") else tuple(value)
+                values[prop] = value if isinstance(value, float) else value.copy() if hasattr(value, "copy") else tuple(value)
             self._transforms.append((o, values))
         if obj.data is None:
             return
@@ -89,6 +114,8 @@ class AppliedTransforms:
                 obj.data = holder[0]
             else:
                 name = changed.name
+                if getattr(changed, "shape_keys", None):
+                    _remap_shape_key_drivers(changed.shape_keys, backup.shape_keys)
                 changed.user_remap(backup)
                 backup.use_fake_user = changed.use_fake_user
                 holder[0] = backup
@@ -106,13 +133,21 @@ class AppliedTransforms:
 def apply_transforms(objects, location=True, rotation=True, scale=True):
     """Apply transforms to every object, or to none of them.
 
+    Parents go first, because applying a parent moves its transform to the children.
     Objects that share their mesh get their own copy first. Selection, active
     object and visibility are not touched. Returns AppliedTransforms: call
     commit() to finish or rollback() to undo. On an error everything is rolled
     back and TransformError is raised.
     """
-    objects = list(dict.fromkeys(objects))
-    todo = [o for o in objects if _has_transform(o, location, rotation, scale)]
+    parents = {o: _parents(o) for o in objects}
+    objects = sorted(parents, key=lambda o: len(parents[o]))
+    todo, skipped = {}, []
+    for obj in objects:
+        if _has_transform(obj, location, rotation, scale) or any(p in todo for p in parents[obj]):
+            if obj.type in _NO_TRANSFORM_DATA:
+                skipped.append(obj.name)
+            else:
+                todo[obj] = True
 
     for obj in todo:
         if obj.mode != 'OBJECT':
@@ -121,19 +156,24 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             raise TransformError(f"'{obj.name}' is linked from another .blend file. Make it local first.")
 
     state = AppliedTransforms()
+    state.skipped = skipped
     holders = {}
     try:
         for obj in todo:    # first all copies: each one makes Blender rebuild its dependency graph
             state._save(obj, holders)
         bpy.context.view_layer.update()
         for obj in todo:
+            if not _has_transform(obj, location, rotation, scale):
+                continue
             with bpy.context.temp_override(object=obj, active_object=obj,
                                            selected_objects=[obj], selected_editable_objects=[obj]):
                 result = bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
-            (state.applied if 'FINISHED' in result else state.skipped).append(obj.name)
+            if 'FINISHED' not in result:
+                raise RuntimeError("Blender cancelled the operation")
+            state.applied.append(obj.name)
     except Exception as e:
         state.rollback()
-        raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip()}") from e
+        raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip().rstrip('.')}.") from e
     return state
 
 
@@ -151,96 +191,207 @@ def live_modifiers(obj):
     return [m for m in getattr(obj, "modifiers", []) if m.type != 'ARMATURE' and m.show_viewport]
 
 
+def fbx_drops_shape_keys(obj):
+    """True if the FBX exporter applies modifiers to this mesh, which costs its shape keys."""
+    return obj.type == 'MESH' and has_shape_keys(obj) and any(
+        m.type != 'ARMATURE' and (m.show_viewport or m.show_render) for m in obj.modifiers)
+
+
 def _names(items):
     items = list(items)
     return ", ".join(f"'{i}'" for i in items[:10]) + (f" and {len(items) - 10} more" if len(items) > 10 else "")
 
 
+def _gltf_scope(objects, use_selection):
+    """The objects plus everything else Blender's glTF exporter writes with them.
+
+    It also writes the contents of collection instances and all other scenes
+    (with use_selection: what is selected there).
+    """
+    scope = dict.fromkeys(objects)
+    for scene in bpy.data.scenes:
+        if scene != bpy.context.scene:
+            scope.update(dict.fromkeys(
+                o for o in scene.objects
+                if not use_selection or any(o.select_get(view_layer=layer) for layer in scene.view_layers)))
+    queue, collections = list(scope), set()
+    while queue:
+        obj = queue.pop()
+        collection = obj.instance_collection if obj.instance_type == 'COLLECTION' else None
+        if collection is None or collection in collections:
+            continue
+        collections.add(collection)
+        for member in collection.all_objects:
+            for o in (member, *member.children_recursive):
+                if o not in scope:
+                    scope[o] = None
+                    queue.append(o)
+    return list(scope)
+
+
 def modifier_plan(objects, apply_modifiers=None):
     """Decide how a glTF export handles modifiers.
 
-    Blender's exporter has one switch for the whole file, and with it on every
-    mesh that has any modifier (an Armature counts) loses its shape keys.
+    Blender's exporter has one switch for the whole file. With it on, a mesh
+    that has any modifier (an Armature counts) loses its shape keys, and
+    materials linked to the object instead of the mesh are replaced by those of
+    the mesh. Where that matters the switch stays off and the modifier results
+    are written one object at a time (evaluated_meshes).
     Returns (export_apply, objects to bake one by one, warnings).
     """
-    objects = list(objects)
-    keyed = [o for o in objects if o.type == 'MESH' and has_shape_keys(o) and len(o.modifiers)]
+    objects = list(dict.fromkeys(objects))
     if apply_modifiers is False:
         return False, [], []
-    if apply_modifiers:
-        return True, [], [
-            f"Shape keys of {_names(o.name for o in keyed)} were not exported, because apply_modifiers=True. "
-            "Leave apply_modifiers out to keep them."] if keyed else []
-    if not keyed:
-        return True, [], []
+    keyed = {o for o in objects if o.type == 'MESH' and has_shape_keys(o) and len(o.modifiers)}
+    modified = [o for o in objects if live_modifiers(o)]
+    own_material = [o.name for o in modified if o.type == 'MESH' and any(s.link == 'OBJECT' for s in o.material_slots)]
+    keep_keys = bool(keyed) and not apply_modifiers
+    warnings = [
+        f"Shape keys of {_names(o.name for o in objects if o in keyed)} were not exported, because apply_modifiers=True. "
+        "Leave apply_modifiers out to keep them."] if keyed and apply_modifiers else []
+    if not keep_keys and not own_material:
+        return True, [], warnings
 
     bake, left_out = [], []
     for obj in objects:
-        live = [m.name for m in live_modifiers(obj) if m.type != 'TRIANGULATE']
-        if not live:
-            continue
-        if obj.type == 'MESH' and obj not in keyed and not obj.library:
-            bake.append(obj)
-        else:
-            left_out.append(f"'{obj.name}' ({', '.join(live)})")
-    warnings = [
-        f"Modifiers not applied on {', '.join(left_out)}: glTF export cannot apply them without losing shape keys. "
-        "Apply them in Blender first (apply_modifier), or pass apply_modifiers=True to export without shape keys."] if left_out else []
+        if obj in keyed and keep_keys:
+            names = [m.name for m in live_modifiers(obj) if m.type != 'TRIANGULATE']   # glTF is triangles anyway
+            if names:
+                left_out.append(f"'{obj.name}' ({', '.join(names)})")
+        elif obj.type == 'MESH' and not obj.library and not obj.override_library:
+            if obj in keyed or live_modifiers(obj):
+                bake.append(obj)
+        elif live_modifiers(obj):
+            left_out.append(f"'{obj.name}' ({', '.join(m.name for m in live_modifiers(obj))})")
+    if left_out and not keep_keys:      # modifiers matter more than a material override
+        return True, [], warnings + [
+            f"Materials linked to the object on {_names(own_material)} were replaced by those of the mesh, because "
+            "glTF export cannot keep them together with the modifiers of linked or non-mesh objects in the same file."]
+    if left_out:
+        warnings.append(
+            f"Modifiers not applied on {', '.join(left_out)}: glTF export cannot apply them without losing shape keys. "
+            "Apply them in Blender first (apply_modifier), or pass apply_modifiers=True to export without shape keys.")
     return False, bake, warnings
+
+
+def _evaluate(objects, use):
+    """Call use(object, evaluated object, depsgraph) in the first view layer that evaluates it.
+
+    Returns the objects no view layer evaluates: hidden with the monitor icon,
+    or only in excluded collections.
+    """
+    current, pending = bpy.context.scene, list(objects)
+    places = [(current, bpy.context.view_layer)]
+    places += [(s, layer) for s in bpy.data.scenes if s != current for layer in s.view_layers]
+    for scene, layer in places:
+        if not pending:
+            break
+        left = []
+        with bpy.context.temp_override(scene=scene, view_layer=layer):
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            for obj in pending:
+                evaluated = obj.evaluated_get(depsgraph)
+                if evaluated.is_evaluated:
+                    use(obj, evaluated, depsgraph)
+                else:
+                    left.append(obj)
+        pending = left
+    return pending
+
+
+def _bake_meshes(objects):
+    """{object: new mesh with its modifiers applied}, as the glTF exporter would evaluate them.
+
+    That is at frame 0, without Armature modifiers (the skin carries the pose).
+    Objects no view layer evaluates are not in the result.
+    """
+    current = bpy.context.scene
+    frame, subframe = current.frame_current, current.frame_subframe
+    armatures = [(m, m.show_viewport) for o in objects for m in o.modifiers if m.type == 'ARMATURE']
+    baked = {}
+
+    def bake(obj, evaluated, depsgraph):
+        baked[obj] = bpy.data.meshes.new_from_object(evaluated, preserve_all_data_layers=True, depsgraph=depsgraph)
+
+    try:
+        for mod, _shown in armatures:
+            mod.show_viewport = False
+        if frame or subframe:
+            current.frame_set(0)
+        _evaluate(objects, bake)
+    except Exception:
+        bpy.data.batch_remove(list(baked.values()))
+        raise
+    finally:
+        for mod, shown in armatures:
+            mod.show_viewport = shown
+        if frame or subframe:
+            current.frame_set(frame, subframe=subframe)
+    return baked
 
 
 @contextlib.contextmanager
 def evaluated_meshes(objects):
     """Give the objects their modifier results as mesh data while the block runs."""
-    objects = list(objects)
+    objects = list(dict.fromkeys(objects))      # swapping an object twice would lose its own mesh
     if not objects:
         yield
         return
     if bpy.context.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
-    meshes, swapped = [], []
-    armatures = [(m, m.show_viewport) for o in objects for m in o.modifiers if m.type == 'ARMATURE']
-    names = [o.data.name for o in objects]
+    baked = _bake_meshes(objects)
+    names = {o: o.data.name for o in baked}
+    swapped, hidden = [], []
     try:
-        try:
-            for mod, _shown in armatures:    # rest shape: the skin carries the pose
+        for obj, mesh in baked.items():
+            swapped.append((obj, obj.data, [(s.link, s.material) for s in obj.material_slots],
+                            obj.active_shape_key_index))
+            for mod in live_modifiers(obj):     # or Blender would apply them a second time
+                hidden.append(mod)
                 mod.show_viewport = False
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-            for obj in objects:
-                meshes.append(bpy.data.meshes.new_from_object(
-                    obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph))
-        finally:
-            for mod, shown in armatures:
-                mod.show_viewport = shown
-        for obj, mesh in zip(objects, meshes):
-            swapped.append((obj, obj.data, [(s.link, s.material) for s in obj.material_slots]))
             obj.data = mesh
         # The file should carry the original mesh names
-        for (_obj, original, _slots), mesh, name in zip(swapped, meshes, names):
-            if original.name == name and not original.library:
-                original.name = name + "_original"
-            mesh.name = name
+        for obj, original, _slots, _key in swapped:
+            if original.name == names[obj] and not original.library:
+                original.name = names[obj] + "_original"
+            obj.data.name = names[obj]
         yield
     finally:
-        for obj, original, slots in swapped:
+        for obj, original, slots, key in swapped:
             obj.data = original
             for slot, (link, material) in zip(obj.material_slots, slots):
                 slot.link = link
                 slot.material = material
-        if meshes:
-            bpy.data.batch_remove(meshes)
-        for (_obj, original, _slots), name in zip(swapped, names):
+            obj.active_shape_key_index = key
+        for mod in hidden:
+            mod.show_viewport = True
+        if baked:
+            bpy.data.batch_remove(list(baked.values()))
+        for obj, original, _slots, _key in swapped:
             if not original.library:
-                original.name = name
+                original.name = names[obj]
         bpy.context.view_layer.update()
 
 
 def export_gltf(objects, apply_modifiers=None, **kwargs):
     """bpy.ops.export_scene.gltf with modifiers handled by modifier_plan(). Returns the reply fields."""
-    export_apply, bake, warnings = modifier_plan(objects, apply_modifiers)
+    bpy.context.view_layer.update()
+    scope = _gltf_scope(objects, kwargs.get("use_selection", False))
+    export_apply, bake, warnings = modifier_plan(scope, apply_modifiers)
     with evaluated_meshes(bake):
         bpy.ops.export_scene.gltf(export_apply=export_apply, **kwargs)
-    return {"modifiers_applied": export_apply or (bool(bake) and "partly"), "warnings": warnings}
+    if apply_modifiers is False:
+        return {"modifiers_applied": False, "warnings": warnings}
+
+    modified = [o for o in scope if live_modifiers(o)]
+    written = modified if export_apply else [o for o in modified if o in set(bake)]
+    hidden = _evaluate(written, lambda *_: None)
+    if hidden:
+        warnings.append(f"Modifiers not applied on {_names(o.name for o in hidden)}: Blender does not evaluate objects that "
+                        "are disabled in the viewport or in an excluded collection. Show them, then export again.")
+    done = len(written) - len(hidden)
+    applied = True if done == len(modified) else (done > 0 and "partly")
+    return {"modifiers_applied": applied, "warnings": warnings}
 
 
 # ============================================================
@@ -391,33 +542,40 @@ def lost_actions(objects, fmt):
             while o:
                 related[o.name] = o
                 o = o.parent
-    animated = []
-    for obj in related.values():
-        animated.append(obj.animation_data)
-        animated.append(getattr(getattr(obj.data, "shape_keys", None), "animation_data", None))
-    animated = [ad for ad in animated if ad]
+    on_objects = [o.animation_data for o in related.values() if o.animation_data]
+    on_keys = [getattr(getattr(o.data, "shape_keys", None), "animation_data", None) for o in related.values()]
+    on_keys = [ad for ad in on_keys if ad]
+    animated = on_objects + on_keys
 
     if fmt in ("OBJ", "STL", "PLY", "USD"):
         names = {ad.action.name for ad in animated if ad.action}
         names |= {s.action.name for ad in animated for t in ad.nla_tracks for s in t.strips if s.action}
         return [(n, f"a {fmt} export writes no animation") for n in sorted(names)]
-    if fmt == "FBX" and any(o.animation_data for o in related.values()):
+    if fmt == "FBX" and on_objects:
         return []       # the FBX exporter writes every action that fits an animated object
     if fmt not in ("FBX", "GLTF", "GLB"):
         return []
 
-    kept, crowded = set(), {}
-    for ad in animated:
+    kept, known = set(), {}     # known: action name -> why it is left out
+    if fmt == "FBX":            # it looks for actions on objects only
+        for ad in on_keys:
+            for action in [ad.action] + [s.action for t in ad.nla_tracks for s in t.strips]:
+                if action:
+                    known[action.name] = "FBX export writes shape key animation only when the object itself is animated too"
+    for ad in animated if fmt != "FBX" else ():
         if ad.action and getattr(ad, "action_slot", True):
             kept.add(ad.action.name)
         for track in ad.nla_tracks:
             strips = [s for s in track.strips if s.action and not s.mute]
             for strip in strips:
-                if len(strips) == 1:
+                if not getattr(strip, "action_slot", True):
+                    known[strip.action.name] = f"its strip in NLA track '{track.name}' has no action slot"
+                elif len(strips) == 1:
                     kept.add(strip.action.name)
                 else:
-                    crowded[strip.action.name] = track.name
-    rigs = [o for o in related.values() if o.type == 'ARMATURE']
+                    known[strip.action.name] = (f"NLA track '{track.name}' holds several strips, "
+                                                "and glTF export only writes tracks with one strip")
+    rigs = [o for o in related.values() if o.type == 'ARMATURE'] if fmt != "FBX" else []
     if len(rigs) == 1 and rigs[0].animation_data:     # exporter option "Export all Armature Actions"
         kept |= {a.name for a in bpy.data.actions
                  if any(fc.data_path.startswith("pose.bones[") for fc in _get_fcurves(a))}
@@ -426,9 +584,8 @@ def lost_actions(objects, fmt):
     users = bpy.data.user_map(subset=actions) if actions else {}
     lost = []
     for action in actions:
-        if action.name in crowded:
-            lost.append((action.name, f"NLA track '{crowded[action.name]}' holds several strips, "
-                                      "and glTF export only writes tracks with one strip"))
+        if action.name in known:
+            lost.append((action.name, known[action.name]))
             continue
         made_for = _made_for(action)
         if any(ad.action == action for ad in animated):
