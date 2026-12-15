@@ -601,8 +601,12 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
         warnings.append(f"Action '{action.name}' has no keyframes.")
     if track.mute or not ad.use_nla:
         warnings.append(f"{'Track ' + repr(track.name) if track.mute else 'The NLA of this object'} is muted, so the strip has no effect.")
-    if ad.action and ad.action_blend_type == "REPLACE" and ad.action_extrapolation == "HOLD" and checks.same(ad.action_influence, 1.0):
-        over = {(fc.data_path, fc.array_index) for fc in _own_curves(obj) if not fc.mute and not fc.is_empty}
+    if ad.action and ad.action_blend_type == "REPLACE" and checks.same(ad.action_influence, 1.0):
+        active = [fc for fc in _own_curves(obj) if not fc.is_empty]
+        first = ad.action.frame_range[0] if ad.action.use_frame_range else min((fc.range()[0] for fc in active), default=0)
+        over = set()
+        if ad.action_extrapolation == "HOLD" or ad.action_extrapolation == "HOLD_FORWARD" and strip.frame_start >= first:
+            over = {(fc.data_path, fc.array_index) for fc in active if not fc.mute and not getattr(fc.group, "mute", False)}
         hidden = [fc for fc in curves if (fc.data_path, fc.array_index) in over]
         if hidden:
             part = "" if len(hidden) == len(curves) else " on " + ", ".join(dict.fromkeys(fc.data_path for fc in hidden))

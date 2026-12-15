@@ -347,16 +347,19 @@ def fix_bone_names(armature_name, convention="BLENDER"):
                         new_name = base + suffix
 
                     if new_name != name:
+                        wanted, number = new_name, 1
+                        while new_name in edit_bones:       # Blender's own way to a free name
+                            new_name, number = f"{wanted}.{number:03d}", number + 1
                         taken = [o.name for o, before in zip(meshes, groups_before) if name in before and new_name in before]
-                        if taken and new_name not in edit_bones:
+                        if taken:
                             warnings.append(f"'{name}' was not renamed: {', '.join(repr(o) for o in taken)} has vertex groups for "
                                             f"both '{name}' and '{new_name}', and the bone would move the wrong one. Rename or "
                                             "delete one of them first.")
                             break
                         ebone.name = new_name
-                        renames[name] = ebone.name      # ".001" when the name was taken
-                        if ebone.name != new_name:
-                            warnings.append(f"'{name}' became '{ebone.name}' because another bone has the name '{new_name}'.")
+                        renames[name] = ebone.name
+                        if ebone.name != wanted:
+                            warnings.append(f"'{name}' became '{ebone.name}' because another bone has the name '{wanted}'.")
                     break
             else:
                 if _SIDE.search(name):
@@ -651,6 +654,10 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
     # A bone connected to an overwritten one, and not mirrored itself, gets a new head
     bones = _bones(armature_obj)
     mirrored = {flip(b.name): b for b in bones if b.name.endswith(src_suffix)}
+    flat = [b.name for b in mirrored.values() if b.length <= 1e-6]
+    if flat:
+        return {"status": "error", "message": f"Bones without length cannot be mirrored: {', '.join(flat)}. Give them a length or "
+                                              "delete them first. Nothing was changed."}
     for name, src in mirrored.items():
         tail = _ends(src)[1]
         tail = Vector((-tail.x, tail.y, tail.z))
@@ -699,7 +706,7 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
         warnings.append(f"No bone name ends in {src_suffix}, so nothing was mirrored. fix_bone_names changes names like "
                         "Arm_L or l_Arm to Arm.L.")
     pose = armature_obj.pose.bones
-    constrained = [pb.name for pb in pose if pb.name.endswith(src_suffix) and len(pb.constraints)
+    constrained = [pb.name for pb in pose if flip(pb.name) in created and pb.name.endswith(src_suffix) and len(pb.constraints)
                    and not (flip(pb.name) in pose and len(pose[flip(pb.name)].constraints))]
     if constrained:
         warnings.append(f"The constraints of {', '.join(constrained)} were not mirrored (constraints never are).")

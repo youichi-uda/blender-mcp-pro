@@ -257,6 +257,8 @@ def set_bone_property(armature_name, bone_name, property, value):
     if partner and partner != data_bone:
         head, tail = (mathutils.Vector((-x, y, z)) for x, y, z in (value if property == "head" else old_head,
                                                                   value if property == "tail" else old_tail))
+        if partner.length > 1e-6:
+            ends.append((partner.name, head, tail))     # the other bone can have no length in Edit Mode
         ends += [(c.name, tail, _ends(c)[1]) for c in partner.children if c.use_connect]
         if partner.use_connect and partner.parent:
             ends.append((partner.parent.name, head, _ends(partner.parent)[0]))
@@ -377,7 +379,8 @@ def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
     parent_type = {"AUTOMATIC": 'ARMATURE_AUTO', "EMPTY": 'ARMATURE_NAME', "ENVELOPE": 'ARMATURE_ENVELOPE'}[method]
     warnings = []
     bones = _bones(armature_obj)
-    flat = _flat(armature_obj)
+    if _flat(armature_obj):
+        return {"status": "error", "message": f"{_flat_note(armature_obj)} Parenting has to end Edit Mode, so nothing was changed."}
     if not any(b.use_deform for b in bones):
         reason = (f"Armature '{armature_name}' " + ("has no deform bones (use_deform is off on all)" if len(bones) else "has no bones yet")
                   + f", so it cannot move '{mesh_name}'")
@@ -401,9 +404,6 @@ def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
     if mesh_obj.parent != armature_obj:
         return {"status": "error", "message": f"Blender did not parent '{mesh_name}' to '{armature_name}'."}
 
-    lost = [name for name in flat if name not in armature_obj.data.bones]
-    if lost:
-        warnings.append(f"Leaving Edit Mode deleted bones without length: {', '.join(lost)}.")
     if method != "EMPTY":
         bones = {b.name for b in armature_obj.data.bones if b.use_deform}
         groups = {g.index for g in mesh_obj.vertex_groups if g.name in bones}
@@ -485,6 +485,8 @@ def _coerce_constraint_value(c, name, value, degrees):
             obj = bpy.data.objects.get(str(value))
             if obj is None:
                 raise ValueError(f"{name}: object '{value}' not found")
+            if c.type == "SHRINKWRAP" and obj.type != 'MESH':
+                raise ValueError(f"{name}: '{value}' is a {obj.type}, a SHRINKWRAP constraint needs a MESH")
             return obj
         raise ValueError(f"{name}: setting {prop.fixed_type.identifier} pointers is not supported")
     if t == "BOOLEAN":
@@ -559,8 +561,8 @@ def _check_subtargets(c, values, warnings):
         else:
             raise ValueError(f"{sub}: '{target.name}' is a {target.type} and has no bones or vertex groups")
         if name not in names and kept:
-            warnings.append(f"{sub} is still {what} '{name}', which '{target.name}' does not have, so the constraint does not work. "
-                            f"Set {sub} too.")
+            warnings.append(f"{sub} is still {what} '{name}', which '{target.name}' does not have, so the constraint uses the "
+                            f"whole object '{target.name}'. Set {sub} too.")
         elif name not in names:
             raise ValueError(f"{sub}: {what} '{name}' not found in '{target.name}'")
 
@@ -659,14 +661,14 @@ def _get_pose_bone(armature_name, bone_name):
     armature_obj = bpy.data.objects.get(armature_name)
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return None, None, {"status": "error", "message": f"Armature '{armature_name}' not found"}
-    _sync(armature_obj)
+    bones = _bones(armature_obj)        # a bone deleted in Edit Mode can still be in the pose
     pose_bone = armature_obj.pose.bones.get(bone_name) if armature_obj.pose else None
-    if pose_bone is None:
+    if pose_bone is None or bone_name not in bones:
         return armature_obj, None, {
             "status": "error",
             "message": f"Bone '{bone_name}' not found in armature '{armature_name}'. "
-                       f"Bones: {[b.name for b in armature_obj.data.bones]}"
-                       + (f". These are from before Edit Mode: {_flat_note(armature_obj)}" if _flat(armature_obj) else ""),
+                       f"Bones: {[b.name for b in armature_obj.data.bones if b.name in bones]}"
+                       + (f". Bones made in Edit Mode are missing here: {_flat_note(armature_obj)}" if _flat(armature_obj) else ""),
         }
     return armature_obj, pose_bone, None
 
@@ -714,6 +716,10 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
 
     if existing is not None and if_exists == "error":
         return {"status": "error", "message": f"Bone '{bone_name}' already has {ctype} constraint '{existing.name}'"}
+
+    if existing is not None and if_exists == "replace" and len(getattr(existing, "targets", ())):
+        return {"status": "error", "message": f"'{existing.name}' of '{bone_name}' has a list of targets, which cannot be set with this "
+                                              "tool and would be lost. Use if_exists=\"update\", or remove_bone_constraint first."}
 
     action = "updated"
     if existing is None or if_exists == "add":
@@ -833,8 +839,8 @@ def list_bone_constraints(armature_name, bone_name=None):
             return err
         bones = [pose_bone]
     else:
-        _sync(armature_obj)
-        bones = [pb for pb in armature_obj.pose.bones if len(pb.constraints)]
+        present = _bones(armature_obj)
+        bones = [pb for pb in armature_obj.pose.bones if len(pb.constraints) and pb.name in present]
     return {
         "status": "success",
         "armature": armature_name,
