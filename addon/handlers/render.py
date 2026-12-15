@@ -213,6 +213,17 @@ def _written(scene, path, render):
     return written[0]
 
 
+def _picture_path(name, value):
+    """Full path for a picture. Refuses to write it over a file of another kind, e.g. a .blend file."""
+    path = os.path.abspath(bpy.path.abspath(checks.text(name, value)))
+    ext = os.path.splitext(path)[1].lower()
+    if os.path.isdir(path):
+        raise ValueError(f"{name} {path} is a folder. Add a file name.")
+    if os.path.isfile(path) and ext and ext not in _FORMAT_OF:
+        raise ValueError(f"{path} exists and '{ext}' is no picture format these tools write. Choose another name.")
+    return path
+
+
 def get_viewport_screenshot(filepath=None):
     """Capture a screenshot of the active 3D viewport.
 
@@ -238,7 +249,7 @@ def get_viewport_screenshot(filepath=None):
         filepath = os.path.join(tmp_dir, "bmpro_screenshot.png")
 
     # Normalise to absolute path (resolves Blender '//' prefix too)
-    filepath = os.path.abspath(bpy.path.abspath(checks.text("filepath", filepath)))
+    filepath = _picture_path("filepath", filepath)
 
     # Ensure the directory exists
     dirpath = os.path.dirname(filepath)
@@ -323,9 +334,7 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
     """
 
     scene = bpy.context.scene
-    path = os.path.abspath(bpy.path.abspath(checks.text("output_path", output_path)))
-    if os.path.isdir(path):
-        raise ValueError(f"output_path {path} is a folder. Add a file name.")
+    path = _picture_path("output_path", output_path)
     frame = Frame(resolution_x, resolution_y, samples, engine)
 
     ext = os.path.splitext(path)[1].lower()
