@@ -2,6 +2,9 @@
 
 import bpy
 
+from . import checks
+from .objects import dimensions_of, rotation_of
+
 
 def get_scene_info():
     """Return comprehensive information about the current Blender scene.
@@ -24,6 +27,9 @@ def get_scene_info():
         "current": scene.frame_current,
         "fps": scene.render.fps,
     }
+    if abs(scene.render.fps_base - 1) > 1e-6:       # 29.97 fps is 30 / 1.001
+        frame_info["fps_base"] = scene.render.fps_base
+        frame_info["effective_fps"] = scene.render.fps / scene.render.fps_base
 
     # --- Render info ---
     render_resolution = {
@@ -39,7 +45,7 @@ def get_scene_info():
             "name": obj.name,
             "type": obj.type,
             "location": list(obj.location),
-            "rotation": list(obj.rotation_euler),
+            "rotation": rotation_of(obj),
             "scale": list(obj.scale),
             "visible": obj.visible_get(),
             "parent": obj.parent.name if obj.parent else None,
@@ -90,9 +96,9 @@ def get_object_info(name):
         "name": obj.name,
         "type": obj.type,
         "location": list(obj.location),
-        "rotation": list(obj.rotation_euler),
+        "rotation": rotation_of(obj),
         "scale": list(obj.scale),
-        "dimensions": list(obj.dimensions),
+        "dimensions": dimensions_of(obj),
         "parent": obj.parent.name if obj.parent else None,
         "children": [child.name for child in obj.children],
         "visible": obj.visible_get(),
@@ -118,6 +124,7 @@ def get_object_info(name):
 
     # --- Mesh-specific data (vertex / edge / face counts) ---
     if obj.type == "MESH" and obj.data:
+        obj.update_from_editmode()
         mesh = obj.data
         info["mesh"] = {
             "vertices": len(mesh.vertices),
@@ -142,24 +149,26 @@ def get_context_hints():
     info = {}
 
     # --- Render engine info ---
+    legacy_eevee = engine == "BLENDER_EEVEE" and bpy.app.version < (4, 2)
+    eevee = {
+        "name": "EEVEE",
+        "supports": ["screen-space ray tracing", "displacement", "volume rendering", "ambient occlusion"],
+        "limitations": [
+            "No true caustics — use Cycles for glass with caustic patterns",
+            "SSS is approximated — may look different from Cycles",
+            "Transparency depends on the render method of the material (surface_render_method: DITHERED or BLENDED)",
+            "Shadow quality limited compared to Cycles",
+        ],
+        "notes": "Real-time engine. Fast preview, good for stylized work.",
+    }
     engine_notes = {
         "CYCLES": {
             "name": "Cycles",
             "supports": ["ray-traced reflections", "caustics", "true SSS", "displacement", "volume rendering"],
             "notes": "Full path tracer. Slower but physically accurate.",
         },
-        "BLENDER_EEVEE_NEXT": {
-            "name": "EEVEE",
-            "supports": ["screen-space reflections", "bloom", "ambient occlusion"],
-            "limitations": [
-                "No true caustics — use Cycles for glass with caustic patterns",
-                "SSS is approximated — may look different from Cycles",
-                "Transparency requires blend mode setup",
-                "Shadow quality limited compared to Cycles",
-            ],
-            "notes": "Real-time engine. Fast preview, good for stylized work.",
-        },
-        "BLENDER_EEVEE": {
+        "BLENDER_EEVEE_NEXT": eevee,
+        "BLENDER_EEVEE": eevee if not legacy_eevee else {
             "name": "EEVEE (Legacy)",
             "supports": ["screen-space reflections", "bloom", "ambient occlusion"],
             "limitations": [
@@ -167,7 +176,7 @@ def get_context_hints():
                 "SSS is approximated",
                 "Transparency requires blend mode: ALPHA_HASHED or ALPHA_BLEND",
             ],
-            "notes": "Legacy EEVEE. Consider upgrading to EEVEE Next (Blender 4.0+).",
+            "notes": "Legacy EEVEE. Consider upgrading to EEVEE Next (Blender 4.2+).",
         },
         "BLENDER_WORKBENCH": {
             "name": "Workbench",
@@ -225,14 +234,11 @@ def get_context_hints():
         suggestions.append("No active camera set. Use set_active_camera() to assign one.")
 
     # Materials using Cycles-only features in EEVEE
-    if engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+    if legacy_eevee:
         for mat in bpy.data.materials:
             if not mat.use_nodes or not mat.node_tree:
                 continue
             for node in mat.node_tree.nodes:
-                if node.type == 'BSDF_PRINCIPLED':
-                    # Check displacement
-                    pass
                 if node.type == 'DISPLACEMENT' or node.type == 'VECTOR_DISPLACEMENT':
                     suggestions.append(
                         f"Material '{mat.name}' uses displacement nodes — "
@@ -273,36 +279,42 @@ def get_context_hints():
     }
 
 
+def _absolute(path):
+    import os
+
+    checks.text("path", path)
+    if path.startswith("//") and not bpy.data.filepath:
+        raise ValueError(f"{path} is relative to the open .blend file, which is not saved yet. Give a full path.")
+    return os.path.abspath(bpy.path.abspath(path))
+
+
 def save_blend_copy(path, overwrite=False):
     """Save a copy of the open file to `path`; the open file and its path stay as they are."""
     import os
 
-    if not path:
-        raise ValueError("path is required")
-    path = os.path.abspath(bpy.path.abspath(path))
+    path = _absolute(path)
     if not path.lower().endswith(".blend"):
         raise ValueError(f"path must end with .blend: {path}")
     if os.path.exists(path) and not overwrite:
         raise ValueError(f"File already exists (pass overwrite=True to replace it): {path}")
+    own = os.path.exists(path) and bool(bpy.data.filepath) and os.path.samefile(path, bpy.data.filepath)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=True, check_existing=False)
     if not os.path.isfile(path):
         raise RuntimeError(f"Blender reported success but no file was written: {path}")
-    return {
+    return checks.with_warnings({
         "saved": path,
         "size_bytes": os.path.getsize(path),
         "current_file": bpy.data.filepath,
         "current_file_dirty": bpy.data.is_dirty,
-    }
+    }, ["This is the path of the open file itself: the file on disk was replaced by the current state."] if own else [])
 
 
 def open_blend(path, discard_unsaved=False):
     """Open a .blend file, replacing the current one. Refuses if unsaved changes would be lost."""
     import os
 
-    if not path:
-        raise ValueError("path is required")
-    path = os.path.abspath(bpy.path.abspath(path))
+    path = _absolute(path)
     if not os.path.isfile(path):
         raise ValueError(f"File not found: {path}")
     if not path.lower().endswith(".blend"):
@@ -313,12 +325,13 @@ def open_blend(path, discard_unsaved=False):
             "or pass discard_unsaved=True to drop them.")
     bpy.ops.wm.open_mainfile(filepath=path, load_ui=False)
     scene = bpy.context.scene
-    return {
+    count = len(bpy.data.objects)
+    return checks.with_warnings({
         "opened": bpy.data.filepath,
         "scene": scene.name if scene else None,
-        "object_count": len(bpy.data.objects),
+        "object_count": count,
         "objects": [o.name for o in list(bpy.data.objects)[:50]],
-    }
+    }, [f"objects lists the first 50 of {count}."] if count > 50 else [])
 
 
 HANDLERS = {

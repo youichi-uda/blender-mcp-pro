@@ -4,20 +4,7 @@ import re
 
 import bpy
 
-
-def _socket(sockets, key):
-    """Socket by name, identifier or index ("0" counts as an index when no socket has that name)."""
-    if isinstance(key, int):
-        return sockets[key]
-    sock = sockets.get(key)
-    if sock is not None:
-        return sock
-    for sk in sockets:
-        if sk.identifier == key:
-            return sk
-    if isinstance(key, str) and key.lstrip("-").isdigit():
-        return sockets[int(key)]
-    raise KeyError(f"Socket '{key}' not found. Available: {[sk.name for sk in sockets]}")
+from . import checks
 
 
 def create_shader_node(material_name, node_type, location=(0, 0)):
@@ -25,11 +12,12 @@ def create_shader_node(material_name, node_type, location=(0, 0)):
     mat = bpy.data.materials.get(material_name)
     if not mat:
         return {"error": f"Material '{material_name}' not found"}
+    location = checks.vector("location", location, 2)
     if not mat.use_nodes:
         mat.use_nodes = True
     tree = mat.node_tree
     node = tree.nodes.new(type=node_type)
-    node.location = (location[0], location[1])
+    node.location = location
     return {
         "name": node.name,
         "type": node.bl_idname,
@@ -39,10 +27,9 @@ def create_shader_node(material_name, node_type, location=(0, 0)):
 
 def connect_shader_nodes(material_name, from_node, from_socket, to_node, to_socket):
     """Connect two shader nodes via their sockets."""
-    mat = bpy.data.materials.get(material_name)
-    if not mat:
-        return {"error": f"Material '{material_name}' not found"}
-    tree = mat.node_tree
+    tree, err = _get_tree(material_name)
+    if err:
+        return err
     node_from = tree.nodes.get(from_node)
     if not node_from:
         return {"error": f"Node '{from_node}' not found"}
@@ -50,45 +37,52 @@ def connect_shader_nodes(material_name, from_node, from_socket, to_node, to_sock
     if not node_to:
         return {"error": f"Node '{to_node}' not found"}
 
-    output = _socket(node_from.outputs, from_socket)
-    inp = _socket(node_to.inputs, to_socket)
-
-    tree.links.new(output, inp)
-    return {"status": "ok", "message": f"Connected {from_node}[{from_socket}] -> {to_node}[{to_socket}]"}
+    warnings = []
+    output = checks.socket(node_from.outputs, from_socket, from_node, warnings)
+    inp = checks.socket(node_to.inputs, to_socket, to_node, warnings)
+    checks.link_sockets(tree, output, inp, warnings)
+    return checks.with_warnings(
+        {"status": "ok", "message": f"Connected {from_node}[{from_socket}] -> {to_node}[{to_socket}]"}, warnings)
 
 
 def disconnect_shader_nodes(material_name, node_name, input_name):
     """Remove links connected to a specific input on a node."""
-    mat = bpy.data.materials.get(material_name)
-    if not mat:
-        return {"error": f"Material '{material_name}' not found"}
-    tree = mat.node_tree
+    tree, err = _get_tree(material_name)
+    if err:
+        return err
     node = tree.nodes.get(node_name)
     if not node:
         return {"error": f"Node '{node_name}' not found"}
 
-    inp = _socket(node.inputs, input_name)
+    warnings = []
+    inp = checks.socket(node.inputs, input_name, node_name, warnings)
 
     links_to_remove = [link for link in tree.links if link.to_socket == inp]
     for link in links_to_remove:
         tree.links.remove(link)
-    return {"status": "ok", "message": f"Disconnected {len(links_to_remove)} link(s) from {node_name}[{input_name}]"}
+    if not links_to_remove:
+        warnings.append(f"{node_name}[{input_name}] had no link; nothing was changed.")
+    return checks.with_warnings(
+        {"status": "ok", "message": f"Disconnected {len(links_to_remove)} link(s) from {node_name}[{input_name}]"}, warnings)
 
 
 def set_shader_node_value(material_name, node_name, input_name, value):
     """Set the default_value of a node input. Handles float, vector, and color."""
-    mat = bpy.data.materials.get(material_name)
-    if not mat:
-        return {"error": f"Material '{material_name}' not found"}
-    tree = mat.node_tree
+    tree, err = _get_tree(material_name)
+    if err:
+        return err
     node = tree.nodes.get(node_name)
     if not node:
         return {"error": f"Node '{node_name}' not found"}
 
-    inp = _socket(node.inputs, input_name)
-    inp.default_value = value
+    warnings = []
+    inp = checks.socket(node.inputs, input_name, node_name, warnings)
+    actual = checks.set_socket(inp, value, f"{node_name}[{input_name}]", warnings)
+    if inp.hide_value and not inp.is_linked:
+        warnings.append(f"{node_name}[{input_name}] is only used when a node is connected to it; its own value has no effect.")
 
-    return {"status": "ok", "message": f"Set {node_name}[{input_name}] = {value}"}
+    return checks.with_warnings(
+        {"status": "ok", "message": f"Set {node_name}[{input_name}] = {value}", "value": actual}, warnings)
 
 
 def get_shader_node_tree(material_name):
@@ -104,13 +98,9 @@ def get_shader_node_tree(material_name):
     for node in tree.nodes:
         inputs_info = []
         for inp in node.inputs:
-            inp_data = {"name": inp.name, "type": inp.type}
+            inp_data = {"name": inp.name, "type": inp.type, "identifier": inp.identifier, "enabled": inp.enabled}
             if hasattr(inp, "default_value"):
-                val = inp.default_value
-                try:
-                    inp_data["default_value"] = list(val)
-                except TypeError:
-                    inp_data["default_value"] = val
+                inp_data["default_value"] = checks.plain(inp.default_value)
             inputs_info.append(inp_data)
         info = {
             "name": node.name,
@@ -134,8 +124,10 @@ def get_shader_node_tree(material_name):
         links_info.append({
             "from_node": link.from_node.name,
             "from_socket": link.from_socket.name,
+            "from_socket_index": list(link.from_node.outputs).index(link.from_socket),
             "to_node": link.to_node.name,
             "to_socket": link.to_socket.name,
+            "to_socket_index": list(link.to_node.inputs).index(link.to_socket),
         })
 
     active = tree.nodes.active
@@ -144,10 +136,9 @@ def get_shader_node_tree(material_name):
 
 def delete_shader_node(material_name, node_name):
     """Remove a node from the material's node tree."""
-    mat = bpy.data.materials.get(material_name)
-    if not mat:
-        return {"error": f"Material '{material_name}' not found"}
-    tree = mat.node_tree
+    tree, err = _get_tree(material_name)
+    if err:
+        return err
     node = tree.nodes.get(node_name)
     if not node:
         return {"error": f"Node '{node_name}' not found"}
@@ -169,93 +160,99 @@ def add_image_texture_node(material_name, image_path=None, image_name=None, widt
         return {"error": f"Material '{material_name}' not found"}
     if not image_path and not image_name:
         return {"error": "Give image_path (load a file) or image_name (existing image, or a new blank one)"}
-    if not mat.use_nodes:
-        mat.use_nodes = True
-    tree = mat.node_tree
+    if location is not None:
+        location = checks.vector("location", location, 2)
+    if node_name is not None:
+        checks.text("node_name", node_name)
+    spaces = [i.identifier for i in bpy.types.Image.bl_rna.properties["colorspace_settings"]
+              .fixed_type.properties["name"].enum_items]
+    if color_space and spaces and color_space not in spaces:
+        raise ValueError(f"Unknown color_space '{color_space}' (e.g. 'sRGB', 'Non-Color')")
 
+    warnings = []
     created = False
     if image_path:
         abs_path = os.path.abspath(bpy.path.abspath(image_path))
+        known = set(bpy.data.images)
         image = bpy.data.images.load(abs_path, check_existing=True)
+        if image.size[0] == 0:
+            if image not in known:
+                bpy.data.images.remove(image)
+            raise ValueError(f"'{abs_path}' is not an image that Blender can read.")
         if image_name:
             image.name = image_name
+            warnings.append(checks.differs("image_name", image_name, image.name))
     else:
         image = bpy.data.images.get(image_name)
         if image is None:
-            image = bpy.data.images.new(image_name, width=int(width), height=int(height))
+            width = checks.number("width", width, low=1, integer=True)
+            height = checks.number("height", height, low=1, integer=True)
+            image = bpy.data.images.new(image_name, width=width, height=height)
             created = True
 
-    if color_space:
-        try:
-            image.colorspace_settings.name = color_space
-        except TypeError as e:
-            raise ValueError(f"Unknown color_space '{color_space}' (e.g. 'sRGB', 'Non-Color'): {e}")
+    if color_space and color_space != image.colorspace_settings.name:
+        if image.users > image.use_fake_user:
+            warnings.append(f"The image '{image.name}' is also used elsewhere; its color space changed there too.")
+        image.colorspace_settings.name = color_space
 
+    if not mat.use_nodes:
+        mat.use_nodes = True
+    tree = mat.node_tree
     node = tree.nodes.new(type="ShaderNodeTexImage")
     node.image = image
     if node_name:
         node.name = node_name
         node.label = node_name
+        warnings.append(checks.differs("node_name", node_name, node.name))
     if location is not None:
-        node.location = (location[0], location[1])
+        node.location = location
     if make_active:
         _make_active(tree, node)
 
-    return {
+    return checks.with_warnings({
         "name": node.name,
         "image": image.name,
         "image_created": created,
         "size": list(image.size),
         "color_space": image.colorspace_settings.name,
         "active": tree.nodes.active == node,
-    }
+    }, warnings)
+
+
+def _single_shader_material(name, node_type, output, values):
+    """A new material with one shader on the output. values: input name -> value."""
+    checks.text("name", name)
+    for key, value in values.items():
+        if key == "Color":
+            checks.color("color", value)
+        else:
+            checks.number(key.lower(), value)
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+
+    output_node = tree.nodes.new(type="ShaderNodeOutputMaterial")
+    output_node.location = (300, 0)
+
+    node = tree.nodes.new(type=node_type)
+    node.location = (0, 0)
+    warnings = [checks.differs("name", name, mat.name)]
+    for key, value in values.items():
+        checks.set_socket(node.inputs[key], value, key.lower(), warnings)
+
+    tree.links.new(node.outputs[output], output_node.inputs["Surface"])
+    return checks.with_warnings({"material": mat.name}, warnings)
 
 
 def create_emission_material(name, color=(1, 1, 1, 1), strength=1.0):
     """Create a material with an Emission shader connected to the output."""
-    mat = bpy.data.materials.new(name=name)
-    mat.use_nodes = True
-    tree = mat.node_tree
-
-    # Clear default nodes
-    for node in tree.nodes:
-        tree.nodes.remove(node)
-
-    output_node = tree.nodes.new(type="ShaderNodeOutputMaterial")
-    output_node.location = (300, 0)
-
-    emission_node = tree.nodes.new(type="ShaderNodeEmission")
-    emission_node.location = (0, 0)
-    emission_node.inputs["Color"].default_value = color
-    emission_node.inputs["Strength"].default_value = strength
-
-    tree.links.new(emission_node.outputs["Emission"], output_node.inputs["Surface"])
-
-    return {"material": mat.name}
+    return _single_shader_material(name, "ShaderNodeEmission", "Emission", {"Color": color, "Strength": strength})
 
 
 def create_glass_material(name, color=(1, 1, 1, 1), ior=1.45, roughness=0.0):
     """Create a material with a Glass BSDF shader connected to the output."""
-    mat = bpy.data.materials.new(name=name)
-    mat.use_nodes = True
-    tree = mat.node_tree
-
-    # Clear default nodes
-    for node in tree.nodes:
-        tree.nodes.remove(node)
-
-    output_node = tree.nodes.new(type="ShaderNodeOutputMaterial")
-    output_node.location = (300, 0)
-
-    glass_node = tree.nodes.new(type="ShaderNodeBsdfGlass")
-    glass_node.location = (0, 0)
-    glass_node.inputs["Color"].default_value = color
-    glass_node.inputs["IOR"].default_value = ior
-    glass_node.inputs["Roughness"].default_value = roughness
-
-    tree.links.new(glass_node.outputs["BSDF"], output_node.inputs["Surface"])
-
-    return {"material": mat.name}
+    return _single_shader_material(name, "ShaderNodeBsdfGlass", "BSDF", {"Color": color, "IOR": ior, "Roughness": roughness})
 
 
 def _get_tree(material_name=None, node_group=None):
@@ -300,6 +297,8 @@ def set_active_shader_node(material_name=None, node_name=None, select=True, dese
 
 
 _RAMP_INTERPOLATION = ("EASE", "CARDINAL", "LINEAR", "B_SPLINE", "CONSTANT")
+_RAMP_MODE = ("RGB", "HSV", "HSL")
+_RAMP_HUE = ("NEAR", "FAR", "CW", "CCW")
 
 
 def _parse_stops(stops):
@@ -320,10 +319,10 @@ def _parse_stops(stops):
             raise ValueError(f"stop {i}: expected {{'position': p, 'color': [r,g,b(,a)]}} or [p, [r,g,b(,a)]], got {st!r}")
         if pos is None or col is None:
             raise ValueError(f"stop {i}: needs both position and color")
-        pos = float(pos)
+        pos = float(checks.number(f"stop {i}: position", pos))
         if not 0.0 <= pos <= 1.0:
             raise ValueError(f"stop {i}: position {pos} is outside 0..1")
-        col = [float(c) for c in col]
+        col = [float(checks.number(f"stop {i}: color", c)) for c in col]
         if len(col) == 3:
             col.append(1.0 if alpha is None else float(alpha))
         elif len(col) == 4:
@@ -332,6 +331,8 @@ def _parse_stops(stops):
         else:
             raise ValueError(f"stop {i}: color needs 3 or 4 values, got {len(col)}")
         out.append((pos, col))
+    if len(out) > 32:
+        raise ValueError(f"A color ramp holds at most 32 stops, got {len(out)}.")
     out.sort(key=lambda s: s[0])
     return out
 
@@ -364,14 +365,20 @@ def set_color_ramp(material_name=None, node_name=None, stops=None, interpolation
     if ramp is None:
         return {"error": f"Node '{node_name}' ({node.bl_idname}) has no color_ramp"}
 
+    warnings = []
     parsed = _parse_stops(stops) if stops is not None else None
     if interpolation is not None and str(interpolation).upper() not in _RAMP_INTERPOLATION:
         return {"error": f"Unknown interpolation '{interpolation}'. Valid: {list(_RAMP_INTERPOLATION)}"}
 
     if color_mode is not None:
-        ramp.color_mode = str(color_mode).upper()
+        color_mode = checks.choice("color_mode", color_mode, _RAMP_MODE)
     if hue_interpolation is not None:
-        ramp.hue_interpolation = str(hue_interpolation).upper()
+        hue_interpolation = checks.choice("hue_interpolation", hue_interpolation, _RAMP_HUE)
+
+    if color_mode is not None:
+        ramp.color_mode = color_mode
+    if hue_interpolation is not None:
+        ramp.hue_interpolation = hue_interpolation
     if interpolation is not None:
         ramp.interpolation = str(interpolation).upper()
 
@@ -379,14 +386,20 @@ def set_color_ramp(material_name=None, node_name=None, stops=None, interpolation
         els = ramp.elements
         while len(els) > 1:
             els.remove(els[len(els) - 1])
-        first = els[0]
-        first.position = parsed[0][0]
-        first.color = parsed[0][1]
-        for pos, col in parsed[1:]:
-            e = els.new(pos)
+        for pos, _col in parsed[1:]:
+            els.new(pos)
+        # After all are there, so that two stops at one position keep the given order.
+        for e, (pos, col) in zip(els, parsed):
+            e.position = pos
             e.color = col
+            warnings.append(checks.differs(f"color of the stop at {pos:g}", col, e.color))
 
-    return {"status": "ok", "node": node.name, "color_ramp": _ramp_info(ramp)}
+    if ramp.color_mode == "RGB":
+        if hue_interpolation is not None:
+            warnings.append("hue_interpolation has no effect in color_mode RGB; it needs HSV or HSL.")
+    elif interpolation is not None:
+        warnings.append(f"interpolation has no effect in color_mode {ramp.color_mode}; it needs RGB.")
+    return checks.with_warnings({"status": "ok", "node": node.name, "color_ramp": _ramp_info(ramp)}, warnings)
 
 
 _PATH_TOKEN = re.compile(r"""^([A-Za-z_]\w*)(?:\[(-?\d+|"[^"]*"|'[^']*')\])?$""")
@@ -470,18 +483,17 @@ def set_shader_node_property(material_name, node_name, property_name, value, nod
     if idx is not None:
         getattr(owner, attr)[idx] = value
     else:
-        setattr(owner, attr, _coerce_pointer(owner, attr, value))
+        value = _coerce_pointer(owner, attr, value)
+        setattr(owner, attr, value)
     cur = getattr(owner, attr)
     if idx is not None:
         cur = cur[idx]
-    if hasattr(cur, "name") and not isinstance(cur, str):
-        cur = cur.name
-    else:
-        try:
-            cur = list(cur) if not isinstance(cur, str) else cur
-        except TypeError:
-            pass
-    return {"status": "ok", "message": f"Set {node_name}.{property_name} = {value}", "value": cur}
+    cur = cur.name if hasattr(cur, "name") and not isinstance(cur, str) else checks.plain(cur)
+    warnings = [checks.unused_links(node)]
+    if not isinstance(value, bpy.types.ID):
+        warnings.append(checks.differs(property_name, value, cur))
+    return checks.with_warnings(
+        {"status": "ok", "message": f"Set {node_name}.{property_name} = {checks.plain(value)}", "value": cur}, warnings)
 
 
 HANDLERS = {

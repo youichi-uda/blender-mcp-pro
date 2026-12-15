@@ -11,6 +11,7 @@ handlers use these helpers so that a reply never claims more than what happened:
 import math
 
 import bpy
+from mathutils import Matrix, Vector
 
 
 def text(label, value, allow_empty=False):
@@ -141,3 +142,161 @@ def with_warnings(reply, warnings):
     if warnings:
         reply["warnings"] = list(reply.get("warnings", [])) + warnings
     return reply
+
+
+# ------------------------------------------------------------------ node sockets
+_SOCKET_KINDS = (("NodeSocketInt", "INT"), ("NodeSocketFloat", "VALUE"), ("NodeSocketBool", "BOOLEAN"),
+                 ("NodeSocketVector", "VECTOR"), ("NodeSocketColor", "RGBA"), ("NodeSocketRotation", "ROTATION"),
+                 ("NodeSocketString", "STRING"), ("NodeSocketMenu", "MENU"), ("NodeSocketObject", "OBJECT"),
+                 ("NodeSocketCollection", "COLLECTION"), ("NodeSocketMaterial", "MATERIAL"),
+                 ("NodeSocketImage", "IMAGE"), ("NodeSocketTexture", "TEXTURE"))
+_SOCKET_DATA = {"OBJECT": ("objects", "Object"), "COLLECTION": ("collections", "Collection"),
+                "MATERIAL": ("materials", "Material"), "IMAGE": ("images", "Image"), "TEXTURE": ("textures", "Texture"),
+                "FONT": ("fonts", "Font")}
+
+
+def socket(sockets, key, owner, warnings):
+    """The socket with this name, identifier or number ("0" is a number when no socket has that name).
+
+    Several sockets can have one name: those that the node uses now come first.
+    """
+    items = list(sockets)
+    found = [s for s in items if s.name == key]
+    used = [s for s in found if s.enabled]
+    if found:
+        sock = (used or found)[0]
+        if len(used) > 1:
+            ids = ", ".join(f"{items.index(s)} = {s.identifier}" for s in used)
+            warnings.append(f"'{owner}' has {len(used)} sockets named '{key}'; the first one was used. "
+                            f"Give the number or the identifier to choose: {ids}.")
+    else:
+        sock = next((s for s in items if s.identifier == key), None)
+        if sock is None and (isinstance(key, int) or isinstance(key, str) and key.lstrip("-").isdigit()):
+            index = int(key)
+            if not -len(items) <= index < len(items):
+                raise KeyError(f"Socket {index} is out of range on '{owner}', which has {len(items)}: {[s.name for s in items]}")
+            sock = items[index]
+    if sock is None:
+        raise KeyError(f"Socket '{key}' not found on '{owner}'. Available: {[s.name for s in items]}")
+    if not sock.enabled or getattr(sock, "is_inactive", False):
+        warnings.append(f"Socket '{sock.name}' ({sock.identifier}) of '{owner}' is not in use with the node's current settings.")
+    return sock
+
+
+def link_sockets(tree, output, inp, warnings):
+    """Link two sockets; a link that Blender marks as invalid is taken back and refused."""
+    def invalid():
+        return {(ln.from_socket.as_pointer(), ln.to_socket.as_pointer()) for ln in tree.links if not ln.is_valid}
+
+    previous = [] if inp.is_multi_input else [ln.from_socket for ln in inp.links if ln.from_socket != output]
+    before = invalid()
+    link = tree.links.new(output, inp)
+    # A link to a socket that is not in use is never valid; socket() has told that already.
+    if output.enabled and inp.enabled and invalid() - before:
+        tree.links.remove(link)
+        for other in previous:
+            tree.links.new(other, inp)
+        raise ValueError(f"'{output.node.name}'.'{output.name}' ({output.type}) cannot be connected to "
+                         f"'{inp.node.name}'.'{inp.name}' ({inp.type}): the types do not fit, the nodes would form a loop, "
+                         "or the input takes a single value and not a field.")
+    for other in previous:
+        warnings.append(f"The link from '{other.node.name}'.'{other.name}' to this input was replaced.")
+
+
+def socket_kind(sock):
+    """INT, VALUE, BOOLEAN, VECTOR, RGBA, ... of a node socket or a group interface socket."""
+    idname = getattr(sock, "socket_type", None) or getattr(sock, "bl_socket_idname", None) or ""
+    for prefix, kind in _SOCKET_KINDS:
+        if idname.startswith(prefix):
+            return kind
+    return getattr(sock, "type", None)
+
+
+def socket_value(kind, label, value, warnings, size=3):
+    """*value* as something a socket of this kind takes, or ValueError."""
+    if kind == "VALUE":
+        return float(number(label, value))
+    if kind == "INT":
+        whole = int(round(number(label, value)))
+        if whole != value:
+            warnings.append(f"{label} takes whole numbers: {value!r} became {whole}.")
+        return whole
+    if kind == "BOOLEAN":
+        return flag(label, value)
+    if kind in ("VECTOR", "ROTATION"):
+        return vector(label, value, size)
+    if kind == "RGBA":
+        return color(label, value)
+    if kind in ("STRING", "MENU"):
+        return text(label, value, allow_empty=True)
+    if kind in _SOCKET_DATA:
+        coll, word = _SOCKET_DATA[kind]
+        return find(getattr(bpy.data, coll), word, value) if value else None
+    raise ValueError(f"{label} ({kind}) has no value of its own; it can only be linked.")
+
+
+def set_socket(sock, value, label, warnings):
+    """Set the default value of a node socket or interface socket; returns what Blender kept."""
+    if not hasattr(sock, "default_value"):
+        raise ValueError(f"{label} has no value of its own; it can only be linked.")
+    kind = socket_kind(sock)
+    size = len(sock.default_value) if kind in ("VECTOR", "ROTATION") else 3
+    value = socket_value(kind, label, value, warnings, size)
+    sock.default_value = value
+    actual = plain(sock.default_value)
+    warnings.append(differs(label, value, actual))
+    if kind in ("VALUE", "INT"):
+        prop = sock.bl_rna.properties.get("default_value")
+        if prop is not None and not prop.hard_min <= actual <= prop.hard_max:
+            warnings.append(f"{label}: {actual:g} is outside the range of this input, {prop.hard_min:g} to {prop.hard_max:g}.")
+    if getattr(sock, "is_linked", False):
+        warnings.append(f"{label} is linked, so this value has no effect until the link is removed.")
+    return actual
+
+
+def unused_links(node):
+    """A sentence about links that a node no longer uses after a setting was changed, or None."""
+    dead = [s for s in [*node.inputs, *node.outputs] if s.is_linked and not s.enabled]
+    if dead:
+        return (f"These linked sockets of '{node.name}' are not in use with the new setting: "
+                f"{', '.join(f'{s.name} ({s.identifier})' for s in dead)}. Connect them again.")
+    return None
+
+
+# ------------------------------------------------------------------ objects in the world
+def shared_note(obj):
+    """A sentence when other objects use the same data (mesh, camera, light), or None."""
+    others = [o.name for o in bpy.data.objects if o != obj and obj.data is not None and o.data == obj.data]
+    if others:
+        return f"'{obj.name}' shares its data with {', '.join(others[:10])}: this changed there too."
+    return None
+
+
+def seen_note(obj):
+    """A sentence when a new object is in a collection that the view layer leaves out, or None."""
+    if obj.name in bpy.context.view_layer.objects:
+        return None
+    return (f"'{obj.name}' is in collection '{obj.users_collection[0].name}', which is excluded from the view layer, "
+            "so it is not visible and does not render.")
+
+
+def world_corners(obj):
+    """World-space corners of what an object shows, modifiers included; [] when it has no size.
+
+    An empty stands for its children and the collection that it instances.
+    """
+    out = []
+    family = [obj, *obj.children_recursive] if obj.type == "EMPTY" else [obj]
+    parts = [(o, o.matrix_world) for o in family]
+    for o in family:
+        coll = o.instance_collection if o.type == "EMPTY" and o.instance_type == "COLLECTION" else None
+        if coll:
+            base = o.matrix_world @ Matrix.Translation(-coll.instance_offset)
+            parts += [(part, base @ part.matrix_world) for part in coll.all_objects]
+    for o, matrix in parts:
+        if o.type in ("EMPTY", "LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"):
+            continue
+        box = [Vector(c) for c in o.bound_box]
+        if any(c != box[0] for c in box):
+            out += [matrix @ c for c in box]
+    return out

@@ -1,4 +1,8 @@
+import re
+
 import bpy
+
+from . import checks
 
 
 def _get_fcurves(action):
@@ -18,88 +22,261 @@ def _get_fcurves(action):
         yield from action.fcurves
 
 
+def _own_curves(owner):
+    """F-curves that move this data-block: an action can hold curves (slots) of other objects too."""
+    ad = getattr(owner, "animation_data", None)
+    action = ad.action if ad else None
+    if action is None:
+        return []
+    if not hasattr(ad, "action_slot"):
+        return list(_get_fcurves(action))
+    if ad.action_slot is None:
+        return []
+    return [fc for layer in action.layers for strip in layer.strips for bag in getattr(strip, "channelbags", ())
+            if bag.slot_handle == ad.action_slot.handle for fc in bag.fcurves]
+
+
+def _animated_blocks(obj):
+    """(path prefix from the object, data-block) of everything that insert_keyframe can animate."""
+    blocks = [("", obj), ("data", obj.data)]
+    blocks.append(("data.shape_keys", getattr(obj.data, "shape_keys", None)))
+    blocks.append(("data.node_tree", getattr(obj.data, "node_tree", None)))
+    for i, slot in enumerate(obj.material_slots):
+        if slot.material:
+            blocks.append((f"material_slots[{i}].material", slot.material))
+            blocks.append((f"material_slots[{i}].material.node_tree", slot.material.node_tree))
+    out, seen = [], []
+    for prefix, block in blocks:
+        if block is not None and block not in seen:
+            seen.append(block)
+            out.append((prefix, block))
+    return out
+
+
+def _join(prefix, path):
+    return prefix + path if not prefix or path.startswith("[") else f"{prefix}.{path}"
+
+
+def _split_index(data_path, index):
+    """"location.x" and "location[0]" -> ("location", 0)."""
+    checks.text("data_path", data_path)
+    m = re.match(r"(.+)\[(\d+)\]$", data_path)
+    if m:
+        return m.group(1), int(m.group(2))
+    base, _, axis = data_path.rpartition(".")
+    if base and axis.lower() in ("x", "y", "z", "w"):
+        return base, "xyzw".index(axis.lower())
+    return data_path, index
+
+
+def _resolve(obj, data_path):
+    """(struct, property, data-block that owns the keys, path from that data-block)."""
+    if data_path.endswith(("\"]", "']")):       # custom property: ["name"]
+        cut = max(data_path.rfind('["'), data_path.rfind("['"))
+        parent, name = data_path[:cut], data_path[cut:]
+    else:
+        parent, _, name = data_path.rpartition(".")
+    missing = ValueError(f"Property '{data_path}' not found on object '{obj.name}'.")
+    try:
+        struct = obj.path_resolve(parent) if parent else obj
+    except ValueError:
+        raise missing from None
+    if not isinstance(struct, bpy.types.bpy_struct):
+        raise missing
+    if name.startswith("["):
+        if name[2:-2] not in struct.keys():
+            raise missing
+    elif name not in struct.bl_rna.properties:
+        raise missing
+    owner = struct.id_data
+    return struct, name, owner, _join("" if struct == owner else struct.path_from_id(), name)
+
+
+def _curves_of(obj, data_path, index):
+    """(data_path without its axis, index, F-curves of that channel)."""
+    data_path, index = _split_index(data_path, index)
+    try:
+        _struct, _name, owner, path = _resolve(obj, data_path)
+    except ValueError:
+        # Keys of something that is gone (a deleted bone) can still be read.
+        owner, path = obj, data_path
+        if not any(fc.data_path == path for fc in _own_curves(obj)):
+            raise
+    checks.number("index", index, low=-1, integer=True)
+    found = [fc for fc in _own_curves(owner) if fc.data_path == path and index in (-1, fc.array_index)]
+    return data_path, index, found
+
+
+def _no_keys(obj, data_path, index, frame=None):
+    """The reason why there is nothing to change."""
+    _path, _index, found = _curves_of(obj, data_path, index)
+    if not any(_own_curves(block) for _prefix, block in _animated_blocks(obj)):
+        return {"status": "error", "message": f"Object '{obj.name}' has no animation data"}
+    what = f"'{data_path}' of '{obj.name}'" + (f", index {index}" if index >= 0 else "")
+    if not found:
+        return {"status": "error", "message": f"No keyframes found for {what}."}
+    frames = sorted({round(kp.co[0], 3) for fc in found for kp in fc.keyframe_points})
+    shown = ", ".join(f"{f:g}" for f in frames[:20]) + (", ..." if len(frames) > 20 else "")
+    return {"status": "error", "message": f"No keyframe found at frame {frame} for {what}. Keyframes are at: {shown}."}
+
+
+def _keys_at(curves, frame, warnings):
+    """[(F-curve, key)] at a frame; without one exactly there, those between it and the next frame."""
+    keys = [(fc, kp) for fc in curves for kp in fc.keyframe_points]
+    if frame is None:
+        return keys
+    checks.number("frame", frame)
+    exact = [(fc, kp) for fc, kp in keys if abs(kp.co[0] - frame) < 0.01]
+    if exact:
+        return exact
+    near = [(fc, kp) for fc, kp in keys if frame < kp.co[0] < frame + 1]
+    if near:
+        frames = ", ".join(f"{f:g}" for f in sorted({round(kp.co[0], 3) for _fc, kp in near}))
+        warnings.append(f"No keyframe is exactly at frame {frame}; changed the one(s) at {frames}.")
+    return near
+
+
+def _check_fits(action, obj):
+    """Refuse an action that holds curves of other kinds of data-blocks only."""
+    kinds = {s.target_id_type for s in action.slots} if hasattr(action, "slots") else {action.id_root}
+    kinds -= {"", "UNSPECIFIED"}
+    if kinds and "OBJECT" not in kinds:
+        raise ValueError(f"Action '{action.name}' animates {', '.join(sorted(kinds))} data, not objects: "
+                         f"it would not move '{obj.name}'.")
+
+
 def set_frame(frame):
     """Set the current frame of the scene."""
+    frame = checks.number("frame", frame, integer=True)
     bpy.context.scene.frame_set(frame)
-    return {"status": "ok", "current_frame": bpy.context.scene.frame_current}
+    current = bpy.context.scene.frame_current
+    return checks.with_warnings({"status": "ok", "current_frame": current}, [checks.differs("frame", frame, current)])
 
 
 def set_frame_range(start, end, fps=None):
     """Set the scene frame range and optionally the FPS."""
     scene = bpy.context.scene
+    start = checks.number("start", start, integer=True)
+    end = checks.number("end", end, integer=True)
+    if start > end:
+        raise ValueError(f"start ({start}) must not be after end ({end}).")
+    if fps is not None:
+        fps = checks.number("fps", fps, low=1, integer=True)
     scene.frame_start = start
     scene.frame_end = end
+    warnings = [checks.differs("start", start, scene.frame_start), checks.differs("end", end, scene.frame_end)]
     if fps is not None:
-        scene.render.fps = fps
-    return {
+        checks.assign(scene.render, "fps", fps, warnings=warnings)
+        if not checks.same(scene.render.fps_base, 1.0):
+            warnings.append(f"The scene has an FPS base of {scene.render.fps_base:g}, so it plays at "
+                            f"{scene.render.fps / scene.render.fps_base:.3f} frames per second.")
+    return checks.with_warnings({
         "status": "ok",
         "frame_start": scene.frame_start,
         "frame_end": scene.frame_end,
         "fps": scene.render.fps,
-    }
+    }, warnings)
+
+
+def _key_value(struct, name, data_path, index, value):
+    """The value for the whole property, checked against its type."""
+    rna = None if name.startswith("[") else struct.bl_rna.properties[name]
+    current = struct[name[2:-2]] if rna is None else getattr(struct, name)
+    is_array = rna.is_array if rna and hasattr(rna, "is_array") else hasattr(current, "__len__") and not isinstance(current, str)
+    if is_array:
+        size = len(current)
+        checks.number("index", index, low=-1, high=size - 1, integer=True)
+    elif index != -1:
+        raise ValueError(f"'{data_path}' has no channels, leave out the index (got {index}).")
+    if value is None:
+        return None
+
+    def number(v):
+        if isinstance(v, str):
+            try:
+                v = float(v)
+            except ValueError:
+                pass
+        if rna and rna.type == "BOOLEAN" or rna is None and isinstance(current, bool):
+            return checks.flag(data_path, v)
+        return checks.number(data_path, v, integer=bool(rna and rna.type == "INT"))
+
+    if not is_array:
+        if rna and rna.type in ("ENUM", "STRING"):
+            return value
+        return number(value)
+    if isinstance(value, (list, tuple)):
+        if rna and "COLOR" in rna.subtype and size == 4 and len(value) == 3:
+            value = [*value, current[3]]
+        if len(value) != size:
+            raise ValueError(f"'{data_path}' has {size} channels, so value must be a list of {size} numbers, got {value!r}.")
+        return [number(v) for v in value]
+    if index < 0:
+        raise ValueError(f"'{data_path}' has {size} channels: give a list of {size} numbers, or the index of one channel "
+                         f"with a single number (got {value!r}).")
+    whole = list(current)
+    whole[index] = number(value)
+    return whole
+
+
+def _key_warnings(struct, name, owner, path, index):
+    mode = getattr(struct, "rotation_mode", None)
+    if mode and name in ("rotation_euler", "rotation_quaternion", "rotation_axis_angle"):
+        used = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(mode, "rotation_euler")
+        if name != used:
+            yield f"'{struct.name}' has rotation mode {mode}: keys on {name} do not turn it. Use {used}."
+    if any(d.data_path == path and (index < 0 or d.array_index == index) and not d.mute for d in owner.animation_data.drivers):
+        yield f"'{path}' has a driver, which overrides the keyframes."
 
 
 def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
-    """Insert a keyframe on an object property at a given frame."""
+    """Insert a keyframe on an object property at a given frame.
+
+    data_path starts at the object and may lead to its data, materials, modifiers or bones:
+    "location.x", "data.energy", 'modifiers["Bevel"].width', 'pose.bones["Arm.L"].location'.
+    """
     obj = bpy.data.objects.get(object_name)
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
-    # Handle shorthand paths like "location.x" -> data_path="location", index=0
-    axis_map = {"x": 0, "y": 1, "z": 2, "w": 3}
-    parts = data_path.rsplit(".", 1)
-    if len(parts) == 2 and parts[1].lower() in axis_map:
-        data_path = parts[0]
-        index = axis_map[parts[1].lower()]
+    checks.number("frame", frame)
+    data_path, index = _split_index(data_path, index)
+    struct, name, owner, path = _resolve(obj, data_path)
+    value = _key_value(struct, name, data_path, index, value)
+    if any(fc.lock or (fc.group and fc.group.lock) for fc in _own_curves(owner)
+           if fc.data_path == path and index in (-1, fc.array_index)):
+        return {"status": "error", "message": f"The animation channel '{data_path}' of '{object_name}' is locked. Unlock it first."}
 
-    # Resolve dotted paths that span ID blocks (e.g. "data.energy")
-    # keyframe_insert must be called on the owning ID block with the local path
-    keyframe_target = obj
-    keyframe_path = data_path
-    if "." in data_path:
-        parts = data_path.split(".")
-        # Walk to the parent of the final property
-        for part in parts[:-1]:
-            next_target = getattr(keyframe_target, part, None)
-            if next_target is None:
-                return {"status": "error", "message": f"Property '{data_path}' not found on object"}
-            keyframe_target = next_target
-        keyframe_path = parts[-1]
+    custom = name.startswith("[")
+    old = checks.plain(struct[name[2:-2]] if custom else getattr(struct, name))
+    had_animation = getattr(owner, "animation_data", None) is not None
+    warnings = []
 
-    if value is not None:
-        # Coerce value types: MCP may pass strings or ints for float properties
-        if isinstance(value, str):
-            try:
-                value = float(value)
-            except ValueError:
-                pass
-        if isinstance(value, list):
-            value = [float(v) if isinstance(v, str) else v for v in value]
+    def assign(v):
+        if custom:
+            struct[name[2:-2]] = v
+            return v
+        return checks.assign(struct, name, v, data_path, warnings)
 
-        prop = getattr(keyframe_target, keyframe_path, None)
-        if prop is None:
-            return {"status": "error", "message": f"Property '{data_path}' not found on object"}
-
-        if isinstance(value, (list, tuple)):
-            # Set array property element by element
-            for i, v in enumerate(value):
-                prop[i] = v
-            # Trigger update
-            setattr(keyframe_target, keyframe_path, prop)
-        elif index >= 0:
-            prop[index] = value
-            setattr(keyframe_target, keyframe_path, prop)
-        else:
-            setattr(keyframe_target, keyframe_path, value)
-
-    keyframe_target.keyframe_insert(data_path=keyframe_path, frame=frame, index=index)
-    return {
+    try:
+        if value is not None:
+            assign(value)
+        if not struct.keyframe_insert(data_path=name, frame=frame, index=index):
+            raise ValueError(f"Blender did not insert a keyframe for '{data_path}' of '{object_name}'.")
+    except Exception:
+        if value is not None:
+            assign(old)
+        if not had_animation and getattr(owner, "animation_data", None) is not None:
+            owner.animation_data_clear()
+        raise
+    warnings += _key_warnings(struct, name, owner, path, index)
+    return checks.with_warnings({
         "status": "ok",
         "object": object_name,
         "data_path": data_path,
         "frame": frame,
         "index": index,
-    }
+    }, warnings)
 
 
 def delete_keyframe(object_name, frame, data_path, index=-1):
@@ -108,10 +285,16 @@ def delete_keyframe(object_name, frame, data_path, index=-1):
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
-    try:
-        obj.keyframe_delete(data_path=data_path, frame=frame, index=index)
-    except RuntimeError as e:
-        return {"status": "error", "message": str(e)}
+    checks.number("frame", frame)
+    data_path, index, curves = _curves_of(obj, data_path, index)
+    keys = [(fc, kp) for fc in curves for kp in fc.keyframe_points if abs(kp.co[0] - frame) < 0.01]
+    if not keys:
+        return _no_keys(obj, data_path, index, frame)
+    if any(fc.lock or (fc.group and fc.group.lock) for fc, _kp in keys):
+        return {"status": "error", "message": f"The animation channel '{data_path}' of '{object_name}' is locked. Unlock it first."}
+    _struct, _name, owner, path = _resolve(obj, data_path)
+    if not owner.keyframe_delete(data_path=path, frame=frame, index=index):
+        return {"status": "error", "message": f"Blender did not delete the keyframe at frame {frame} for '{data_path}'."}
 
     return {
         "status": "ok",
@@ -128,47 +311,40 @@ def set_keyframe_interpolation(object_name, data_path, mode, frame=None):
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
-    if obj.animation_data is None or obj.animation_data.action is None:
-        return {"status": "error", "message": f"Object '{object_name}' has no animation data"}
+    mode = checks.choice("mode", mode, [i.identifier for i in bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items])
+    warnings = []
+    _path, index, curves = _curves_of(obj, data_path, -1)
+    keys = _keys_at(curves, frame, warnings)
+    if not keys:
+        return _no_keys(obj, data_path, index, frame)
+    for _fc, kp in keys:
+        kp.interpolation = mode
+    for fc in curves:
+        fc.update()
 
-    action = obj.animation_data.action
-    modified = 0
-
-    for fcurve in _get_fcurves(action):
-        if fcurve.data_path == data_path:
-            for kp in fcurve.keyframe_points:
-                if frame is None or int(kp.co[0]) == int(frame):
-                    kp.interpolation = mode
-                    modified += 1
-
-    if modified == 0:
-        return {"status": "error", "message": f"No keyframes found for '{data_path}'"}
-
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "object": object_name,
         "data_path": data_path,
         "mode": mode,
-        "keyframes_modified": modified,
-    }
+        "keyframes_modified": len(keys),
+    }, warnings)
 
 
 def get_keyframes(object_name, data_path=None):
-    """Get keyframe data from an object, optionally filtered by data path."""
+    """Get keyframe data from an object, its data and its materials, optionally filtered by data path."""
     obj = bpy.data.objects.get(object_name)
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
-    if obj.animation_data is None or obj.animation_data.action is None:
-        return {"status": "ok", "object": object_name, "fcurves": []}
+    if data_path is not None:
+        path, _index, curves = _curves_of(obj, data_path, -1)
+        curves = [(path, fc) for fc in curves]
+    else:
+        curves = [(_join(prefix, fc.data_path), fc) for prefix, block in _animated_blocks(obj) for fc in _own_curves(block)]
 
-    action = obj.animation_data.action
     result = []
-
-    for fcurve in _get_fcurves(action):
-        if data_path is not None and fcurve.data_path != data_path:
-            continue
-
+    for path, fcurve in curves:
         keyframes = []
         for kp in fcurve.keyframe_points:
             keyframes.append({
@@ -180,12 +356,20 @@ def get_keyframes(object_name, data_path=None):
             })
 
         result.append({
-            "data_path": fcurve.data_path,
+            "data_path": path,
             "index": fcurve.array_index,
             "keyframes": keyframes,
         })
 
-    return {"status": "ok", "object": object_name, "fcurves": result}
+    warnings = []
+    ad = obj.animation_data
+    strips = [s.name for track in ad.nla_tracks for s in track.strips] if ad else []
+    if strips:
+        warnings.append(f"'{object_name}' also has NLA strips ({', '.join(strips[:10])}); the keys in them are not listed.")
+    if ad and ad.action and getattr(ad, "action_slot", True) is None and len(ad.action.slots):
+        warnings.append(f"Action '{ad.action.name}' is assigned without a slot, so it does not move '{object_name}'. "
+                        "assign_action sets one.")
+    return checks.with_warnings({"status": "ok", "object": object_name, "fcurves": result}, warnings)
 
 
 def clear_animation(object_name):
@@ -194,14 +378,23 @@ def clear_animation(object_name):
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
+    warnings = []
+    if obj.animation_data is None:
+        warnings.append(f"Object '{object_name}' had no animation data.")
     obj.animation_data_clear()
-    return {"status": "ok", "object": object_name, "message": "Animation data cleared"}
+    others = [_join(prefix, path) for prefix, block in _animated_blocks(obj)[1:]
+              for path in dict.fromkeys(fc.data_path for fc in _own_curves(block))]
+    if others:
+        warnings.append(f"The data or materials of '{object_name}' are still animated: {', '.join(others[:10])}. "
+                        "Use delete_keyframe for those.")
+    return checks.with_warnings({"status": "ok", "object": object_name, "message": "Animation data cleared"}, warnings)
 
 
 def create_action(name):
     """Create a new action."""
+    checks.text("name", name)
     action = bpy.data.actions.new(name=name)
-    return {"status": "ok", "action": action.name}
+    return checks.with_warnings({"status": "ok", "action": action.name}, [checks.differs("name", name, action.name)])
 
 
 def assign_action(object_name, action_name):
@@ -213,16 +406,29 @@ def assign_action(object_name, action_name):
     action = bpy.data.actions.get(action_name)
     if action is None:
         return {"status": "error", "message": f"Action '{action_name}' not found"}
+    _check_fits(action, obj)
 
-    if obj.animation_data is None:
-        obj.animation_data_create()
-
-    obj.animation_data.action = action
-    return {
+    ad = obj.animation_data or obj.animation_data_create()
+    ad.action = action
+    reply = {
         "status": "ok",
         "object": object_name,
         "action": action_name,
     }
+    warnings = []
+    if getattr(action, "slots", None):
+        # Blender picks a slot by the object's name. Without a slot the action moves nothing.
+        if ad.action_slot is None:
+            suitable = list(ad.action_suitable_slots)
+            ad.action_slot = suitable[0]
+            if len(suitable) > 1:
+                warnings.append(f"The action has several slots ({', '.join(s.name_display for s in suitable)}); "
+                                f"'{suitable[0].name_display}' is used.")
+        reply["slot"] = ad.action_slot.name_display
+        others = [user.name for user in ad.action_slot.users() if user != obj]
+        if others:
+            warnings.append(f"These keyframes also move {', '.join(others)}: a change on one object changes the others.")
+    return checks.with_warnings(reply, warnings)
 
 
 def list_actions():
@@ -238,41 +444,61 @@ def list_actions():
 
 
 def push_action_to_nla(object_name, action_name=None, start_frame=None, track_name=None):
-    """Push an action to the NLA editor as a strip."""
+    """Push an action to the NLA editor as a strip.
+
+    The object's active action stays assigned and plays over the NLA tracks.
+    """
     obj = bpy.data.objects.get(object_name)
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
-    if obj.animation_data is None:
-        obj.animation_data_create()
-
+    ad = obj.animation_data
     # Determine which action to push
     if action_name is not None:
         action = bpy.data.actions.get(action_name)
         if action is None:
             return {"status": "error", "message": f"Action '{action_name}' not found"}
     else:
-        action = obj.animation_data.action
+        action = ad.action if ad else None
         if action is None:
             return {"status": "error", "message": "Object has no active action to push"}
+    _check_fits(action, obj)
+    if track_name is not None:
+        checks.text("track_name", track_name)
 
     # Determine start frame
+    warnings = []
     if start_frame is None:
         start_frame = int(action.frame_range[0])
+        if not checks.same(start_frame, action.frame_range[0]):
+            warnings.append(f"The action starts at frame {action.frame_range[0]:g}, the strip at {start_frame}.")
+    else:
+        start_frame = checks.number("start_frame", start_frame, integer=True)
 
     # Get or create NLA track
-    if track_name is not None:
-        track = obj.animation_data.nla_tracks.get(track_name)
-        if track is None:
-            track = obj.animation_data.nla_tracks.new()
-            track.name = track_name
-    else:
-        track = obj.animation_data.nla_tracks.new()
-        track.name = action.name
+    ad = ad or obj.animation_data_create()
+    track = ad.nla_tracks.get(track_name) if track_name is not None else None
+    if track is None:
+        track = ad.nla_tracks.new()
+        track.name = track_name if track_name is not None else action.name
 
-    strip = track.strips.new(name=action.name, start=start_frame, action=action)
+    try:
+        strip = track.strips.new(name=action.name, start=start_frame, action=action)
+    except RuntimeError:
+        return {"status": "error", "message": f"Track '{track.name}' has no room for '{action.name}' at frame {start_frame}: "
+                                              "another strip is there. Use another start_frame or track_name."}
+    if getattr(action, "slots", None) and strip.action_slot is None:
+        strip.action_slot = strip.action_suitable_slots[0]
 
-    return {
+    if not any(True for _fc in _get_fcurves(action)):
+        warnings.append(f"Action '{action.name}' has no keyframes.")
+    if track.mute or not ad.use_nla:
+        warnings.append(f"{'Track ' + repr(track.name) if track.mute else 'The NLA of this object'} is muted, so the strip has no effect.")
+    if ad.action:
+        warnings.append(f"'{ad.action.name}' is still the active action of '{object_name}' and plays over the NLA tracks, so the "
+                        "strip is not seen. To see it, clear the active action (animation_data.action = None).")
+
+    return checks.with_warnings({
         "status": "ok",
         "object": object_name,
         "track": track.name,
@@ -280,7 +506,7 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
         "action": action.name,
         "frame_start": strip.frame_start,
         "frame_end": strip.frame_end,
-    }
+    }, warnings)
 
 
 def set_keyframe_handle_type(object_name, data_path, frame, handle_type, index=-1):
@@ -289,35 +515,30 @@ def set_keyframe_handle_type(object_name, data_path, frame, handle_type, index=-
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
-    if obj.animation_data is None or obj.animation_data.action is None:
-        return {"status": "error", "message": f"Object '{object_name}' has no animation data"}
+    handle_type = checks.choice("handle_type", handle_type,
+                                [i.identifier for i in bpy.types.Keyframe.bl_rna.properties["handle_left_type"].enum_items])
+    warnings = []
+    _path, index, curves = _curves_of(obj, data_path, index)
+    keys = _keys_at(curves, frame, warnings)
+    if not keys:
+        return _no_keys(obj, data_path, index, frame)
+    for _fc, kp in keys:
+        kp.handle_left_type = handle_type
+        kp.handle_right_type = handle_type
+    for fc in curves:
+        fc.update()     # puts the handles where the new type wants them
+    other = sorted({kp.interpolation for _fc, kp in keys} - {"BEZIER"})
+    if other:
+        warnings.append(f"The interpolation is {', '.join(other)}; handles only shape BEZIER keys.")
 
-    action = obj.animation_data.action
-    modified = 0
-
-    for fcurve in _get_fcurves(action):
-        if fcurve.data_path != data_path:
-            continue
-        if index >= 0 and fcurve.array_index != index:
-            continue
-
-        for kp in fcurve.keyframe_points:
-            if int(kp.co[0]) == int(frame):
-                kp.handle_left_type = handle_type
-                kp.handle_right_type = handle_type
-                modified += 1
-
-    if modified == 0:
-        return {"status": "error", "message": f"No keyframe found at frame {frame} for '{data_path}'"}
-
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "object": object_name,
         "data_path": data_path,
         "frame": frame,
         "handle_type": handle_type,
-        "keyframes_modified": modified,
-    }
+        "keyframes_modified": len(keys),
+    }, warnings)
 
 
 HANDLERS = {

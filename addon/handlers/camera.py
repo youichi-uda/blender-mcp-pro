@@ -2,27 +2,35 @@ import bpy
 import mathutils
 import math
 
+from . import checks
+
 
 def create_camera(name=None, location=(0, 0, 5), rotation=(0, 0, 0), lens=50.0):
     """Create a camera and add it to the scene."""
     if name is None:
         name = "Camera"
+    checks.text("name", name)
+    location = checks.vector("location", location)
+    rotation = checks.vector("rotation", rotation)
+    checks.number("lens", lens, above=0)
 
+    warnings = []
     cam_data = bpy.data.cameras.new(name=name)
-    cam_data.lens = lens
+    checks.assign(cam_data, "lens", lens, warnings=warnings)
 
     cam_obj = bpy.data.objects.new(name=name, object_data=cam_data)
-    cam_obj.location = (location[0], location[1], location[2])
-    cam_obj.rotation_euler = (rotation[0], rotation[1], rotation[2])
+    cam_obj.location = location
+    cam_obj.rotation_euler = rotation
 
     bpy.context.collection.objects.link(cam_obj)
+    warnings += [checks.differs("name", name, cam_obj.name), checks.seen_note(cam_obj)]
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "name": cam_obj.name,
         "location": list(cam_obj.location),
         "lens": cam_data.lens,
-    }
+    }, warnings)
 
 
 def set_camera_lens(camera_name, lens_type=None, focal_length=None, value=None,
@@ -38,47 +46,64 @@ def set_camera_lens(camera_name, lens_type=None, focal_length=None, value=None,
 
     cam = obj.data
 
-    if lens_type is not None:
-        if lens_type not in ("PERSP", "ORTHO", "PANO"):
-            return {"status": "error", "message": f"Invalid lens_type: {lens_type}. Must be PERSP, ORTHO, or PANO."}
-        cam.type = lens_type
-
     # Support both 'focal_length' and legacy 'value' parameter names
     focal = focal_length if focal_length is not None else value
 
-    if focal is not None:
-        current_type = cam.type
-        if current_type == "PERSP":
-            cam.lens = focal
-        elif current_type == "ORTHO":
-            cam.ortho_scale = focal
+    # Check everything before anything is changed
+    if lens_type is not None:
+        lens_type = checks.choice("lens_type", lens_type, ("PERSP", "ORTHO", "PANO"))
+    for label, number in (("focal_length", focal), ("clip_start", clip_start), ("clip_end", clip_end),
+                          ("sensor_width", sensor_width), ("dof_aperture_fstop", dof_aperture_fstop)):
+        if number is not None:
+            checks.number(label, number, above=0)
+    for label, number in (("shift_x", shift_x), ("shift_y", shift_y)):
+        if number is not None:
+            checks.number(label, number)
+    if dof_focus_distance is not None:
+        checks.number("dof_focus_distance", dof_focus_distance, low=0)
+    near = cam.clip_start if clip_start is None else clip_start
+    far = cam.clip_end if clip_end is None else clip_end
+    if (clip_start is not None or clip_end is not None) and near >= far:
+        raise ValueError(f"clip_start ({near:g}) must be smaller than clip_end ({far:g}), or the camera sees nothing.")
+    focus_obj = None
+    if dof_focus_object is not None:
+        focus_obj = bpy.data.objects.get(dof_focus_object)
+        if focus_obj is None:
+            return {"status": "error", "message": f"DOF focus object '{dof_focus_object}' not found."}
 
-    if clip_start is not None:
-        cam.clip_start = clip_start
-    if clip_end is not None:
-        cam.clip_end = clip_end
-    if shift_x is not None:
-        cam.shift_x = shift_x
-    if shift_y is not None:
-        cam.shift_y = shift_y
-    if sensor_width is not None:
-        cam.sensor_width = sensor_width
+    warnings = []
+    if lens_type is not None:
+        cam.type = lens_type
+    if focal is not None:
+        if cam.type == "PERSP":
+            checks.assign(cam, "lens", focal, "focal_length", warnings)
+        elif cam.type == "ORTHO":
+            checks.assign(cam, "ortho_scale", focal, "focal_length (the orthographic scale)", warnings)
+        else:
+            warnings.append("focal_length is not used by a PANO camera and was not set.")
+
+    for prop, number in (("clip_start", clip_start), ("clip_end", clip_end), ("shift_x", shift_x),
+                         ("shift_y", shift_y), ("sensor_width", sensor_width)):
+        if number is not None:
+            checks.assign(cam, prop, number, warnings=warnings)
+    if sensor_width is not None and cam.sensor_fit == "VERTICAL":
+        warnings.append("The sensor fit is VERTICAL, so the picture depends on the sensor height and sensor_width has no effect.")
 
     # DOF settings
     if dof_focus_distance is not None or dof_focus_object is not None or dof_aperture_fstop is not None:
         cam.dof.use_dof = True
 
         if dof_focus_distance is not None:
-            cam.dof.focus_distance = dof_focus_distance
-        if dof_focus_object is not None:
-            focus_obj = bpy.data.objects.get(dof_focus_object)
-            if focus_obj is None:
-                return {"status": "error", "message": f"DOF focus object '{dof_focus_object}' not found."}
+            checks.assign(cam.dof, "focus_distance", dof_focus_distance, "dof_focus_distance", warnings)
+        if focus_obj is not None:
             cam.dof.focus_object = focus_obj
         if dof_aperture_fstop is not None:
-            cam.dof.aperture_fstop = dof_aperture_fstop
+            checks.assign(cam.dof, "aperture_fstop", dof_aperture_fstop, "dof_aperture_fstop", warnings)
+        if dof_focus_distance is not None and cam.dof.focus_object:
+            warnings.append(f"The camera focuses on the object '{cam.dof.focus_object.name}', so dof_focus_distance has no effect.")
+    warnings.append(checks.shared_note(obj))
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "name": camera_name,
         "type": cam.type,
@@ -93,7 +118,7 @@ def set_camera_lens(camera_name, lens_type=None, focal_length=None, value=None,
         "dof_focus_distance": cam.dof.focus_distance,
         "dof_focus_object": cam.dof.focus_object.name if cam.dof.focus_object else None,
         "dof_aperture_fstop": cam.dof.aperture_fstop,
-    }
+    }, warnings)
 
 
 def set_active_camera(camera_name):
@@ -104,12 +129,20 @@ def set_active_camera(camera_name):
     if obj.type != 'CAMERA':
         return {"status": "error", "message": f"Object '{camera_name}' is not a camera."}
 
-    bpy.context.scene.camera = obj
+    scene = bpy.context.scene
+    scene.camera = obj
 
-    return {
+    warnings = []
+    if scene.objects.get(camera_name) != obj:
+        warnings.append(f"'{camera_name}' is not in the scene '{scene.name}'.")
+    frames = [str(m.frame) for m in scene.timeline_markers if m.camera]
+    if frames:
+        warnings.append(f"Timeline markers with a camera (frame {', '.join(frames[:10])}) switch the active camera "
+                        "when the frame changes or an animation is rendered.")
+    return checks.with_warnings({
         "status": "success",
         "message": f"'{camera_name}' is now the active camera.",
-    }
+    }, warnings)
 
 
 def frame_selected_objects(camera_name, object_names):
@@ -130,33 +163,23 @@ def frame_selected_objects(camera_name, object_names):
     if not targets:
         return {"status": "error", "message": "No objects specified."}
 
-    # Calculate combined bounding box in world space
+    if obj in targets:
+        return {"status": "error", "message": f"Camera '{camera_name}' cannot frame itself."}
+
+    # Combined bounding box in world space
+    bpy.context.view_layer.update()
+    warnings = []
     all_coords = []
     for t in targets:
-        if t.bound_box:
-            for corner in t.bound_box:
-                world_corner = t.matrix_world @ mathutils.Vector(corner)
-                all_coords.append(world_corner)
-        else:
-            all_coords.append(mathutils.Vector(t.location))
-
-    if not all_coords:
-        return {"status": "error", "message": "Could not determine bounding box for the specified objects."}
-
-    bbox_min = mathutils.Vector((
-        min(c.x for c in all_coords),
-        min(c.y for c in all_coords),
-        min(c.z for c in all_coords),
-    ))
-    bbox_max = mathutils.Vector((
-        max(c.x for c in all_coords),
-        max(c.y for c in all_coords),
-        max(c.z for c in all_coords),
-    ))
-
+        all_coords += checks.world_corners(t) or [t.matrix_world.translation.copy()]
+    bbox_min = mathutils.Vector([min(c[i] for c in all_coords) for i in range(3)])
+    bbox_max = mathutils.Vector([max(c[i] for c in all_coords) for i in range(3)])
     center = (bbox_min + bbox_max) / 2.0
-    bbox_size = bbox_max - bbox_min
-    max_extent = max(bbox_size.x, bbox_size.y, bbox_size.z, 0.001)
+    max_extent = max(bbox_max - bbox_min)
+    if max_extent < 1e-6:
+        max_extent = 2.0
+        warnings.append("The listed objects have no size (an empty, a light or an object without geometry): "
+                        "the camera frames a space of 2 m around them.")
 
     # Calculate distance based on camera FOV
     cam = obj.data
@@ -164,22 +187,87 @@ def frame_selected_objects(camera_name, object_names):
     distance = (max_extent / 2.0) / math.tan(fov / 2.0)
     distance *= 1.5  # Add padding
 
-    # Position camera along the direction from center, offset in Y and Z
-    cam_pos = center + mathutils.Vector((0, -distance, distance * 0.5))
-    obj.location = cam_pos
+    # Look at the center from the front (-Y) and above; go back until everything is in the picture
+    back = mathutils.Vector((0, -1, 0.5))
+    distance *= back.length
+    back.normalize()
+    rotation = (-back).to_track_quat('-Z', 'Y')
+    points = [rotation.inverted() @ (c - center) for c in all_coords]
+    if cam.type != 'PANO':
+        distance = _fit(cam, points, distance, warnings)
+    cam_pos = center + back * distance
 
-    # Point camera at center
-    direction = center - cam_pos
-    rot_quat = direction.to_track_quat('-Z', 'Y')
-    obj.rotation_euler = rot_quat.to_euler()
+    scale = obj.scale.copy()
+    obj.matrix_world = mathutils.Matrix.LocRotScale(cam_pos, rotation, obj.matrix_world.to_scale())
+    obj.scale = scale
 
-    return {
+    # What the camera really sees, after constraints and parents
+    bpy.context.view_layer.update()
+    matrix = obj.matrix_world
+    if cam.type != 'PANO' and not _in_picture(cam, [matrix.normalized().inverted() @ c for c in all_coords]):
+        names = ", ".join(c.name for c in obj.constraints if not c.mute)
+        warnings.append(f"Not all of the objects are in the picture of '{camera_name}'"
+                        + (f": its constraints ({names}) move or turn it." if names else "."))
+    ad = obj.animation_data
+    if ad and (ad.action or ad.drivers or len(ad.nla_tracks)):
+        warnings.append(f"'{camera_name}' has keyframes or drivers, which can move it away at the next frame change.")
+
+    return checks.with_warnings({
         "status": "success",
         "camera": camera_name,
-        "position": list(obj.location),
+        "position": list(matrix.translation),
         "framed_objects": object_names,
         "bounding_box_center": list(center),
-    }
+    }, warnings)
+
+
+def _picture(cam):
+    """(left, right, bottom, top) of the picture: at a distance of 1, or the real size when orthographic."""
+    corners = cam.view_frame(scene=bpy.context.scene)
+    depth = 1.0 if cam.type == 'ORTHO' else -corners[0].z
+    xs, ys = [c.x / depth for c in corners], [c.y / depth for c in corners]
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+def _in_picture(cam, points):
+    """True when all points (in camera space) are inside the picture and the clipping range."""
+    left, right, bottom, top = _picture(cam)
+    for p in points:
+        depth = -p.z
+        size = 1.0 if cam.type == 'ORTHO' else depth
+        slack = 1e-3 * abs(size) * (right - left)
+        if not (cam.clip_start <= depth <= cam.clip_end and left * size - slack <= p.x <= right * size + slack
+                and bottom * size - slack <= p.y <= top * size + slack):
+            return False
+    return True
+
+
+def _fit(cam, points, distance, warnings):
+    """The distance from which all points (turned like the camera, around the center) are seen.
+
+    Changes the orthographic scale and the clipping range of the camera when the objects need it.
+    """
+    left, right, bottom, top = _picture(cam)
+    near, far = max(p.z for p in points), min(p.z for p in points)
+    sides = [(p.x, right, p.z) for p in points] + [(-p.x, -left, p.z) for p in points] \
+        + [(p.y, top, p.z) for p in points] + [(-p.y, -bottom, p.z) for p in points]
+    if cam.type == 'ORTHO':
+        used = max((v / limit for v, limit, _z in sides if limit > 0), default=0)
+        if used > 1 or 0 < used < 0.25:
+            checks.assign(cam, "ortho_scale", cam.ortho_scale * used * 1.1, warnings=warnings)
+            warnings.append(f"ortho_scale was set to {cam.ortho_scale:.4g} to fit the objects.")
+        distance = max(distance, near * 1.1)
+    else:
+        needed = max((z + v / limit for v, limit, z in sides if limit > 0), default=0)
+        if needed > distance:
+            distance = max(z + v / (limit * 0.95) for v, limit, z in sides if limit > 0)
+    if distance - near < cam.clip_start:
+        cam.clip_start = (distance - near) / 2
+        warnings.append(f"clip_start was set to {cam.clip_start:.4g}: the objects are nearer than it was.")
+    if distance - far > cam.clip_end:
+        cam.clip_end = (distance - far) * 1.5
+        warnings.append(f"clip_end was set to {cam.clip_end:.4g}: the objects are farther than it was.")
+    return distance
 
 
 def add_camera_track_to(camera_name, target_object):
@@ -194,21 +282,44 @@ def add_camera_track_to(camera_name, target_object):
     if target is None:
         return {"status": "error", "message": f"Target object '{target_object}' not found."}
 
+    if target == obj:
+        return {"status": "error", "message": f"Camera '{camera_name}' cannot track itself."}
+
     constraint = obj.constraints.new(type='TRACK_TO')
     constraint.target = target
     constraint.track_axis = 'TRACK_NEGATIVE_Z'
     constraint.up_axis = 'UP_Y'
 
-    return {
+    warnings = []
+    tracks = [c for c in obj.constraints if c.type == 'TRACK_TO']
+    if len(tracks) > 1:
+        warnings.append(f"'{camera_name}' now has {len(tracks)} Track To constraints "
+                        f"({', '.join(c.target.name if c.target else 'no target' for c in tracks)}); the last one decides.")
+    bpy.context.view_layer.update()
+    to_target = target.matrix_world.translation - obj.matrix_world.translation
+    looks = obj.matrix_world.to_quaternion() @ mathutils.Vector((0, 0, -1))
+    if to_target.length < 1e-6 or looks.angle(to_target) > 0.01:
+        warnings.append(f"'{camera_name}' does not point at '{target_object}' now: they are at the same place, depend on each "
+                        "other, or the camera is not in this view layer.")
+
+    return checks.with_warnings({
         "status": "success",
         "message": f"Track To constraint added to '{camera_name}' targeting '{target_object}'.",
         "camera": camera_name,
         "target": target_object,
-    }
+    }, warnings)
+
+
+def _rotation(obj):
+    """The local rotation as Euler angles, also for an object in quaternion or axis-angle mode."""
+    if obj.rotation_mode in ('QUATERNION', 'AXIS_ANGLE'):
+        return list(obj.matrix_basis.to_euler())
+    return list(obj.rotation_euler)
 
 
 def list_cameras():
-    """Return a list of all camera objects in the scene."""
+    """Return a list of all camera objects in the file."""
+    bpy.context.view_layer.update()
     active_camera = bpy.context.scene.camera
     cameras = []
 
@@ -216,10 +327,13 @@ def list_cameras():
         if obj.type == 'CAMERA':
             cameras.append({
                 "name": obj.name,
+                "type": obj.data.type,
                 "location": list(obj.location),
-                "rotation": list(obj.rotation_euler),
+                "rotation": _rotation(obj),
+                "world_location": list(obj.matrix_world.translation),
                 "focal_length": obj.data.lens,
                 "is_active": (obj == active_camera),
+                "in_scene": bpy.context.scene.objects.get(obj.name) == obj,
             })
 
     return {
@@ -237,6 +351,7 @@ def get_camera_info(camera_name):
     if obj.type != 'CAMERA':
         return {"status": "error", "message": f"Object '{camera_name}' is not a camera."}
 
+    bpy.context.view_layer.update()
     cam = obj.data
     constraints_info = []
     for c in obj.constraints:
@@ -257,7 +372,9 @@ def get_camera_info(camera_name):
         "shift_x": cam.shift_x,
         "shift_y": cam.shift_y,
         "location": list(obj.location),
-        "rotation": list(obj.rotation_euler),
+        "rotation": _rotation(obj),
+        "world_location": list(obj.matrix_world.translation),
+        "world_rotation": list(obj.matrix_world.to_euler()),
         "dof": {
             "enabled": cam.dof.use_dof,
             "focus_distance": cam.dof.focus_distance,

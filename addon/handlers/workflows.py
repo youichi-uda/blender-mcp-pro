@@ -9,7 +9,7 @@ import math
 import bpy
 import mathutils
 
-from . import export_utils
+from . import batch, checks, export_utils, framing, io_handlers, render
 
 
 # ============================================================
@@ -125,8 +125,8 @@ def create_pbr_material(preset, name=None, base_color=None, object_name=None):
     Args:
         preset: Preset name.
         name: Material name (defaults to preset name).
-        base_color: Override base color [r, g, b, a] (0.0-1.0).
-        object_name: If provided, assign the material to this object.
+        base_color: Override base color [r, g, b] or [r, g, b, a] (0.0-1.0). Neon also glows in it.
+        object_name: If provided, put the material in the first slot of this object.
     """
     if preset not in _PBR_PRESETS:
         return {
@@ -136,8 +136,17 @@ def create_pbr_material(preset, name=None, base_color=None, object_name=None):
         }
 
     params = dict(_PBR_PRESETS[preset])
+    if name is not None:
+        checks.text("name", name)
     if base_color is not None:
-        params["base_color"] = tuple(base_color)
+        params["base_color"] = tuple(checks.color("base_color", base_color))
+        if "emission_color" in params:
+            params["emission_color"] = params["base_color"]
+    obj = None
+    if object_name is not None:
+        obj = checks.find_object(object_name)
+        if not hasattr(obj.data, "materials"):
+            raise ValueError(f"Object '{object_name}' is a {obj.type} and cannot have materials.")
 
     mat_name = name or f"{preset.replace('_', ' ').title()}"
     mat = bpy.data.materials.new(name=mat_name)
@@ -145,6 +154,7 @@ def create_pbr_material(preset, name=None, base_color=None, object_name=None):
 
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
     if bsdf is None:
+        bpy.data.materials.remove(mat)
         return {"status": "error", "message": "Could not find Principled BSDF node"}
 
     # Map param names to Blender 4.x input names
@@ -173,33 +183,20 @@ def create_pbr_material(preset, name=None, base_color=None, object_name=None):
         "Transmission Weight": "Transmission",
         "Specular IOR Level": "Specular",
         "Subsurface Weight": "Subsurface",
-        "Coat Weight": "Coat",
-        "Coat Roughness": "Coat Roughness",
+        "Coat Weight": "Clearcoat",
+        "Coat Roughness": "Clearcoat Roughness",
         "Sheen Weight": "Sheen",
-        "Sheen Roughness": "Sheen Roughness",
+        "Emission Color": "Emission",
     }
 
+    applied, warnings = [], []
     for key, value in params.items():
-        input_name = input_map.get(key)
-        if input_name is None:
-            continue
-
-        socket = bsdf.inputs.get(input_name)
+        socket = bsdf.inputs.get(input_map[key]) or bsdf.inputs.get(fallback_map.get(input_map[key], ""))
         if socket is None:
-            # Try fallback name
-            fb = fallback_map.get(input_name)
-            if fb:
-                socket = bsdf.inputs.get(fb)
-        if socket is None:
+            warnings.append(f"{key} was left out: the Principled BSDF of this version of Blender does not have it.")
             continue
-
-        try:
-            if isinstance(value, (list, tuple)):
-                socket.default_value = value
-            else:
-                socket.default_value = value
-        except (TypeError, AttributeError):
-            pass
+        checks.assign(socket, "default_value", value, key, warnings)
+        applied.append(key)
 
     # Handle glass/water — need to set blend mode for EEVEE
     if params.get("transmission_weight", 0) > 0:
@@ -212,20 +209,15 @@ def create_pbr_material(preset, name=None, base_color=None, object_name=None):
         "status": "success",
         "material_name": mat.name,
         "preset": preset,
-        "params_applied": list(params.keys()),
+        "params_applied": applied,
     }
 
     # Optionally assign to object
-    if object_name:
-        obj = bpy.data.objects.get(object_name)
-        if obj and hasattr(obj.data, "materials"):
-            if obj.data.materials:
-                obj.data.materials[0] = mat
-            else:
-                obj.data.materials.append(mat)
-            result["assigned_to"] = object_name
+    if obj is not None:
+        warnings += batch.set_first_material(obj, mat) + [batch.shares_first_material([obj])]
+        result["assigned_to"] = object_name
 
-    return result
+    return checks.with_warnings(result, warnings)
 
 
 # ============================================================
@@ -242,7 +234,8 @@ def setup_studio_render(
 ):
     """Set up a complete studio render environment in one command.
 
-    Creates three-point lighting, positions camera, configures Cycles render.
+    Creates three-point lighting, positions the camera so that all of the subject
+    is in the picture, configures Cycles render.
 
     style:
     - PRODUCT: Clean product shot (soft key, fill, rim + ground plane)
@@ -257,21 +250,23 @@ def setup_studio_render(
         transparent_background: If True, render with transparent background.
     """
     scene = bpy.context.scene
+    frame = render.Frame(resolution_x, resolution_y, samples)
+    style = checks.text("style", style).strip().upper()
 
     # Determine subject position and size
-    if subject_name:
+    if subject_name is not None:
         subject = bpy.data.objects.get(subject_name)
         if subject is None:
             return {"status": "error", "message": f"Object '{subject_name}' not found"}
-        center = subject.matrix_world.translation.copy()
-        dims = subject.dimensions
-        max_dim = max(dims)
+        corners = framing.world_corners(subject)
+        center, dims = framing.center_and_size(corners)
     else:
         center = mathutils.Vector((0, 0, 0))
-        max_dim = 2.0
-
+        dims = mathutils.Vector((2, 2, 0))
+        corners = []
+    max_dim = max(dims)
     dist = max_dim * 3.0
-    height = max_dim * 0.7
+    earlier = [obj.name for obj in scene.objects if obj.type == 'LIGHT' and obj.name.startswith("Studio_")]
 
     # Style parameters
     styles = {
@@ -296,6 +291,13 @@ def setup_studio_render(
         return {"status": "error", "message": f"Unknown style '{style}'. Valid: {list(styles.keys())}"}
 
     s = styles[style]
+    warnings = []
+    if earlier:
+        warnings.append(f"Lights of an earlier call are still in the scene and add to the new ones: {export_utils._names(earlier)}. "
+                        "Delete them if you want only the new setup.")
+    if subject_name is not None and not 1 <= max_dim <= 4:
+        warnings.append(f"The lights have the energy for a subject of about 2 m, and this one is {max_dim:.3g} m. For the same brightness "
+                        f"multiply the energy of the three lights by {(max_dim / 2) ** 2:.3g}.")
     created_objects = []
 
     # --- Create lights ---
@@ -311,7 +313,7 @@ def setup_studio_render(
     key_data.color = s["key_color"]
     key_data.size = max_dim * 1.0
     key_obj = bpy.data.objects.new("Studio_Key", key_data)
-    bpy.context.collection.objects.link(key_obj)
+    scene.collection.objects.link(key_obj)
     key_obj.location = key_loc
     direction = center - mathutils.Vector(key_loc)
     key_obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
@@ -328,7 +330,7 @@ def setup_studio_render(
     fill_data.energy = s["fill_energy"]
     fill_data.size = max_dim * 1.5
     fill_obj = bpy.data.objects.new("Studio_Fill", fill_data)
-    bpy.context.collection.objects.link(fill_obj)
+    scene.collection.objects.link(fill_obj)
     fill_obj.location = fill_loc
     direction = center - mathutils.Vector(fill_loc)
     fill_obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
@@ -345,7 +347,7 @@ def setup_studio_render(
     rim_data.color = s["rim_color"]
     rim_data.size = max_dim * 0.8
     rim_obj = bpy.data.objects.new("Studio_Rim", rim_data)
-    bpy.context.collection.objects.link(rim_obj)
+    scene.collection.objects.link(rim_obj)
     rim_obj.location = rim_loc
     direction = center - mathutils.Vector(rim_loc)
     rim_obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
@@ -355,21 +357,27 @@ def setup_studio_render(
     cam_data = bpy.data.cameras.new("Studio_Camera")
     cam_data.lens = s["camera_fov"]
     cam_data.clip_end = 1000
+    framing.set_clipping(cam_data, max_dim, dist)
     cam_obj = bpy.data.objects.new("Studio_Camera", cam_data)
-    bpy.context.collection.objects.link(cam_obj)
+    scene.collection.objects.link(cam_obj)
+
+    # --- Render settings --- (the resolution decides what the camera sees)
+    frame.engine = "CYCLES"
+    frame.apply(scene)
+    scene.cycles.use_denoising = True
+    scene.render.film_transparent = bool(transparent_background)
+    device, note = _use_gpu(scene)
 
     cam_angle = math.radians(30)
-    cam_loc = (
-        center.x + dist * math.cos(cam_angle),
-        center.y - dist * math.sin(cam_angle),
-        center.z + max_dim * s["camera_height_mult"],
-    )
-    cam_obj.location = cam_loc
-    direction = center - mathutils.Vector(cam_loc)
-    cam_obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
+    cam_offset = mathutils.Vector((dist * math.cos(cam_angle), -dist * math.sin(cam_angle), max_dim * s["camera_height_mult"]))
+    framing.look_at(cam_obj, center + cam_offset, center)
+    while corners and not framing.sees_all(scene, cam_obj, corners) and cam_offset.length < max_dim * 1000:
+        cam_offset *= 1.05
+        framing.look_at(cam_obj, center + cam_offset, center)
+    framing.set_clipping(cam_data, max_dim, cam_offset.length)
 
-    # Add Track To constraint for stable framing
-    if subject_name:
+    # Add Track To constraint for stable framing (it aims at the origin of the subject)
+    if subject_name is not None and (subject.matrix_world.translation - center).length < 0.01 * max_dim:
         track = cam_obj.constraints.new(type='TRACK_TO')
         track.target = subject
         track.track_axis = 'TRACK_NEGATIVE_Z'
@@ -380,12 +388,14 @@ def setup_studio_render(
 
     # --- Ground plane (PRODUCT style only) ---
     if style == "PRODUCT":
-        bpy.ops.mesh.primitive_plane_add(
-            size=max_dim * 10,
-            location=(center.x, center.y, center.z - dims.z / 2 if subject_name else 0),
-        )
-        ground = bpy.context.active_object
-        ground.name = "Studio_Ground"
+        half = max_dim * 5
+        mesh = bpy.data.meshes.new("Studio_Ground")
+        mesh.from_pydata([(-half, -half, 0), (half, -half, 0), (half, half, 0), (-half, half, 0)], [], [(0, 1, 2, 3)])
+        for loop, uv in zip(mesh.uv_layers.new(name="UVMap").data, ((0, 0), (1, 0), (1, 1), (0, 1))):
+            loop.uv = uv
+        ground = bpy.data.objects.new("Studio_Ground", mesh)
+        scene.collection.objects.link(ground)
+        ground.location = (center.x, center.y, center.z - dims.z / 2)
         # White matte material
         ground_mat = bpy.data.materials.new("Studio_Ground_Mat")
         ground_mat.use_nodes = True
@@ -396,37 +406,47 @@ def setup_studio_render(
         ground.data.materials.append(ground_mat)
         created_objects.append(ground.name)
 
-    # --- Render settings ---
-    scene.render.engine = 'CYCLES'
-    scene.cycles.samples = samples
-    scene.cycles.use_denoising = True
-    scene.render.resolution_x = resolution_x
-    scene.render.resolution_y = resolution_y
-    scene.render.resolution_percentage = 100
-    scene.render.film_transparent = transparent_background
-
-    # Use GPU if available
-    prefs = bpy.context.preferences.addons.get('cycles')
-    if prefs:
-        try:
-            prefs.preferences.compute_device_type = 'CUDA'
-        except TypeError:
-            try:
-                prefs.preferences.compute_device_type = 'OPTIX'
-            except TypeError:
-                pass
-        scene.cycles.device = 'GPU'
-
-    return {
+    return checks.with_warnings({
         "status": "success",
         "style": style,
         "subject": subject_name,
         "created_objects": created_objects,
         "render_engine": "CYCLES",
-        "resolution": f"{resolution_x}x{resolution_y}",
-        "samples": samples,
+        "resolution": f"{scene.render.resolution_x}x{scene.render.resolution_y}",
+        "samples": frame.samples,
         "transparent_background": transparent_background,
-    }
+        "device": device,
+    }, warnings + frame.warnings + [note])
+
+
+def _use_gpu(scene):
+    """Render on the GPU when there is one. Returns (device, what changed in the preferences or None).
+
+    The choice in Edit > Preferences > System stays. Only when there is none, or
+    this computer has no device for it, the first type that works is set.
+    """
+    addon = bpy.context.preferences.addons.get('cycles')
+    if addon is None:
+        return scene.cycles.device, None
+    cycles = addon.preferences
+
+    def gpus(kind):
+        try:
+            return [d for d in cycles.get_devices_for_type(kind) if d.type == kind]
+        except (AttributeError, TypeError, ValueError):     # not in this version or on this system
+            return []
+
+    chosen = cycles.compute_device_type
+    if chosen != 'NONE' and gpus(chosen):
+        scene.cycles.device = 'GPU' if any(d.use for d in gpus(chosen)) else 'CPU'
+        return scene.cycles.device, None
+    for kind in ('CUDA', 'OPTIX', 'HIP', 'METAL', 'ONEAPI'):
+        if gpus(kind):
+            cycles.compute_device_type = kind
+            scene.cycles.device = 'GPU'
+            return 'GPU', f"Set the Cycles render device in the preferences from {chosen} to {kind}, because this computer has one."
+    scene.cycles.device = 'CPU'
+    return 'CPU', None
 
 
 # ============================================================
@@ -463,10 +483,14 @@ def prepare_for_export(
     """
     bpy.context.view_layer.update()     # objects linked a moment ago are missing without this
     layer_objects = bpy.context.view_layer.objects
+    format = checks.text("format", format).strip().lstrip(".").upper()
+    if format not in {"GLTF", "GLB", *io_handlers._EXPORTERS}:
+        return {"status": "error", "message": f"Unsupported export format: {format}. Use one of GLB, GLTF, "
+                                              f"{', '.join(io_handlers._EXPORTERS)}."}
     errors = []
-    if object_names:
+    if object_names is not None:        # an empty list must not mean all objects
         targets = []
-        for name in dict.fromkeys(object_names):
+        for name in checks.unique("object_names", object_names):
             obj = bpy.data.objects.get(name)
             if obj is None:
                 errors.append(f"Object '{name}' not found")
@@ -478,9 +502,8 @@ def prepare_for_export(
         targets = [obj for obj in layer_objects if obj.type == 'MESH']
 
     if not targets:
-        return {"status": "error", "message": "No mesh objects found", "errors": errors}
+        return {"status": "error", "message": " ".join(errors) or "No mesh objects found", "errors": errors}
 
-    format = format.upper()
     if triangulate is None:
         triangulate = format in ("FBX", "GLTF", "GLB")
 

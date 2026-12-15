@@ -5,6 +5,12 @@ Provides functions to create, inspect, and manipulate Geometry Nodes modifiers a
 
 import bpy
 
+from . import checks
+
+
+def _fail(exc):
+    return {"status": "error", "message": str(exc.args[0] if exc.args else exc)}
+
 
 def _sock(sockets, name):
     """Return the enabled socket called `name` (some nodes have one socket per data type)."""
@@ -73,6 +79,24 @@ def _set_modifier_input(modifier, identifier, value):
     modifier.id_data.update_tag()
 
 
+def _instance_count(obj):
+    """Instances that the object shows in this view layer."""
+    obj.update_tag()
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    return sum(1 for inst in depsgraph.object_instances
+               if inst.is_instance and inst.parent and inst.parent.original == obj)
+
+
+def _own_transform_note(obj):
+    """The copies use the mesh of the object without its scale and rotation."""
+    _loc, rot, scale = obj.matrix_world.decompose()
+    if any(abs(v - 1) > 1e-4 for v in scale) or any(abs(a) > 1e-4 for a in rot.to_euler()):
+        return (f"'{obj.name}' has its own scale or rotation. The copies use its geometry without them; "
+                "apply the transforms first if they should count.")
+    return None
+
+
 def get_geometry_nodes_status(object_name):
     """Check if an object has Geometry Nodes modifiers and return their info."""
     obj = bpy.data.objects.get(object_name)
@@ -106,16 +130,10 @@ def get_node_group_info(node_group_name):
     for node in node_group.nodes:
         inputs = []
         for inp in node.inputs:
-            input_data = {"name": inp.name, "type": inp.type}
+            input_data = {"name": inp.name, "type": inp.type,
+                          "identifier": inp.identifier, "enabled": inp.enabled}
             if hasattr(inp, "default_value"):
-                try:
-                    val = inp.default_value
-                    if hasattr(val, "__len__"):
-                        input_data["default_value"] = list(val)
-                    else:
-                        input_data["default_value"] = val
-                except Exception:
-                    pass
+                input_data["default_value"] = checks.plain(inp.default_value)
             inputs.append(input_data)
 
         outputs = []
@@ -136,8 +154,10 @@ def get_node_group_info(node_group_name):
         links_info.append({
             "from_node": link.from_node.name,
             "from_socket": link.from_socket.name,
+            "from_socket_index": list(link.from_node.outputs).index(link.from_socket),
             "to_node": link.to_node.name,
             "to_socket": link.to_socket.name,
+            "to_socket_index": list(link.to_node.inputs).index(link.to_socket),
         })
 
     # Group inputs and outputs
@@ -175,10 +195,16 @@ def create_geometry_nodes_modifier(object_name, node_group_name=None):
     if not obj:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
-    modifier = obj.modifiers.new(name="GeometryNodes", type='NODES')
+    existing = bpy.data.node_groups.get(node_group_name) if node_group_name else None
+    if existing is not None and existing.bl_idname != "GeometryNodeTree":
+        return {"status": "error", "message": f"Node group '{node_group_name}' is a {existing.bl_idname}, not a Geometry Nodes group"}
 
-    if node_group_name and node_group_name in bpy.data.node_groups:
-        modifier.node_group = bpy.data.node_groups[node_group_name]
+    modifier = obj.modifiers.new(name="GeometryNodes", type='NODES')
+    if modifier is None:
+        return {"status": "error", "message": f"Object '{object_name}' ({obj.type}) cannot have a Geometry Nodes modifier"}
+
+    if existing is not None:
+        modifier.node_group = existing
     else:
         # Create a new node group
         ng = bpy.data.node_groups.new(name=node_group_name or "Geometry Nodes", type='GeometryNodeTree')
@@ -208,6 +234,7 @@ def create_geometry_nodes_modifier(object_name, node_group_name=None):
         "status": "ok",
         "modifier_name": modifier.name,
         "node_group_name": modifier.node_group.name,
+        "node_group_created": existing is None,
     }
 
 
@@ -217,21 +244,24 @@ def add_geometry_node(node_group_name, node_type, location=(0, 0), name=None):
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
 
+    location = checks.vector("location", location, 2)
     try:
         node = node_group.nodes.new(type=node_type)
     except RuntimeError as e:
         return {"status": "error", "message": f"Failed to create node of type '{node_type}': {str(e)}"}
 
-    node.location = (location[0], location[1])
+    node.location = location
+    warnings = []
     if name:
         node.name = name
         node.label = name
+        warnings.append(checks.differs("name", name, node.name))
 
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "node_name": node.name,
         "node_type": node.bl_idname,
-    }
+    }, warnings)
 
 
 def connect_gn_nodes(node_group_name, from_node, from_socket, to_node, to_socket):
@@ -248,34 +278,18 @@ def connect_gn_nodes(node_group_name, from_node, from_socket, to_node, to_socket
     if not dst_node:
         return {"status": "error", "message": f"Destination node '{to_node}' not found"}
 
-    # Resolve from_socket
-    if isinstance(from_socket, int):
-        if from_socket < len(src_node.outputs):
-            out_socket = src_node.outputs[from_socket]
-        else:
-            return {"status": "error", "message": f"Output socket index {from_socket} out of range on '{from_node}'"}
-    else:
-        out_socket = src_node.outputs.get(from_socket)
-        if not out_socket:
-            return {"status": "error", "message": f"Output socket '{from_socket}' not found on '{from_node}'"}
+    warnings = []
+    try:
+        out_socket = checks.socket(src_node.outputs, from_socket, from_node, warnings)
+        in_socket = checks.socket(dst_node.inputs, to_socket, to_node, warnings)
+        checks.link_sockets(node_group, out_socket, in_socket, warnings)
+    except (KeyError, ValueError) as e:
+        return _fail(e)
 
-    # Resolve to_socket
-    if isinstance(to_socket, int):
-        if to_socket < len(dst_node.inputs):
-            in_socket = dst_node.inputs[to_socket]
-        else:
-            return {"status": "error", "message": f"Input socket index {to_socket} out of range on '{to_node}'"}
-    else:
-        in_socket = dst_node.inputs.get(to_socket)
-        if not in_socket:
-            return {"status": "error", "message": f"Input socket '{to_socket}' not found on '{to_node}'"}
-
-    node_group.links.new(out_socket, in_socket)
-
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "message": f"Connected '{from_node}'.'{out_socket.name}' -> '{to_node}'.'{in_socket.name}'",
-    }
+    }, warnings)
 
 
 def set_gn_node_input(node_group_name, node_name, input_name, value):
@@ -288,32 +302,44 @@ def set_gn_node_input(node_group_name, node_name, input_name, value):
     if not node:
         return {"status": "error", "message": f"Node '{node_name}' not found"}
 
-    # Resolve input socket
-    if isinstance(input_name, int):
-        if input_name < len(node.inputs):
-            socket = node.inputs[input_name]
-        else:
-            return {"status": "error", "message": f"Input index {input_name} out of range on '{node_name}'"}
-    else:
-        socket = node.inputs.get(input_name)
-        if not socket:
-            return {"status": "error", "message": f"Input '{input_name}' not found on '{node_name}'"}
-
-    if not hasattr(socket, "default_value"):
-        return {"status": "error", "message": f"Input '{socket.name}' on '{node_name}' has no default_value"}
-
+    warnings = []
     try:
-        if isinstance(value, (list, tuple)):
-            socket.default_value = type(socket.default_value)(value)
-        else:
-            _set_default(socket, value)
-    except Exception as e:
-        return {"status": "error", "message": f"Failed to set value: {str(e)}"}
+        socket = checks.socket(node.inputs, input_name, node_name, warnings)
+        actual = checks.set_socket(socket, value, f"Input '{socket.name}' on '{node_name}'", warnings)
+    except (KeyError, ValueError, TypeError) as e:
+        return _fail(e)
 
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "message": f"Set '{node_name}'.'{socket.name}' to {value}",
-    }
+        "value": actual,
+    }, warnings)
+
+
+_SOCKET_TYPES = {
+    "FLOAT": "NodeSocketFloat",
+    "INT": "NodeSocketInt",
+    "VECTOR": "NodeSocketVector",
+    "BOOLEAN": "NodeSocketBool",
+    "RGBA": "NodeSocketColor",
+    "STRING": "NodeSocketString",
+    "OBJECT": "NodeSocketObject",
+    "COLLECTION": "NodeSocketCollection",
+    "MATERIAL": "NodeSocketMaterial",
+    "GEOMETRY": "NodeSocketGeometry",
+}
+
+
+def _group_sockets(node_group, in_out):
+    if hasattr(node_group, "interface"):
+        return [i for i in node_group.interface.items_tree if getattr(i, "in_out", None) == in_out]
+    return list(node_group.inputs if in_out == 'INPUT' else node_group.outputs)
+
+
+def _same_name_note(node_group, in_out, name):
+    if any(s.name == name for s in _group_sockets(node_group, in_out)):
+        return f"The group already had an {in_out.lower()} named '{name}'; now there are two with this name."
+    return None
 
 
 def add_gn_group_input(node_group_name, input_name, input_type, default_value=None):
@@ -322,22 +348,14 @@ def add_gn_group_input(node_group_name, input_name, input_type, default_value=No
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
 
-    type_map = {
-        "FLOAT": "NodeSocketFloat",
-        "INT": "NodeSocketInt",
-        "VECTOR": "NodeSocketVector",
-        "BOOLEAN": "NodeSocketBool",
-        "RGBA": "NodeSocketColor",
-        "STRING": "NodeSocketString",
-        "OBJECT": "NodeSocketObject",
-        "COLLECTION": "NodeSocketCollection",
-        "MATERIAL": "NodeSocketMaterial",
-        "GEOMETRY": "NodeSocketGeometry",
-    }
 
-    socket_type = type_map.get(input_type)
+    socket_type = _SOCKET_TYPES.get(input_type)
     if not socket_type:
-        return {"status": "error", "message": f"Unknown input type '{input_type}'. Valid types: {list(type_map.keys())}"}
+        return {"status": "error", "message": f"Unknown input type '{input_type}'. Valid types: {list(_SOCKET_TYPES)}"}
+    warnings = [_same_name_note(node_group, 'INPUT', checks.text("input_name", input_name))]
+    if default_value is not None:
+        default_value = checks.socket_value(
+            {"FLOAT": "VALUE"}.get(input_type, input_type), f"default_value of '{input_name}'", default_value, warnings)
 
     try:
         # Blender 4.x
@@ -348,29 +366,23 @@ def add_gn_group_input(node_group_name, input_name, input_type, default_value=No
         # Blender 3.x fallback
         new_input = node_group.inputs.new(socket_type, input_name)
 
-    if default_value is not None and hasattr(new_input, "default_value"):
-        try:
-            if isinstance(default_value, (list, tuple)):
-                new_input.default_value = type(new_input.default_value)(default_value)
-            else:
-                _set_default(new_input, default_value)
-        except Exception:
-            pass
+    if default_value is not None:
+        new_input.default_value = default_value
 
     # Modifiers that already use this group keep the value the socket had when
     # it was created (0 / empty), not the default set just now. Push the
     # default into them so the new input takes effect.
     updated = []
     identifier = getattr(new_input, "identifier", None)
-    if default_value is not None and identifier and hasattr(new_input, "default_value"):
+    if default_value is not None and identifier:
         for o in bpy.data.objects:
             for m in o.modifiers:
                 if m.type == 'NODES' and m.node_group == node_group:
                     try:
                         _set_modifier_input(m, identifier, new_input.default_value)
                         updated.append(f"{o.name}/{m.name}")
-                    except Exception:
-                        pass
+                    except Exception as e:  # noqa: BLE001
+                        warnings.append(f"The modifier {o.name}/{m.name} did not take the default value: {e}")
 
     result = {
         "status": "ok",
@@ -379,7 +391,7 @@ def add_gn_group_input(node_group_name, input_name, input_type, default_value=No
     }
     if updated:
         result["modifiers_updated"] = updated
-    return result
+    return checks.with_warnings(result, warnings)
 
 
 def add_gn_group_output(node_group_name, output_name, output_type):
@@ -388,22 +400,11 @@ def add_gn_group_output(node_group_name, output_name, output_type):
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
 
-    type_map = {
-        "FLOAT": "NodeSocketFloat",
-        "INT": "NodeSocketInt",
-        "VECTOR": "NodeSocketVector",
-        "BOOLEAN": "NodeSocketBool",
-        "RGBA": "NodeSocketColor",
-        "STRING": "NodeSocketString",
-        "OBJECT": "NodeSocketObject",
-        "COLLECTION": "NodeSocketCollection",
-        "MATERIAL": "NodeSocketMaterial",
-        "GEOMETRY": "NodeSocketGeometry",
-    }
 
-    socket_type = type_map.get(output_type)
+    socket_type = _SOCKET_TYPES.get(output_type)
     if not socket_type:
-        return {"status": "error", "message": f"Unknown output type '{output_type}'. Valid types: {list(type_map.keys())}"}
+        return {"status": "error", "message": f"Unknown output type '{output_type}'. Valid types: {list(_SOCKET_TYPES)}"}
+    warnings = [_same_name_note(node_group, 'OUTPUT', checks.text("output_name", output_name))]
 
     try:
         # Blender 4.x
@@ -414,15 +415,15 @@ def add_gn_group_output(node_group_name, output_name, output_type):
         # Blender 3.x fallback
         node_group.outputs.new(socket_type, output_name)
 
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "output_name": output_name,
         "socket_type": socket_type,
-    }
+    }, warnings)
 
 
 def list_gn_node_types():
-    """Return a categorized dictionary of available geometry node types."""
+    """Return a categorized dictionary of common geometry node types."""
     return {
         "status": "ok",
         "node_types": {
@@ -467,10 +468,9 @@ def list_gn_node_types():
                 "GeometryNodeCaptureAttribute": "Capture Attribute",
             },
             "Math": {
-                "GeometryNodeMath": "Math (GN)",
                 "ShaderNodeMath": "Math",
                 "ShaderNodeVectorMath": "Vector Math",
-                "GeometryNodeBooleanMath": "Boolean Math",
+                "FunctionNodeBooleanMath": "Boolean Math",
                 "FunctionNodeCompare": "Compare",
             },
             "Utilities": {
@@ -492,16 +492,10 @@ def get_gn_node_tree(node_group_name):
     for node in node_group.nodes:
         inputs = []
         for inp in node.inputs:
-            input_data = {"name": inp.name, "type": inp.type, "is_linked": inp.is_linked}
+            input_data = {"name": inp.name, "type": inp.type, "is_linked": inp.is_linked,
+                          "identifier": inp.identifier, "enabled": inp.enabled}
             if hasattr(inp, "default_value"):
-                try:
-                    val = inp.default_value
-                    if hasattr(val, "__len__"):
-                        input_data["default_value"] = list(val)
-                    else:
-                        input_data["default_value"] = val
-                except Exception:
-                    pass
+                input_data["default_value"] = checks.plain(inp.default_value)
             inputs.append(input_data)
 
         outputs = []
@@ -535,6 +529,26 @@ def get_gn_node_tree(node_group_name):
     }
 
 
+def _realize_at_output(node_group):
+    """Put a Realize Instances node before the output of the group; returns a function that takes it out again.
+
+    Blender applies only the mesh of the result, so instances would be lost without a word.
+    """
+    outputs = [n for n in node_group.nodes if n.bl_idname == 'NodeGroupOutput' and n.is_active_output]
+    inp = next((s for s in outputs[0].inputs if s.type == 'GEOMETRY'), None) if outputs else None
+    if inp is None or not inp.is_linked or node_group.library:
+        return None
+    source = inp.links[0].from_socket
+    node = node_group.nodes.new('GeometryNodeRealizeInstances')
+    node_group.links.new(source, node.inputs['Geometry'])
+    node_group.links.new(node.outputs['Geometry'], inp)
+
+    def undo():
+        node_group.links.new(source, inp)
+        node_group.nodes.remove(node)
+    return undo
+
+
 def apply_geometry_nodes(object_name, modifier_name=None):
     """Apply a Geometry Nodes modifier on an object."""
     obj = bpy.data.objects.get(object_name)
@@ -558,10 +572,19 @@ def apply_geometry_nodes(object_name, modifier_name=None):
             return {"status": "error", "message": f"No Geometry Nodes modifier found on '{object_name}'"}
 
     mod_name = mod.name
+    warnings = []
+    above = list(obj.modifiers)[:list(obj.modifiers).index(mod)]
+    if above:
+        warnings.append(f"'{mod_name}' was not the first modifier; the result may differ, because "
+                        f"{', '.join(m.name for m in above)} had not been applied before it.")
+    instances = _instance_count(obj)
 
-    # Set active object and apply with context override
-    bpy.context.view_layer.objects.active = obj
+    # modifier_apply needs the object to be the active one
+    view_layer = bpy.context.view_layer
+    active = view_layer.objects.active
+    undo = _realize_at_output(mod.node_group) if obj.type == 'MESH' and mod.node_group else None
     try:
+        view_layer.objects.active = obj
         if hasattr(bpy.context, "temp_override"):
             with bpy.context.temp_override(object=obj):
                 bpy.ops.object.modifier_apply(modifier=mod_name)
@@ -570,11 +593,20 @@ def apply_geometry_nodes(object_name, modifier_name=None):
             bpy.ops.object.modifier_apply(override, modifier=mod_name)
     except RuntimeError as e:
         return {"status": "error", "message": f"Failed to apply modifier '{mod_name}': {str(e)}"}
+    finally:
+        if undo:
+            undo()
+        if view_layer.objects.active != active:
+            view_layer.objects.active = active
+    if obj.modifiers.get(mod_name) is not None:
+        return {"status": "error", "message": f"Blender did not apply modifier '{mod_name}'"}
+    if instances and undo:
+        warnings.append(f"The modifier made {instances} instances; they are real geometry of '{object_name}' now.")
 
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "message": f"Applied modifier '{mod_name}' on '{object_name}'",
-    }
+    }, warnings)
 
 
 def remove_geometry_node(node_group_name, node_name):
@@ -593,6 +625,9 @@ def remove_geometry_node(node_group_name, node_name):
         "status": "ok",
         "message": f"Removed node '{node_name}' from '{node_group_name}'",
     }
+
+
+_GEOMETRY_TYPES = ('MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES', 'POINTCLOUD', 'VOLUME')
 
 
 def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, scale_min=0.8, scale_max=1.2, align_to_normal=True):
@@ -616,6 +651,19 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
     inst_obj = bpy.data.objects.get(instance_object)
     if not inst_obj:
         return {"status": "error", "message": f"Instance object '{instance_object}' not found"}
+    if inst_obj == obj:
+        return {"status": "error", "message": f"'{object_name}' cannot be scattered on itself; use another instance_object"}
+    if inst_obj.type not in _GEOMETRY_TYPES:
+        return {"status": "error", "message": f"Instance object '{instance_object}' is a {inst_obj.type}, which has no geometry to copy"}
+    checks.number("density", density, low=0)
+    checks.number("seed", seed, integer=True)
+    checks.number("scale_min", scale_min)
+    checks.number("scale_max", scale_max)
+    align_to_normal = checks.flag("align_to_normal", align_to_normal)
+
+    modifier = obj.modifiers.new(name="Scatter", type='NODES')
+    if modifier is None:
+        return {"status": "error", "message": f"Object '{object_name}' ({obj.type}) cannot have a Geometry Nodes modifier"}
 
     # Create node group
     ng = bpy.data.node_groups.new(name=f"Scatter_{instance_object}", type='GeometryNodeTree')
@@ -694,11 +742,16 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
 
     ng.links.new(_sock(join.outputs, 'Geometry'), _sock(group_out.inputs, 'Geometry'))
 
-    # Add modifier to object
-    modifier = obj.modifiers.new(name="Scatter", type='NODES')
     modifier.node_group = ng
+    instances = _instance_count(obj)
+    warnings = [_own_transform_note(inst_obj)]
+    if any(abs(v - 1) > 1e-4 for v in obj.matrix_world.to_scale()):
+        warnings.append(f"'{object_name}' is scaled. The density counts for its unscaled surface, and the copies are scaled with it; "
+                        "apply the scale first if that is not wanted.")
+    if instances == 0:
+        warnings.append("The result shows no instances. The target needs faces, must be visible, and the density must not be too low for its area.")
 
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "object": object_name,
         "instance_object": instance_object,
@@ -706,7 +759,8 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
         "node_group_name": ng.name,
         "density": density,
         "seed": seed,
-    }
+        "instances": instances,
+    }, warnings)
 
 
 def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align_to_curve=True):
@@ -726,6 +780,17 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
     curve_obj = bpy.data.objects.get(curve_name)
     if not curve_obj:
         return {"status": "error", "message": f"Curve object '{curve_name}' not found"}
+    if curve_obj == obj:
+        return {"status": "error", "message": f"'{object_name}' cannot be arrayed along itself; curve_name must be another object"}
+    if obj.type not in _GEOMETRY_TYPES:
+        return {"status": "error", "message": f"Object '{object_name}' is a {obj.type}, which has no geometry to copy"}
+    checks.number("count", count, low=1, integer=True)
+    checks.number("scale", scale)
+    align_to_curve = checks.flag("align_to_curve", align_to_curve)
+
+    modifier = curve_obj.modifiers.new(name="ArrayAlongCurve", type='NODES')
+    if modifier is None:
+        return {"status": "error", "message": f"Object '{curve_name}' ({curve_obj.type}) cannot have a Geometry Nodes modifier"}
 
     # Create node group
     ng = bpy.data.node_groups.new(name=f"ArrayAlongCurve_{object_name}", type='GeometryNodeTree')
@@ -782,15 +847,8 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
 
     ng.links.new(_sock(instance_on.outputs, 'Instances'), _sock(group_out.inputs, 'Geometry'))
 
-    modifier = curve_obj.modifiers.new(name="ArrayAlongCurve", type='NODES')
     modifier.node_group = ng
-
-    curve_obj.update_tag()
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    instances = sum(
-        1 for inst in depsgraph.object_instances
-        if inst.is_instance and inst.parent and inst.parent.original == curve_obj
-    )
+    instances = _instance_count(curve_obj)
 
     result = {
         "status": "ok",
@@ -802,9 +860,12 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
         "instances": instances,
         "hint": f"The modifier is on '{curve_name}'. '{object_name}' itself stays where it is; hide it if only the copies should show.",
     }
+    warnings = [_own_transform_note(obj)]
     if instances == 0:
-        result["warnings"] = ["The curve evaluated to zero instances. Check that it is a CURVE object with at least one spline."]
-    return result
+        warnings.append("The curve evaluated to zero instances. Check that it is a visible CURVE object with at least one spline.")
+    elif instances != count:
+        warnings.append(f"'{curve_name}' has several splines; each one got {count}, {instances} in all.")
+    return checks.with_warnings(result, warnings)
 
 
 HANDLERS = {

@@ -5,7 +5,8 @@ import math
 
 import bpy
 
-from . import export_utils
+from . import checks, export_utils
+from .objects import dimensions_of
 
 
 def cleanup_scene(
@@ -17,49 +18,35 @@ def cleanup_scene(
 ):
     """Remove orphan / unused data-blocks from the .blend file.
 
+    Repeats until nothing is left that was used only by what it removed (a node
+    group inside an unused node group, its images). Data with a fake user stays.
     Returns counts of removed items per category.
     """
-    removed = {}
-
-    if remove_unused_materials:
-        count = 0
-        for mat in list(bpy.data.materials):
-            if mat.users == 0:
-                bpy.data.materials.remove(mat)
-                count += 1
-        removed["materials"] = count
-
-    if remove_unused_textures:
-        count = 0
-        for tex in list(bpy.data.textures):
-            if tex.users == 0:
-                bpy.data.textures.remove(tex)
-                count += 1
-        removed["textures"] = count
-
-    if remove_unused_node_groups:
-        count = 0
-        for ng in list(bpy.data.node_groups):
-            if ng.users == 0:
-                bpy.data.node_groups.remove(ng)
-                count += 1
-        removed["node_groups"] = count
-
-    if remove_unused_images:
-        count = 0
-        for img in list(bpy.data.images):
-            if img.users == 0 and not img.name.startswith("Viewer"):
-                bpy.data.images.remove(img)
-                count += 1
-        removed["images"] = count
-
+    kinds = [(key, coll) for wanted, key, coll in (
+        (remove_unused_materials, "materials", bpy.data.materials),
+        (remove_unused_textures, "textures", bpy.data.textures),
+        (remove_unused_node_groups, "node_groups", bpy.data.node_groups),
+        (remove_unused_images, "images", bpy.data.images),
+    ) if wanted]
+    removed = {key: 0 for key, _coll in kinds}
     if remove_empty_collections:
-        count = 0
-        for coll in list(bpy.data.collections):
-            if len(coll.objects) == 0 and len(coll.children) == 0:
-                bpy.data.collections.remove(coll)
-                count += 1
-        removed["empty_collections"] = count
+        removed["empty_collections"] = 0
+
+    found = True
+    while found:
+        found = False
+        for key, coll in kinds:
+            for item in list(coll):
+                if item.users == 0 and getattr(item, "type", None) not in ('RENDER_RESULT', 'COMPOSITING'):
+                    coll.remove(item)
+                    removed[key] += 1
+                    found = True
+        if remove_empty_collections:
+            for coll in list(bpy.data.collections):
+                if not coll.objects and not coll.children and not coll.use_fake_user and not coll.library:
+                    bpy.data.collections.remove(coll)
+                    removed["empty_collections"] += 1
+                    found = True
 
     total = sum(removed.values())
 
@@ -84,11 +71,19 @@ def batch_rename(
         replace: Replacement string. Supports \\1, \\2 backreferences if use_regex.
         object_type: Filter by type (MESH, CURVE, LIGHT, CAMERA, ARMATURE, EMPTY, etc.). None = all.
         use_regex: If True, treat pattern as regex.
-        scope: ALL (all objects), SELECTED (selected objects only), COLLECTION:name (specific collection).
+        scope: ALL (all objects of the file), SELECTED (selected objects only),
+            COLLECTION:name (the objects directly in that collection).
 
     Returns:
         Dict with rename results.
     """
+    if checks.text("pattern", pattern, allow_empty=True) == "":
+        raise ValueError("pattern must not be empty: it would match between all letters.")
+    checks.text("replace", replace, allow_empty=True)
+    if object_type:
+        object_type = checks.choice("object_type", object_type,
+                                    [i.identifier for i in bpy.types.Object.bl_rna.properties["type"].enum_items])
+
     # Determine target objects
     if scope == "ALL":
         targets = list(bpy.data.objects)
@@ -107,30 +102,40 @@ def batch_rename(
     if object_type:
         targets = [obj for obj in targets if obj.type == object_type]
 
-    renames = {}
     if use_regex:
         try:
             rx = re.compile(pattern)
-        except re.error as e:
+            wanted = [(obj, rx.sub(replace, obj.name)) for obj in targets]
+        except (re.error, IndexError) as e:
             return {"status": "error", "message": f"Invalid regex: {e}"}
-        for obj in targets:
-            new_name = rx.sub(replace, obj.name)
-            if new_name != obj.name:
-                old = obj.name
-                obj.name = new_name
-                renames[old] = obj.name
     else:
-        for obj in targets:
-            if pattern in obj.name:
-                old = obj.name
-                obj.name = obj.name.replace(pattern, replace)
-                renames[old] = obj.name
+        wanted = [(obj, obj.name.replace(pattern, replace)) for obj in targets]
+    wanted = [(obj, new_name) for obj, new_name in wanted if new_name != obj.name]
 
-    return {
+    warnings = []
+    linked = [obj.name for obj, _new in wanted if obj.library]
+    if linked:
+        warnings.append(f"Linked from another .blend file, cannot be renamed here: {', '.join(linked)}.")
+        wanted = [(obj, new_name) for obj, new_name in wanted if not obj.library]
+    for obj, new_name in wanted:
+        if not new_name.strip():
+            return {"status": "error", "message": f"'{obj.name}' would get an empty name. Nothing was renamed."}
+
+    # First names that nobody has, so that a new name can be the old name of another object
+    old_names = [obj.name for obj, _new in wanted]
+    for i, (obj, _new) in enumerate(wanted):
+        obj.name = f"batch_rename~{i}"
+    renames = {}
+    for old, (obj, new_name) in zip(old_names, wanted):
+        obj.name = new_name
+        renames[old] = obj.name
+        warnings.append(checks.differs(f"'{old}'", new_name, obj.name))
+
+    return checks.with_warnings({
         "status": "success",
         "renamed_count": len(renames),
         "renames": renames,
-    }
+    }, warnings)
 
 
 def apply_all_transforms(object_names=None, location=True, rotation=True, scale=True):
@@ -143,10 +148,12 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
     that have to do with animation, NLA, constraints or drivers; "warnings" has
     the reasons and how to apply them by hand.
     """
-    if object_names:
+    if not (location or rotation or scale):
+        return {"status": "error", "message": "Nothing to apply: location, rotation and scale are all false."}
+    if object_names is not None:        # an empty list must not mean all objects
         targets = []
         errors = []
-        for name in dict.fromkeys(object_names):
+        for name in checks.unique("object_names", object_names):
             obj = bpy.data.objects.get(name)
             if obj is None:
                 errors.append(f"Object '{name}' not found")
@@ -156,6 +163,8 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
         bpy.context.view_layer.update()
         targets = [obj for obj in bpy.context.view_layer.objects if obj.type == 'MESH']
         errors = []
+    if errors and not targets:
+        return {"status": "error", "message": " ".join(errors), "errors": errors}
 
     try:
         result = export_utils.apply_transforms(targets, location, rotation, scale)
@@ -180,19 +189,23 @@ def analyze_mesh(object_name):
     """Analyze a mesh for common issues.
 
     Checks:
-    - Non-manifold edges
+    - Non-manifold edges (not between exactly two faces; the open border of a surface counts)
     - Loose vertices (not connected to any edge)
     - Loose edges (not connected to any face)
     - Duplicate vertices (within merge threshold)
     - Degenerate faces (zero area)
     - Ngons (faces with >4 vertices)
-    - Flipped normals
+    - Flipped normals (closed parts that are inside out, neighbours that disagree)
     - Mesh statistics (verts, edges, faces, tris)
+    It looks at the mesh itself, without modifiers; only "dimensions" includes them.
     """
     obj = bpy.data.objects.get(object_name)
     if obj is None or obj.type != 'MESH':
-        return {"status": "error", "message": f"Mesh object '{object_name}' not found"}
+        return {"status": "error", "message": f"Mesh object '{object_name}' not found"
+                                              + (f" (it is a {obj.type})" if obj else "")}
 
+    warnings = []
+    obj.update_from_editmode()
     mesh = obj.data
     mesh.calc_loop_triangles()
 
@@ -204,32 +217,22 @@ def analyze_mesh(object_name):
 
     # Build adjacency info
     vert_edge_count = [0] * vert_count
-    vert_face_count = [0] * vert_count
-    edge_face_count = {}
+    edge_face_count = [0] * edge_count
 
     for edge in mesh.edges:
         vert_edge_count[edge.vertices[0]] += 1
         vert_edge_count[edge.vertices[1]] += 1
-        edge_face_count[edge.index] = 0
-
-    for poly in mesh.polygons:
-        for vi in poly.vertices:
-            vert_face_count[vi] += 1
-        for ek in poly.edge_keys:
-            # Find matching edge
-            for edge in mesh.edges:
-                if set(edge.vertices) == set(ek):
-                    edge_face_count[edge.index] = edge_face_count.get(edge.index, 0) + 1
-                    break
+    for loop in mesh.loops:
+        edge_face_count[loop.edge_index] += 1
 
     # Loose vertices
     loose_verts = sum(1 for c in vert_edge_count if c == 0)
 
     # Loose edges
-    loose_edges = sum(1 for ei, fc in edge_face_count.items() if fc == 0)
+    loose_edges = sum(1 for fc in edge_face_count if fc == 0)
 
-    # Non-manifold edges (not exactly 2 adjacent faces, excluding boundary)
-    non_manifold_edges = sum(1 for ei, fc in edge_face_count.items() if fc != 2 and fc != 0)
+    # Non-manifold edges (not exactly 2 adjacent faces, excluding loose edges)
+    non_manifold_edges = sum(1 for fc in edge_face_count if fc != 2 and fc != 0)
 
     # Degenerate faces (zero or near-zero area)
     degenerate_faces = sum(1 for poly in mesh.polygons if poly.area < 1e-8)
@@ -256,9 +259,14 @@ def analyze_mesh(object_name):
             results = kd.find_range(v.co, threshold)
             if len(results) > 1:
                 for co, idx, dist in results:
-                    if idx != i:
+                    if idx != i and idx not in seen:
                         seen.add(idx)
                         duplicate_verts += 1
+
+    else:
+        warnings.append(f"Duplicate vertices were not checked: the mesh has more than 50000 vertices ({vert_count}).")
+
+    inward_faces, _faces, mixed_edges = export_utils.flipped_normals(mesh)
 
     issues = []
     if loose_verts > 0:
@@ -271,12 +279,16 @@ def analyze_mesh(object_name):
         issues.append({"type": "degenerate_faces", "severity": "error", "count": degenerate_faces})
     if duplicate_verts > 0:
         issues.append({"type": "duplicate_vertices", "severity": "warning", "count": duplicate_verts, "threshold": threshold})
+    if inward_faces > 0:
+        issues.append({"type": "flipped_normals", "severity": "warning", "count": inward_faces})
+    if mixed_edges > 0:
+        issues.append({"type": "inconsistent_normals", "severity": "warning", "count": mixed_edges, "unit": "edges"})
     if ngon_count > 0:
         issues.append({"type": "ngons", "severity": "info", "count": ngon_count})
 
-    dims = list(obj.dimensions)
+    dims = dimensions_of(obj)
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "object": object_name,
         "statistics": {
@@ -292,7 +304,7 @@ def analyze_mesh(object_name):
         "issues": issues,
         "issue_count": len(issues),
         "is_clean": len(issues) == 0,
-    }
+    }, warnings)
 
 
 HANDLERS = {

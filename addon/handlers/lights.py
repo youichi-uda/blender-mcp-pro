@@ -2,19 +2,25 @@ import bpy
 import mathutils
 import math
 
+from . import checks
+
 
 def create_light(type="POINT", name=None, location=(0, 0, 0), rotation=(0, 0, 0),
                  energy=10.0, color=(1, 1, 1)):
     """Create a light of the given type and add it to the scene."""
-    if type not in ("POINT", "SUN", "SPOT", "AREA"):
-        return {"status": "error", "message": f"Invalid light type: {type}. Must be POINT, SUN, SPOT, or AREA."}
-
+    type = checks.choice("type", type, ("POINT", "SUN", "SPOT", "AREA"))
     if name is None:
         name = f"{type.capitalize()}_Light"
+    checks.text("name", name)
+    location = checks.vector("location", location)
+    rotation = checks.vector("rotation", rotation)
+    checks.number("energy", energy)
+    color = checks.color("color", color)[:3]
 
+    warnings = []
     light_data = bpy.data.lights.new(name=name, type=type)
-    light_data.energy = energy
-    light_data.color = (color[0], color[1], color[2])
+    checks.assign(light_data, "energy", energy, warnings=warnings)
+    checks.assign(light_data, "color", color, warnings=warnings)
 
     if type == "SPOT":
         light_data.spot_size = 0.785
@@ -23,22 +29,30 @@ def create_light(type="POINT", name=None, location=(0, 0, 0), rotation=(0, 0, 0)
         light_data.size = 1.0
 
     light_obj = bpy.data.objects.new(name=name, object_data=light_data)
-    light_obj.location = (location[0], location[1], location[2])
-    light_obj.rotation_euler = (rotation[0], rotation[1], rotation[2])
+    light_obj.location = location
+    light_obj.rotation_euler = rotation
 
     bpy.context.collection.objects.link(light_obj)
+    warnings += [checks.differs("name", name, light_obj.name), checks.seen_note(light_obj)]
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "name": light_obj.name,
         "type": type,
         "location": list(light_obj.location),
         "energy": light_data.energy,
-    }
+    }, warnings)
+
+
+# What set_light_property takes -> the light types that have it (None = all)
+_PROPERTIES = {
+    "energy": None, "color": None, "specular_factor": None, "use_shadow": None, "shadow_soft_size": None,
+    "use_contact_shadow": None, "radius": ("POINT", "SPOT"), "spot_size": ("SPOT",), "spot_blend": ("SPOT",), "size": ("AREA",),
+}
 
 
 def set_light_property(name, property, value):
-    """Set a property on a light's data block."""
+    """Set a property on a light's data block. spot_size is in radians; radius is shadow_soft_size."""
     obj = bpy.data.objects.get(name)
     if obj is None:
         return {"status": "error", "message": f"Object '{name}' not found."}
@@ -47,22 +61,35 @@ def set_light_property(name, property, value):
 
     light_data = obj.data
 
-    if property == "color":
-        light_data.color = (value[0], value[1], value[2])
-    elif property in ("energy", "radius", "shadow_soft_size", "spot_size", "spot_blend",
-                       "size", "specular_factor"):
-        setattr(light_data, property, value)
-    elif property == "use_shadow":
-        light_data.use_shadow = bool(value)
-    elif property == "use_contact_shadow":
-        light_data.use_contact_shadow = bool(value)
-    else:
-        return {"status": "error", "message": f"Unknown light property: {property}"}
+    if property not in _PROPERTIES:
+        return {"status": "error", "message": f"Unknown light property: {property}. Use one of {', '.join(_PROPERTIES)}."}
+    rna_name = "shadow_soft_size" if property == "radius" else property
+    types = _PROPERTIES[property]
+    if types and light_data.type not in types or not hasattr(light_data, rna_name):
+        return {"status": "error", "message": f"A {light_data.type} light has no '{property}'"
+                                              + (f" (only {' and '.join(types)} lights)." if types else " in this version of Blender.")}
 
-    return {
+    if property == "color":
+        value = checks.color(property, value)[:3]
+    elif property.startswith("use_"):
+        value = checks.flag(property, value)
+    else:
+        checks.number(property, value, low=None if property == "energy" else 0)
+
+    warnings = []
+    actual = checks.assign(light_data, rna_name, value, property, warnings)
+    if warnings and property == "spot_size":
+        warnings.append(f"spot_size is the cone angle in radians, at most 3.1416 (45 degrees = 0.7854). "
+                        f"It is now {math.degrees(actual):.4g} degrees.")
+    if rna_name == "shadow_soft_size" and light_data.type in ("SUN", "AREA"):
+        other = "the angle of the sun" if light_data.type == "SUN" else "its size"
+        warnings.append(f"{property} has no effect on a {light_data.type} light: the softness of its shadows comes from {other}.")
+    warnings.append(checks.shared_note(obj))
+
+    return checks.with_warnings({
         "status": "success",
-        "message": f"Set '{property}' to {value} on light '{name}'.",
-    }
+        "message": f"Set '{property}' to {value if checks.same(value, actual) else actual} on light '{name}'.",
+    }, warnings)
 
 
 def delete_light(name):
@@ -80,7 +107,8 @@ def delete_light(name):
         col.objects.unlink(obj)
 
     bpy.data.objects.remove(obj)
-    bpy.data.lights.remove(light_data)
+    if not light_data.users:
+        bpy.data.lights.remove(light_data)
 
     return {
         "status": "success",
@@ -89,7 +117,8 @@ def delete_light(name):
 
 
 def list_lights():
-    """Return a list of all light objects in the scene."""
+    """Return a list of all light objects in the file."""
+    bpy.context.view_layer.update()
     lights = []
     for obj in bpy.data.objects:
         if obj.type == 'LIGHT':
@@ -97,8 +126,10 @@ def list_lights():
                 "name": obj.name,
                 "type": obj.data.type,
                 "location": list(obj.location),
+                "world_location": list(obj.matrix_world.translation),
                 "energy": obj.data.energy,
                 "color": list(obj.data.color),
+                "in_scene": bpy.context.scene.objects.get(obj.name) == obj,
             })
 
     return {
@@ -119,16 +150,28 @@ def _direction_to_rotation(direction):
 def create_three_point_lighting(subject_name=None, key_energy=1000, fill_energy=500,
                                 rim_energy=750):
     """Create a classic three-point lighting setup aimed at a subject."""
-    # Determine subject center
+    for label, energy in (("key_energy", key_energy), ("fill_energy", fill_energy), ("rim_energy", rim_energy)):
+        checks.number(label, energy)
+
+    # Determine subject center and size
+    distance = 5.0
+    warnings = []
     if subject_name:
         subject = bpy.data.objects.get(subject_name)
         if subject is None:
             return {"status": "error", "message": f"Subject object '{subject_name}' not found."}
-        center = mathutils.Vector(subject.location)
+        bpy.context.view_layer.update()
+        corners = checks.world_corners(subject) or [subject.matrix_world.translation.copy()]
+        low, high = ([f(c[i] for c in corners) for i in range(3)] for f in (min, max))
+        center = (mathutils.Vector(low) + mathutils.Vector(high)) / 2
+        radius = (mathutils.Vector(high) - center).length
+        if radius * 1.5 > distance:
+            distance = radius * 1.5
+            warnings.append(f"The subject is large, so the lights are at a distance of {distance:.4g} instead of 5. The same "
+                            f"brightness as at 5 needs {(distance / 5) ** 2:.3g} times the energy.")
     else:
         center = mathutils.Vector((0, 0, 0))
 
-    distance = 5.0
     created_lights = []
 
     # --- Key Light: front-right, above at ~45 degrees ---
@@ -194,12 +237,14 @@ def create_three_point_lighting(subject_name=None, key_energy=1000, fill_energy=
     )
     created_lights.append(rim_result.get("name", "Rim_Light"))
 
-    return {
+    for result in (key_result, fill_result, rim_result):
+        warnings += result.get("warnings", [])
+    return checks.with_warnings({
         "status": "success",
         "message": "Three-point lighting setup created.",
         "lights": created_lights,
         "subject": subject_name if subject_name else "origin",
-    }
+    }, warnings)
 
 
 HANDLERS = {

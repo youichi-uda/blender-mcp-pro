@@ -2,12 +2,31 @@
 Blender addon handler for batch processing and automation operations.
 """
 
-import os
 import math
+import os
+import re
 
 import bpy
+from mathutils import Vector
 
-from . import export_utils
+from . import checks, export_utils, framing, io_handlers, render
+
+
+def _output_folder(path):
+    folder = os.path.abspath(bpy.path.abspath(checks.text("output_dir", path)))
+    if os.path.isfile(folder):
+        raise ValueError(f"output_dir {folder} is a file, not a folder.")
+    return folder
+
+
+def _checked_format(scene, format):
+    """The format name, or ValueError when Blender cannot write it. The scene stays as it is."""
+    name = render.format_name(format)
+    with render.output_settings_kept(scene):
+        render.set_file_format(scene, name)
+    if name not in render.EXTENSIONS:
+        raise ValueError(f"Unknown format '{format}'. Use one of {', '.join(render.EXTENSIONS)}.")
+    return name
 
 
 def batch_render(camera_names, output_dir, format="PNG", resolution_x=1920, resolution_y=1080, samples=128):
@@ -21,69 +40,76 @@ def batch_render(camera_names, output_dir, format="PNG", resolution_x=1920, reso
         resolution_y: Vertical resolution in pixels.
         samples: Number of render samples.
 
+    The active camera, the output path and the output format of the scene stay
+    as they are; resolution and samples are set in the scene.
+
     Returns:
         Dict with list of rendered filepaths.
     """
     scene = bpy.context.scene
-    scene.render.resolution_x = resolution_x
-    scene.render.resolution_y = resolution_y
-    scene.render.image_settings.file_format = format
+    folder = _output_folder(output_dir)
+    format = _checked_format(scene, format)
+    frame = render.Frame(resolution_x, resolution_y, samples)
 
-    if hasattr(scene, "cycles"):
-        scene.cycles.samples = samples
-
-    ext_map = {
-        "PNG": ".png",
-        "JPEG": ".jpg",
-        "BMP": ".bmp",
-        "TIFF": ".tiff",
-        "OPEN_EXR": ".exr",
-        "OPEN_EXR_MULTILAYER": ".exr",
-        "HDR": ".hdr",
-        "TARGA": ".tga",
-    }
-    ext = ext_map.get(format, ".png")
-
-    os.makedirs(bpy.path.abspath(output_dir), exist_ok=True)
-
-    rendered = []
+    cameras = []
     errors = []
+    for name in checks.unique("camera_names", camera_names):
+        obj = bpy.data.objects.get(name)
+        if obj is None or obj.type != 'CAMERA':
+            errors.append(f"Camera '{name}' not found or is not a camera object")
+        elif obj.name not in scene.objects:
+            errors.append(f"Camera '{name}' is not in the current scene")
+        else:
+            cameras.append(obj)
+    if not cameras:
+        return {"status": "error", "message": "Nothing was rendered. " + " ".join(errors), "rendered_filepaths": [], "count": 0, "errors": errors}
 
-    for cam_name in camera_names:
-        cam_obj = bpy.data.objects.get(cam_name)
-        if cam_obj is None or cam_obj.type != 'CAMERA':
-            errors.append(f"Camera '{cam_name}' not found or is not a camera object")
-            continue
+    os.makedirs(folder, exist_ok=True)
+    rendered = []
+    active = scene.camera
+    with render.output_settings_kept(scene):
+        frame.apply(scene)
+        try:
+            for camera, name in _file_names(cameras).items():
+                scene.camera = camera
+                try:
+                    rendered.append(render.render_still(scene, os.path.join(folder, name + render.EXTENSIONS[format]), format))
+                except RuntimeError as e:
+                    errors.append(f"{camera.name}: {str(e).strip()}")
+        finally:
+            scene.camera = active
 
-        scene.camera = cam_obj
-        filepath = os.path.join(output_dir, cam_name + ext)
-        scene.render.filepath = filepath
-        bpy.ops.render.render(write_still=True)
-        rendered.append(bpy.path.abspath(filepath))
-
-    return {
+    reply = {
         "status": "success" if rendered else "error",
         "rendered_filepaths": rendered,
         "count": len(rendered),
         "errors": errors,
     }
+    if not rendered:
+        reply["message"] = "Nothing was rendered. " + " ".join(errors)
+    if frame.note(scene):
+        reply["note"] = frame.note(scene)
+    return checks.with_warnings(reply, frame.warnings)
 
 
 def render_turntable(object_name, frames=36, output_dir="//turntable/", format="PNG",
                      resolution_x=1920, resolution_y=1080, distance=None):
     """Render a turntable animation around an object.
 
-    Creates a temporary camera (or uses the active one), positions it at an
-    appropriate distance, and renders the object from evenly spaced angles.
+    A temporary camera with the lens of the active camera goes around the
+    object. The active camera itself, the output path and the output format of
+    the scene stay as they are; the resolution is set in the scene.
 
     Args:
-        object_name: Name of the target object to orbit around.
+        object_name: Name of the target object to orbit around. An empty or
+            armature stands for its children.
         frames: Number of frames (angles) in the turntable.
         output_dir: Output directory for rendered frames.
         format: Image format.
         resolution_x: Horizontal resolution in pixels.
         resolution_y: Vertical resolution in pixels.
-        distance: Camera distance from object center. Auto-calculated if None.
+        distance: Horizontal camera distance from the object center. If None,
+            2.5 times the size of the object, or more when it would not fit.
 
     Returns:
         Dict with output directory and frame count.
@@ -93,119 +119,78 @@ def render_turntable(object_name, frames=36, output_dir="//turntable/", format="
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
     scene = bpy.context.scene
-    scene.render.resolution_x = resolution_x
-    scene.render.resolution_y = resolution_y
-    scene.render.image_settings.file_format = format
+    frames = checks.number("frames", frames, low=1, integer=True)
+    if distance is not None:
+        distance = checks.number("distance", distance, above=0)
+    folder = _output_folder(output_dir)
+    format = _checked_format(scene, format)
+    frame = render.Frame(resolution_x, resolution_y)
+    corners = framing.world_corners(obj)
+    center, size = framing.center_and_size(corners)
+    size = max(size)
 
-    abs_output_dir = bpy.path.abspath(output_dir)
-    os.makedirs(abs_output_dir, exist_ok=True)
-
-    # Calculate object center and bounding box size in world space
-    bbox_corners = [obj.matrix_world @ mathutils_vector(c) for c in obj.bound_box]
-    center = sum((c for c in bbox_corners), mathutils_vector((0, 0, 0))) / 8
-    max_dim = max(
-        max(c[i] for c in bbox_corners) - min(c[i] for c in bbox_corners)
-        for i in range(3)
-    )
-
-    if distance is None:
-        distance = max_dim * 2.5
-
-    # Use active camera or create a temporary one
-    created_camera = False
-    cam_obj = scene.camera
-    if cam_obj is None or cam_obj.type != 'CAMERA':
-        cam_data = bpy.data.cameras.new("TurntableCam")
-        cam_obj = bpy.data.objects.new("TurntableCam", cam_data)
-        bpy.context.collection.objects.link(cam_obj)
-        scene.camera = cam_obj
-        created_camera = True
-
-    ext_map = {
-        "PNG": ".png",
-        "JPEG": ".jpg",
-        "BMP": ".bmp",
-        "TIFF": ".tiff",
-        "OPEN_EXR": ".exr",
-        "HDR": ".hdr",
-        "TARGA": ".tga",
-    }
-    ext = ext_map.get(format, ".png")
-
+    os.makedirs(folder, exist_ok=True)
+    active = scene.camera
+    if active is not None and active.type == 'CAMERA':
+        data = active.data.copy()
+        data.dof.use_dof = False        # it would focus on another place
+    else:
+        data = bpy.data.cameras.new("TurntableCam")
+    camera = bpy.data.objects.new("TurntableCam", data)
+    angles = [2 * math.pi * i / frames for i in range(frames)]
     rendered = []
-    angle_step = 2 * math.pi / frames
 
-    for i in range(frames):
-        angle = angle_step * i
-        cam_x = center.x + distance * math.cos(angle)
-        cam_y = center.y + distance * math.sin(angle)
-        cam_z = center.z + max_dim * 0.5
+    def place(angle, far):
+        framing.look_at(camera, center + Vector((far * math.cos(angle), far * math.sin(angle), size * 0.5)), center)
 
-        cam_obj.location = (cam_x, cam_y, cam_z)
+    def fits(far):
+        for angle in angles:
+            place(angle, far)
+            if not framing.sees_all(scene, camera, corners):
+                return False
+        return True
 
-        direction = center - cam_obj.location
-        rot_quat = direction.to_track_quat('-Z', 'Y')
-        cam_obj.rotation_euler = rot_quat.to_euler()
+    with render.output_settings_kept(scene):
+        try:
+            scene.collection.objects.link(camera)
+            scene.camera = camera
+            frame.apply(scene)
+            far = distance if distance is not None else size * 2.5
+            framing.set_clipping(data, size, far)
+            while distance is None and not fits(far) and far < size * 1000:
+                if data.type == 'ORTHO':        # the distance changes nothing there
+                    data.ortho_scale *= 1.1
+                    if data.ortho_scale > size * 1000:
+                        break
+                else:
+                    far *= 1.1
+                framing.set_clipping(data, size, far)
+            if not fits(far):
+                frame.warnings.append(f"The object is not completely in the picture at distance {far:g}. Leave distance out to fit it.")
+            for i, angle in enumerate(angles):
+                place(angle, far)
+                path = os.path.join(folder, f"frame_{i:04d}{render.EXTENSIONS[format]}")
+                rendered.append(render.render_still(scene, path, format))
+        finally:
+            scene.camera = active
+            bpy.data.objects.remove(camera, do_unlink=True)
+            bpy.data.cameras.remove(data)
 
-        filepath = os.path.join(output_dir, f"frame_{i:04d}{ext}")
-        scene.render.filepath = filepath
-        bpy.ops.render.render(write_still=True)
-        rendered.append(bpy.path.abspath(filepath))
-
-    # Clean up temporary camera
-    if created_camera:
-        bpy.data.objects.remove(cam_obj, do_unlink=True)
-
-    return {
+    reply = {
         "status": "success",
-        "output_dir": abs_output_dir,
+        "output_dir": folder,
         "frame_count": len(rendered),
         "rendered_filepaths": rendered,
+        "distance": round(far, 4),
     }
+    if frame.note(scene):
+        reply["note"] = frame.note(scene)
+    return checks.with_warnings(reply, frame.warnings)
 
 
-def mathutils_vector(coords):
-    """Helper to create a mathutils.Vector from coordinates."""
-    from mathutils import Vector
-    return Vector(coords)
-
-
-def _get_import_func(ext):
-    """Return the appropriate bpy import operator for a file extension."""
-    import_map = {
-        ".obj": lambda fp: bpy.ops.wm.obj_import(filepath=fp),
-        ".fbx": lambda fp: bpy.ops.import_scene.fbx(filepath=fp),
-        ".gltf": lambda fp: bpy.ops.import_scene.gltf(filepath=fp),
-        ".glb": lambda fp: bpy.ops.import_scene.gltf(filepath=fp),
-        ".stl": lambda fp: bpy.ops.import_mesh.stl(filepath=fp),
-        ".ply": lambda fp: bpy.ops.import_mesh.ply(filepath=fp),
-        ".dae": lambda fp: bpy.ops.wm.collada_import(filepath=fp),
-        ".abc": lambda fp: bpy.ops.wm.alembic_import(filepath=fp),
-        ".usd": lambda fp: bpy.ops.wm.usd_import(filepath=fp),
-        ".usda": lambda fp: bpy.ops.wm.usd_import(filepath=fp),
-        ".usdc": lambda fp: bpy.ops.wm.usd_import(filepath=fp),
-        ".svg": lambda fp: bpy.ops.import_curve.svg(filepath=fp),
-    }
-    return import_map.get(ext.lower())
-
-
-RECOGNIZED_EXTENSIONS = {
-    ".obj", ".fbx", ".gltf", ".glb", ".stl", ".ply",
-    ".dae", ".abc", ".usd", ".usda", ".usdc", ".svg",
-}
-
-
-def _import_file(filepath):
-    """Import a single file into Blender and return newly created object names."""
-    ext = os.path.splitext(filepath)[1].lower()
-    import_func = _get_import_func(ext)
-    if import_func is None:
-        return None
-
-    existing_objects = set(bpy.data.objects.keys())
-    import_func(filepath)
-    new_objects = [name for name in bpy.data.objects.keys() if name not in existing_objects]
-    return new_objects
+def _format_name(format):
+    """"obj", ".OBJ" -> "OBJ"."""
+    return checks.text("format", format).strip().lstrip(".").upper()
 
 
 def batch_import(directory, format=None, recursive=False):
@@ -219,71 +204,64 @@ def batch_import(directory, format=None, recursive=False):
     Returns:
         Dict with list of imported files and object names.
     """
-    if not os.path.isdir(directory):
+    folder = os.path.abspath(bpy.path.abspath(checks.text("directory", directory)))
+    if not os.path.isdir(folder):
         return {"status": "error", "message": f"Directory '{directory}' does not exist"}
-
-    target_ext = None
+    extensions = dict(io_handlers._EXTENSIONS)
     if format is not None:
-        target_ext = format.lower() if format.startswith(".") else f".{format.lower()}"
+        name = _format_name(format)
+        if f".{name.lower()}" in extensions:
+            extensions = {f".{name.lower()}": name}
+        else:
+            return {"status": "error", "message": f"Unsupported format '{format}'. Use one of "
+                                                  f"{', '.join(e[1:] for e in extensions)}."}
+
+    if recursive:
+        files = [os.path.join(root, name) for root, _dirs, names in os.walk(folder) for name in names]
+    else:
+        files = [os.path.join(folder, name) for name in os.listdir(folder)]
+    files = [f for f in files if os.path.splitext(f)[1].lower() in extensions and os.path.isfile(f)]
+    if not files:
+        return {"status": "error", "message": f"No {', '.join(extensions)} files in '{directory}'"
+                                              + ("" if recursive else " (recursive=true also looks in its subfolders)")}
 
     imported_files = []
     imported_objects = []
     errors = []
-
-    def process_file(filepath):
-        ext = os.path.splitext(filepath)[1].lower()
-        if target_ext is not None and ext != target_ext:
-            return
-        if ext not in RECOGNIZED_EXTENSIONS:
-            return
-
-        new_objects = _import_file(filepath)
-        if new_objects is not None:
-            imported_files.append(filepath)
-            imported_objects.extend(new_objects)
+    warnings = []
+    for path in files:
+        result = io_handlers.import_file(path)
+        if result["status"] == "success":
+            imported_files.append(path)
+            imported_objects.extend(result["imported_objects"])
+            warnings += [f"{os.path.basename(path)}: {w}" for w in result.get("warnings", [])]
         else:
-            errors.append(f"No importer available for '{filepath}'")
+            errors.append(f"{path}: {result['message']}")
 
-    if recursive:
-        for root, _dirs, files in os.walk(directory):
-            for filename in files:
-                process_file(os.path.join(root, filename))
-    else:
-        for filename in os.listdir(directory):
-            filepath = os.path.join(directory, filename)
-            if os.path.isfile(filepath):
-                process_file(filepath)
-
-    return {
+    reply = {
         "status": "success" if imported_files else "error",
         "imported_files": imported_files,
         "imported_objects": imported_objects,
         "count": len(imported_files),
         "errors": errors,
     }
+    if not imported_files:
+        reply["message"] = f"None of the {len(files)} files could be imported. " + " ".join(errors[:5])
+    return checks.with_warnings(reply, warnings)
 
 
-def _selected():
-    return [obj for obj in bpy.context.view_layer.objects if obj.select_get()]
-
-
-def _get_export_func(ext):
-    """Return the appropriate bpy export operator for a file extension."""
-    export_map = {
-        ".fbx": lambda fp: bpy.ops.export_scene.fbx(filepath=fp, use_selection=True),
-        ".obj": lambda fp: bpy.ops.wm.obj_export(filepath=fp, export_selected_objects=True),
-        ".gltf": lambda fp: export_utils.export_gltf(_selected(), filepath=fp, use_selection=True),
-        ".glb": lambda fp: export_utils.export_gltf(_selected(), filepath=fp, use_selection=True,
-                                                    export_format='GLB'),
-        ".stl": lambda fp: bpy.ops.export_mesh.stl(filepath=fp, use_selection=True),
-        ".ply": lambda fp: bpy.ops.export_mesh.ply(filepath=fp, use_selection=True),
-        ".dae": lambda fp: bpy.ops.wm.collada_export(filepath=fp, selected=True),
-        ".abc": lambda fp: bpy.ops.wm.alembic_export(filepath=fp, selected=True),
-        ".usd": lambda fp: bpy.ops.wm.usd_export(filepath=fp, selected_objects_only=True),
-        ".usda": lambda fp: bpy.ops.wm.usd_export(filepath=fp, selected_objects_only=True),
-        ".usdc": lambda fp: bpy.ops.wm.usd_export(filepath=fp, selected_objects_only=True),
-    }
-    return export_map.get(ext.lower())
+def _file_names(objects):
+    """{object: a file name without extension that Windows, macOS and Linux accept, all different}"""
+    names, used = {}, set()
+    for obj in objects:
+        name = base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", obj.name).rstrip(". ") or "object"
+        number = 1
+        while name.lower() in used:
+            name = f"{base}_{number}"
+            number += 1
+        used.add(name.lower())
+        names[obj] = name
+    return names
 
 
 def batch_export(object_names, directory, format="FBX", individual=True):
@@ -291,25 +269,23 @@ def batch_export(object_names, directory, format="FBX", individual=True):
 
     Args:
         object_names: List of object names to export.
-        directory: Output directory.
+        directory: Output directory. It is created when it does not exist.
         format: Export format (e.g. "FBX", "OBJ", "GLTF", "GLB", "STL").
         individual: If True, export each object as a separate file.
                     If False, export all objects as a single file.
 
     Returns:
-        Dict with list of exported filepaths.
+        Dict with list of exported filepaths. Files that exist are overwritten.
     """
-    ext = format.lower() if format.startswith(".") else f".{format.lower()}"
-    export_func = _get_export_func(ext)
-    if export_func is None:
+    ext = f".{_format_name(format).lower()}"
+    if io_handlers._EXTENSIONS.get(ext) not in {*io_handlers._EXPORTERS, "GLTF", "GLB"}:
         return {"status": "error", "message": f"Unsupported export format: '{format}'"}
-
-    os.makedirs(directory, exist_ok=True)
+    folder = os.path.abspath(bpy.path.abspath(checks.text("directory", directory)))
 
     # Validate all object names
     objects = []
     errors = []
-    for name in object_names:
+    for name in checks.unique("object_names", object_names):
         obj = bpy.data.objects.get(name)
         if obj is None:
             errors.append(f"Object '{name}' not found")
@@ -319,34 +295,22 @@ def batch_export(object_names, directory, format="FBX", individual=True):
     if not objects:
         return {"status": "error", "message": "No valid objects found", "errors": errors}
 
+    if individual:
+        files = [(os.path.join(folder, name + ext), [obj.name]) for obj, name in _file_names(objects).items()]
+    else:
+        files = [(os.path.join(folder, "batch_export" + ext), [obj.name for obj in objects])]
     exported = []
     warnings = []
-
-    # Deselect all
-    bpy.ops.object.select_all(action='DESELECT')
-
-    if individual:
-        for obj in objects:
-            bpy.ops.object.select_all(action='DESELECT')
-            obj.select_set(True)
-            bpy.context.view_layer.objects.active = obj
-
-            filepath = os.path.join(directory, obj.name + ext)
-            result = export_func(filepath)
-            if isinstance(result, dict):
-                warnings += result["warnings"]
-            exported.append(os.path.abspath(filepath))
-    else:
-        for obj in objects:
-            obj.select_set(True)
-        bpy.context.view_layer.objects.active = objects[0]
-
-        filepath = os.path.join(directory, "batch_export" + ext)
-        result = export_func(filepath)
-        if isinstance(result, dict):
+    for path, names in files:
+        result = io_handlers.export_object(names, path)
+        if result["status"] == "success":
+            exported.append(result["saved_to"])
             warnings += result["warnings"]
-        exported.append(os.path.abspath(filepath))
+        else:
+            errors.append(f"{', '.join(names)}: {result['message']}" if individual else result["message"])
 
+    if not exported:
+        return {"status": "error", "message": "No file was written. " + " ".join(errors[:5]), "errors": errors}
     return {
         "status": "success",
         "exported_filepaths": exported,
@@ -356,8 +320,34 @@ def batch_export(object_names, directory, format="FBX", individual=True):
     }
 
 
+def set_first_material(obj, material):
+    """Put the material in the first slot of the object. Returns sentences about what this does not cover or also changes."""
+    notes = []
+    if not obj.material_slots:
+        obj.data.materials.append(material)
+    elif obj.material_slots[0].link == 'OBJECT':
+        obj.material_slots[0].material = material
+        return notes
+    else:
+        obj.data.materials[0] = material
+    if len(obj.material_slots) > 1:
+        notes.append(f"'{obj.name}' has {len(obj.material_slots)} material slots. Only the first one changed; faces of the other "
+                     "slots keep their material.")
+    return notes
+
+
+def shares_first_material(objects):
+    """Sentence about objects that get the same material because they use the same mesh, or None."""
+    data = {o.data for o in objects if o.material_slots and o.material_slots[0].link == 'DATA'}
+    others = [o.name for o in bpy.data.objects if o.data in data and o not in objects and o.data is not None
+              and (not o.material_slots or o.material_slots[0].link == 'DATA')]
+    if others:
+        return f"{export_utils._names(others)} changed too: they share the mesh of these objects."
+    return None
+
+
 def apply_material_to_all(material_name, object_names=None):
-    """Apply a material to objects.
+    """Apply a material to objects: it goes into the first material slot of each.
 
     Args:
         material_name: Name of the material to apply.
@@ -370,10 +360,10 @@ def apply_material_to_all(material_name, object_names=None):
     if material is None:
         return {"status": "error", "message": f"Material '{material_name}' not found"}
 
+    errors = []
     if object_names is not None:
         targets = []
-        errors = []
-        for name in object_names:
+        for name in checks.unique("object_names", object_names):
             obj = bpy.data.objects.get(name)
             if obj is None:
                 errors.append(f"Object '{name}' not found")
@@ -383,22 +373,22 @@ def apply_material_to_all(material_name, object_names=None):
                 targets.append(obj)
     else:
         targets = [obj for obj in bpy.data.objects if obj.type == 'MESH']
-        errors = []
+    linked = [obj.name for obj in targets if obj.library or obj.data.library]
+    if linked:
+        errors.append(f"{export_utils._names(linked)}: linked from another .blend file, cannot be changed")
+        targets = [obj for obj in targets if obj.name not in linked]
+    if not targets:
+        return {"status": "error", "message": "No object was changed. " + " ".join(errors or ["There are no mesh objects."]), "errors": errors}
 
-    affected = 0
-    for obj in targets:
-        if obj.data.materials:
-            obj.data.materials[0] = material
-        else:
-            obj.data.materials.append(material)
-        affected += 1
-
-    return {
+    warnings = [note for obj in targets for note in set_first_material(obj, material)]
+    if len(warnings) > 10:
+        warnings = warnings[:10] + [f"{len(warnings) - 10} more objects have several material slots; only the first changed."]
+    return checks.with_warnings({
         "status": "success",
         "material": material_name,
-        "objects_affected": affected,
+        "objects_affected": len(targets),
         "errors": errors,
-    }
+    }, warnings + [shares_first_material(targets)])
 
 
 HANDLERS = {

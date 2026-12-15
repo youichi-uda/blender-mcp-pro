@@ -9,27 +9,48 @@ import bpy
 import bmesh
 import mathutils
 
+from . import checks
+from .objects import for_new_object, link_new
 
-def _finalize_mesh(bm, name, location=(0, 0, 0)):
+
+def _check(name, location, **sizes):
+    """Refuse a name, a location or sizes that make no object; returns the location."""
+    checks.text("name", name)
+    for label, value in sizes.items():
+        checks.number(label, value, above=0)
+    return [0, 0, 0] if location is None else checks.vector("location", location)
+
+
+def _merge(bm):
+    """Join the corners that faces have in common, without joining the corners of a small object."""
+    sizes = [e.calc_length() for e in bm.edges]
+    shortest = min((s for s in sizes if s > 1e-9), default=1)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=min(0.0001, shortest / 10))
+
+
+def _finalize_mesh(bm, name, location=(0, 0, 0), warnings=()):
     """Create a mesh object from a bmesh and link it to the scene."""
+    warnings = list(warnings)
     mesh = bpy.data.meshes.new(name)
     bm.to_mesh(mesh)
     bm.free()
     mesh.update()
 
-    obj = bpy.data.objects.new(name, mesh)
-    obj.location = mathutils.Vector(location)
-    bpy.context.collection.objects.link(obj)
-    bpy.context.view_layer.objects.active = obj
-    obj.select_set(True)
+    with for_new_object(warnings):
+        obj = bpy.data.objects.new(name, mesh)
+        obj.location = mathutils.Vector(location)
+        link_new(obj)
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+    warnings.append(checks.differs("name", name, obj.name))
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "name": obj.name,
         "location": list(obj.location),
         "vertices": len(mesh.vertices),
         "faces": len(mesh.polygons),
-    }
+    }, warnings)
 
 
 def create_ramp(name="Ramp", width=2.0, depth=4.0, height=1.0, location=None):
@@ -42,7 +63,7 @@ def create_ramp(name="Ramp", width=2.0, depth=4.0, height=1.0, location=None):
         height: Height at the top end (Z axis).
         location: [x, y, z] position.
     """
-    loc = location or [0, 0, 0]
+    loc = _check(name, location, width=width, depth=depth, height=height)
     bm = bmesh.new()
 
     hw = width / 2
@@ -61,8 +82,6 @@ def create_ramp(name="Ramp", width=2.0, depth=4.0, height=1.0, location=None):
     bm.faces.new([verts[0], verts[1], verts[2], verts[3]])
     # Bottom face
     bm.faces.new([verts[0], verts[4], verts[5], verts[1]])
-    # Front face
-    bm.faces.new([verts[0], verts[1], verts[5], verts[4]])  # actually this is wrong
     # Back face
     bm.faces.new([verts[3], verts[2], verts[5], verts[4]])
     # Left side
@@ -86,7 +105,11 @@ def create_stairs(name="Stairs", width=2.0, step_height=0.2, step_depth=0.3,
         step_count: Number of steps.
         location: [x, y, z] position.
     """
-    loc = location or [0, 0, 0]
+    loc = _check(name, location, width=width)
+    for label, value in (("step_height", step_height), ("step_depth", step_depth)):     # negative: downwards
+        if checks.number(label, value) == 0:
+            raise ValueError(f"{label} must not be 0.")
+    step_count = checks.number("step_count", step_count, low=1, integer=True)
     bm = bmesh.new()
 
     hw = width / 2
@@ -109,10 +132,8 @@ def create_stairs(name="Stairs", width=2.0, step_height=0.2, step_depth=0.3,
         v5 = bm.verts.new((hw, y0, z0))
         bm.faces.new([v4, v5, v1, v0])
 
+    _merge(bm)
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-
-    # Remove doubles
-    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=0.0001)
 
     return _finalize_mesh(bm, name, loc)
 
@@ -123,19 +144,19 @@ def create_arch(name="Arch", width=2.0, height=3.0, depth=0.5, segments=16,
 
     Args:
         name: Object name.
-        width: Total width of the arch opening.
-        height: Height of the straight part (before the curve).
+        width: Width of the opening; the outer width is width + 2 * thickness.
+        height: Height of the straight part; the curve adds width / 2, plus the thickness.
         depth: Depth/thickness along Y.
         segments: Number of segments in the curved part.
         thickness: Thickness of the arch walls.
         location: [x, y, z] position.
     """
-    loc = location or [0, 0, 0]
+    loc = _check(name, location, width=width, height=height, depth=depth, thickness=thickness)
+    segments = checks.number("segments", segments, low=2, integer=True)
     bm = bmesh.new()
 
     hw = width / 2
     radius = hw
-    total_height = height + radius
 
     # Generate arch profile (2D cross-section, then extrude)
     # Outer profile
@@ -198,8 +219,8 @@ def create_arch(name="Arch", width=2.0, height=3.0, depth=0.5, segments=16,
     # Bottom face (right)
     bm.faces.new([front_outer[-1], front_inner[-1], back_inner[-1], back_outer[-1]])
 
+    _merge(bm)
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=0.0001)
 
     return _finalize_mesh(bm, name, loc)
 
@@ -216,12 +237,16 @@ def create_pipe(name="Pipe", radius=0.5, thickness=0.05, length=4.0,
         segments: Number of segments around the circumference.
         location: [x, y, z] position.
     """
-    loc = location or [0, 0, 0]
+    loc = _check(name, location, radius=radius, thickness=thickness, length=length)
+    segments = checks.number("segments", segments, low=3, integer=True)
+    warnings = []
     bm = bmesh.new()
 
     inner_radius = radius - thickness
-    if inner_radius < 0.001:
-        inner_radius = 0.001
+    if inner_radius <= 0:
+        inner_radius = min(0.001, radius / 2)
+        warnings.append(f"thickness {thickness} leaves no hole in a pipe with the outer radius {radius}: "
+                        f"the hole has a radius of {inner_radius} and the wall a thickness of {radius - inner_radius:g}.")
 
     # Create rings of vertices
     front_outer = []
@@ -252,13 +277,13 @@ def create_pipe(name="Pipe", radius=0.5, thickness=0.05, length=4.0,
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
 
-    return _finalize_mesh(bm, name, loc)
+    return _finalize_mesh(bm, name, loc, warnings)
 
 
 def create_wall_with_opening(name="Wall", width=5.0, height=3.0, depth=0.3,
                              opening_width=1.2, opening_height=2.2,
                              opening_offset_x=0.0, location=None):
-    """Create a wall with a rectangular opening (door/window).
+    """Create a wall with a rectangular opening that starts at the floor.
 
     Args:
         name: Object name.
@@ -266,91 +291,64 @@ def create_wall_with_opening(name="Wall", width=5.0, height=3.0, depth=0.3,
         height: Total wall height.
         depth: Wall thickness.
         opening_width: Width of the opening.
-        opening_height: Height of the opening.
+        opening_height: Height of the opening, measured from the floor.
         opening_offset_x: Horizontal offset of opening center from wall center.
         location: [x, y, z] position.
     """
-    loc = location or [0, 0, 0]
+    loc = _check(name, location, width=width, height=height, depth=depth,
+                 opening_width=opening_width, opening_height=opening_height)
+    checks.number("opening_offset_x", opening_offset_x)
 
     hw = width / 2
     ohw = opening_width / 2
     ox = opening_offset_x
+    tiny = 1e-6 * width
 
     # Validate opening fits within wall
-    if ox - ohw < -hw or ox + ohw > hw:
+    if ox - ohw < -hw - tiny or ox + ohw > hw + tiny:
         return {"status": "error", "message": "Opening extends beyond wall boundaries"}
     if opening_height > height:
         return {"status": "error", "message": "Opening height exceeds wall height"}
 
+    # An opening that reaches an edge of the wall leaves nothing on that side
+    left = ox - ohw > -hw + tiny
+    right = ox + ohw < hw - tiny
+    above = opening_height < height - 1e-6 * height
+    if not (left or right or above):
+        return {"status": "error", "message": "The opening is as large as the wall, nothing would be left"}
+
+    x0, x1, x2, x3 = -hw, ox - ohw, ox + ohw, hw
+    z1, z2 = opening_height, height
     bm = bmesh.new()
 
-    # Front face — wall with hole (use boolean-like approach: create wall, then cut)
-    # Simpler approach: create the wall as separate quads around the opening
+    #  (x0,z2) ---------------- (x3,z2)
+    #     |      above             |
+    #     |   (x1,z1)--(x2,z1)     |
+    #     |left  | opening | right |
+    #  (x0,0)-(x1,0)    (x2,0)-(x3,0)
+    front = []
+    if left:
+        front.append([(x0, 0), (x1, 0), (x1, z1), (x0, z2)])
+    if right:
+        front.append([(x2, 0), (x3, 0), (x3, z2), (x2, z1)])
+    if above:
+        front.append([(x1 if left else x0, z1), (x2 if right else x3, z1), (x3, z2), (x0, z2)])
 
-    # Front face vertices
-    #  TL -------- A --- B -------- TR
-    #  |           |     |           |
-    #  |           D --- C           |
-    #  |                             |
-    #  BL ----------------------- BR
+    corners = {}
 
-    f_bl = bm.verts.new((-hw, 0, 0))
-    f_br = bm.verts.new((hw, 0, 0))
-    f_tr = bm.verts.new((hw, 0, height))
-    f_tl = bm.verts.new((-hw, 0, height))
+    def vert(x, y, z):
+        if (x, y, z) not in corners:
+            corners[x, y, z] = bm.verts.new((x, y, z))
+        return corners[x, y, z]
 
-    f_a = bm.verts.new((ox - ohw, 0, opening_height))
-    f_b = bm.verts.new((ox + ohw, 0, opening_height))
-    f_c = bm.verts.new((ox + ohw, 0, 0))
-    f_d = bm.verts.new((ox - ohw, 0, 0))
-
-    # Back face vertices (same layout at y=depth)
-    b_bl = bm.verts.new((-hw, depth, 0))
-    b_br = bm.verts.new((hw, depth, 0))
-    b_tr = bm.verts.new((hw, depth, height))
-    b_tl = bm.verts.new((-hw, depth, height))
-
-    b_a = bm.verts.new((ox - ohw, depth, opening_height))
-    b_b = bm.verts.new((ox + ohw, depth, opening_height))
-    b_c = bm.verts.new((ox + ohw, depth, 0))
-    b_d = bm.verts.new((ox - ohw, depth, 0))
-
-    # Front face quads (around opening)
-    bm.faces.new([f_bl, f_d, f_a, f_tl])       # Left of opening
-    bm.faces.new([f_c, f_br, f_tr, f_b])       # Right of opening
-    bm.faces.new([f_a, f_b, f_tr, f_tl])       # Above opening
-    # Bottom spans only if opening doesn't touch bottom — but opening starts at z=0 always here
-    # So no bottom piece needed around the opening
-
-    # Back face quads (mirrored)
-    bm.faces.new([b_bl, b_tl, b_a, b_d])
-    bm.faces.new([b_c, b_b, b_tr, b_br])
-    bm.faces.new([b_a, b_tl, b_tr, b_b])
-
-    # Side faces (connect front to back)
-    # Left wall edge
-    bm.faces.new([f_bl, b_bl, b_tl, f_tl])
-    # Right wall edge
-    bm.faces.new([f_br, f_tr, b_tr, b_br])
-    # Top edge
-    bm.faces.new([f_tl, f_tr, b_tr, b_tl])
-    # Bottom-left of opening
-    bm.faces.new([f_bl, f_d, b_d, b_bl])
-    # Bottom-right of opening
-    bm.faces.new([f_c, f_br, b_br, b_c])
-
-    # Opening inner faces (jamb/soffit)
-    # Left jamb
-    bm.faces.new([f_d, b_d, b_a, f_a])
-    # Right jamb
-    bm.faces.new([f_b, b_b, b_c, f_c])
-    # Top (lintel)
-    bm.faces.new([f_a, b_a, b_b, f_b])
-    # Bottom of opening (threshold) — opening starts at ground, so skip
-    # If opening_height < height, we already have the lintel
+    for quad in front:
+        for y in (0, depth):
+            bm.faces.new([vert(x, y, z) for x, z in quad])
+        for a, b in zip(quad, quad[1:] + quad[:1]):
+            if sum(a in q and b in q for q in front) == 1:      # an outer edge: front to back
+                bm.faces.new([vert(a[0], 0, a[1]), vert(b[0], 0, b[1]), vert(b[0], depth, b[1]), vert(a[0], depth, a[1])])
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=0.0001)
 
     return _finalize_mesh(bm, name, loc)
 

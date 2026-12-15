@@ -6,10 +6,13 @@ path swap instead of the unreliable bpy.ops.screen.screenshot approach.
 """
 
 import base64
+import contextlib
 import os
 import tempfile
 
 import bpy
+
+from . import checks
 
 
 # Max dimension (px) for base64-encoded images returned to the LLM.
@@ -18,7 +21,10 @@ _THUMBNAIL_MAX_PX = 320
 
 def _image_to_thumbnail_base64(filepath):
     """Read *filepath*, resize to fit within _THUMBNAIL_MAX_PX, return base64 JPEG."""
-    tmp_thumb = os.path.join(tempfile.gettempdir(), "bmpro_thumb.jpg")
+    handle, tmp_thumb = tempfile.mkstemp(prefix="bmpro_thumb_", suffix=".jpg")
+    os.close(handle)
+    settings = bpy.context.scene.render.image_settings
+    quality = settings.quality      # Image.save() takes it from the scene
 
     img = bpy.data.images.load(filepath, check_existing=False)
     try:
@@ -28,13 +34,148 @@ def _image_to_thumbnail_base64(filepath):
             img.scale(max(1, int(w * scale)), max(1, int(h * scale)))
         img.filepath_raw = tmp_thumb
         img.file_format = "JPEG"
-        bpy.context.scene.render.image_settings.quality = 50
+        settings.quality = 50
         img.save()
+        with open(tmp_thumb, "rb") as fh:
+            return base64.b64encode(fh.read()).decode("ascii")
     finally:
+        settings.quality = quality
         bpy.data.images.remove(img)
+        os.remove(tmp_thumb)
 
-    with open(tmp_thumb, "rb") as fh:
-        return base64.b64encode(fh.read()).decode("ascii")
+
+# ============================================================
+# Output settings
+# ============================================================
+
+# Format -> extension of the files the tools name themselves
+EXTENSIONS = {
+    "PNG": ".png", "JPEG": ".jpg", "BMP": ".bmp", "TIFF": ".tiff", "OPEN_EXR": ".exr", "OPEN_EXR_MULTILAYER": ".exr",
+    "HDR": ".hdr", "TARGA": ".tga", "WEBP": ".webp",
+}
+_FORMAT_OF = {**{ext: name for name, ext in EXTENSIONS.items() if name != "OPEN_EXR_MULTILAYER"}, ".jpeg": "JPEG", ".tif": "TIFF"}
+_FORMAT_NAMES = {"JPG": "JPEG", "TIF": "TIFF", "EXR": "OPEN_EXR", "TGA": "TARGA", "RADIANCE": "HDR"}
+_KEPT = ("media_type", "file_format", "color_mode", "color_depth", "quality", "compression", "exr_codec")
+
+
+def format_name(format):
+    """"jpg" -> "JPEG"; ValueError for what is no name at all."""
+    name = checks.text("format", format).strip().lstrip(".").upper()
+    return _FORMAT_NAMES.get(name, name)
+
+
+def set_file_format(scene, format):
+    """Set the format, also when the scene is set to write video (Blender 5 keeps images and video apart)."""
+    settings = scene.render.image_settings
+    old = getattr(settings, "media_type", None)
+    unknown = ValueError(f"Unknown format '{format}'. Use one of {', '.join(EXTENSIONS)}.")
+    if format not in {item.identifier for item in settings.bl_rna.properties["file_format"].enum_items_static}:
+        raise unknown
+    name = settings.file_format
+    video = format in {"FFMPEG", "AVI_JPEG", "AVI_RAW"}
+    for media in (("VIDEO",) if video else ("IMAGE", "MULTI_LAYER_IMAGE")) if old else (None,):
+        try:
+            if media:
+                settings.media_type = media
+            settings.file_format = format
+            return
+        except TypeError:
+            continue
+    if old:
+        settings.media_type = old
+        settings.file_format = name
+    raise unknown
+
+
+@contextlib.contextmanager
+def output_settings_kept(scene):
+    """Put the output path and format of the scene back: a single picture has its own."""
+    render, settings = scene.render, scene.render.image_settings
+    path, values = render.filepath, [(name, getattr(settings, name)) for name in _KEPT if hasattr(settings, name)]
+    try:
+        yield
+    finally:
+        render.filepath = path
+        for name, value in values:
+            with contextlib.suppress(TypeError):    # e.g. no color depth for video
+                setattr(settings, name, value)
+
+
+def set_samples(scene, samples, warnings):
+    """Set the render samples of the current engine. Returns what it has now."""
+    engine = scene.render.engine
+    if engine == "CYCLES":
+        return checks.assign(scene.cycles, "samples", samples, warnings=warnings)
+    for name in ("taa_render_samples", "samples"):
+        if engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE") and hasattr(scene.eevee, name):
+            return checks.assign(scene.eevee, name, samples, "samples", warnings)
+    warnings.append(f"samples has no effect in {engine}.")
+    return samples
+
+
+def _samples(scene):
+    if scene.render.engine == "CYCLES":
+        return scene.cycles.samples
+    return getattr(scene.eevee, "taa_render_samples", None) if "EEVEE" in scene.render.engine else None
+
+
+class Frame:
+    """Checked resolution, samples and engine for rendering tools. These stay in the scene; note() says so."""
+
+    def __init__(self, resolution_x, resolution_y, samples=None, engine=None):
+        self.size = [checks.number(name, value, low=1, integer=True)
+                     for name, value in (("resolution_x", resolution_x), ("resolution_y", resolution_y))]
+        self.samples = None if samples is None else checks.number("samples", samples, low=1, integer=True)
+        self.engine = engine
+        self.warnings = []
+        scene = bpy.context.scene
+        editor = scene.sequence_editor if scene.render.use_sequencer else None
+        strips = getattr(editor, "strips", getattr(editor, "sequences", ()))
+        self.no_camera = scene.camera is None and not len(strips)
+
+    def _state(self, scene):
+        render = scene.render
+        return {"engine": render.engine, "resolution": f"{render.resolution_x}x{render.resolution_y} at {render.resolution_percentage}%",
+                "samples": _samples(scene)}
+
+    def apply(self, scene):
+        render = scene.render
+        self.before = self._state(scene)
+        self._old = render.engine, render.resolution_x, render.resolution_y, render.resolution_percentage
+        if self.engine is not None:
+            _set_engine(scene, self.engine)
+        self._old_samples = self.before["samples"], _samples(scene)
+        checks.assign(render, "resolution_x", self.size[0], warnings=self.warnings)
+        checks.assign(render, "resolution_y", self.size[1], warnings=self.warnings)
+        render.resolution_percentage = 100
+        if self.samples is not None:
+            self.samples = set_samples(scene, self.samples, self.warnings)
+        if render.use_border:
+            self.warnings.append("The scene has a render region (Ctrl+B), so only that part is rendered.")
+
+    def take_back(self, scene):
+        render = scene.render
+        if self._old_samples[1] is not None and self.samples is not None:
+            set_samples(scene, self._old_samples[1], [])
+        render.engine, render.resolution_x, render.resolution_y, render.resolution_percentage = self._old
+
+    def note(self, scene):
+        after = self._state(scene)
+        changed = [f"{key} {self.before[key]} -> {after[key]}" for key in after if after[key] != self.before[key]]
+        return f"Also changed in the scene, and kept: {', '.join(changed)}." if changed else None
+
+
+def render_still(scene, path, format):
+    """Render one picture. Returns the path of the file Blender wrote."""
+    places = [path, path + EXTENSIONS.get(format, ""), path + ".tif"]
+    before = {place: os.stat(place).st_mtime_ns for place in places if os.path.isfile(place)}
+    set_file_format(scene, format)
+    scene.render.filepath = path
+    result = bpy.ops.render.render(write_still=True)
+    written = [p for p in places if os.path.isfile(p) and os.stat(p).st_mtime_ns != before.get(p)]
+    if result != {"FINISHED"} or not written:
+        raise RuntimeError(f"Render did not complete successfully: there is no new file at {path}")
+    return written[0]
 
 
 def get_viewport_screenshot(filepath=None):
@@ -62,22 +203,17 @@ def get_viewport_screenshot(filepath=None):
         filepath = os.path.join(tmp_dir, "bmpro_screenshot.png")
 
     # Normalise to absolute path (resolves Blender '//' prefix too)
-    filepath = bpy.path.abspath(filepath)
+    filepath = os.path.abspath(bpy.path.abspath(checks.text("filepath", filepath)))
 
     # Ensure the directory exists
     dirpath = os.path.dirname(filepath)
     if dirpath:
         os.makedirs(dirpath, exist_ok=True)
 
-    # ---- Save current render output settings ----
-    orig_filepath = render.filepath
-    orig_format = render.image_settings.file_format
-    orig_color_mode = render.image_settings.color_mode
-
-    try:
+    with output_settings_kept(scene):
         # Configure output for our screenshot
+        set_file_format(scene, "PNG")
         render.filepath = filepath
-        render.image_settings.file_format = "PNG"
         render.image_settings.color_mode = "RGBA"
 
         # Use opengl render – this captures the viewport reliably
@@ -90,20 +226,32 @@ def get_viewport_screenshot(filepath=None):
             return {"error": "Viewport screenshot failed. Ensure a 3D viewport is visible."}
 
         # Read the written file, resize, and encode to base64
+        if not os.path.isfile(filepath) and os.path.isfile(filepath + ".png"):
+            filepath += ".png"      # Blender adds it to names without one
         if not os.path.isfile(filepath):
             return {"error": f"Screenshot file was not created at {filepath}"}
 
-        image_base64 = _image_to_thumbnail_base64(filepath)
-
         return {
             "filepath": filepath,
-            "image_base64": image_base64,
+            "image_base64": _image_to_thumbnail_base64(filepath),
         }
-    finally:
-        # ---- Restore original settings ----
-        render.filepath = orig_filepath
-        render.image_settings.file_format = orig_format
-        render.image_settings.color_mode = orig_color_mode
+
+
+_ENGINE_NAMES = {
+    "EEVEE": ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"), "BLENDER_EEVEE": ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"),
+    "BLENDER_EEVEE_NEXT": ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"), "WORKBENCH": ("BLENDER_WORKBENCH",),
+}
+
+
+def _set_engine(scene, engine):
+    """EEVEE is BLENDER_EEVEE_NEXT in Blender 4.2 to 4.5, and BLENDER_EEVEE before and after."""
+    for name in _ENGINE_NAMES.get(str(engine).strip().upper(), (str(engine).strip().upper(),)):
+        try:
+            scene.render.engine = name
+            return
+        except TypeError:
+            continue
+    raise ValueError(f"Unknown render engine: {engine!r}. Use CYCLES, EEVEE or BLENDER_WORKBENCH.")
 
 
 def set_render_engine(engine):
@@ -111,7 +259,7 @@ def set_render_engine(engine):
 
     Args:
         engine: One of ``CYCLES``, ``BLENDER_EEVEE_NEXT`` (4.x),
-            ``BLENDER_EEVEE`` (3.x), or ``BLENDER_WORKBENCH``.
+            ``BLENDER_EEVEE`` (3.x and 5.x), or ``BLENDER_WORKBENCH``.
             For EEVEE the function tries ``BLENDER_EEVEE_NEXT`` first and
             falls back to ``BLENDER_EEVEE`` for compatibility.
 
@@ -120,21 +268,10 @@ def set_render_engine(engine):
     """
 
     scene = bpy.context.scene
-    engine = engine.upper()
-
-    # Normalise common aliases
-    if engine in ("EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
-        # Try 4.x name first
-        try:
-            scene.render.engine = "BLENDER_EEVEE_NEXT"
-        except TypeError:
-            scene.render.engine = "BLENDER_EEVEE"
-    else:
-        try:
-            scene.render.engine = engine
-        except TypeError:
-            return {"error": f"Unknown render engine: {engine}"}
-
+    try:
+        _set_engine(scene, engine)
+    except ValueError as e:
+        return {"error": str(e)}
     return {"engine": scene.render.engine}
 
 
@@ -150,74 +287,47 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
         samples: Number of render samples.
         engine: Optional render engine to use (see :func:`set_render_engine`).
 
+    The resolution, samples and engine stay in the scene (``note`` says what
+    changed); its output path and format do not change.
+
     Returns:
-        dict with ``filepath``, ``resolution``, ``engine``, ``samples``,
-        and ``image_base64``.
+        dict with ``filepath`` (the file that was written), ``resolution``,
+        ``engine``, ``samples``, and ``image_base64``.
     """
 
     scene = bpy.context.scene
-    render = scene.render
+    path = os.path.abspath(bpy.path.abspath(checks.text("output_path", output_path)))
+    if os.path.isdir(path):
+        raise ValueError(f"output_path {path} is a folder. Add a file name.")
+    frame = Frame(resolution_x, resolution_y, samples, engine)
+    if frame.no_camera:
+        raise ValueError("The scene has no active camera. Add one with create_camera, or choose one with set_active_camera.")
 
-    # Engine ---
-    if engine is not None:
-        engine_result = set_render_engine(engine)
-        if "error" in engine_result:
-            return engine_result
+    ext = os.path.splitext(path)[1].lower()
+    file_format = _FORMAT_OF.get(ext, "PNG")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
 
-    # Resolution ---
-    render.resolution_x = int(resolution_x)
-    render.resolution_y = int(resolution_y)
-    render.resolution_percentage = 100
+    with output_settings_kept(scene):
+        frame.apply(scene)
+        try:
+            written = render_still(scene, path, file_format)
+        except Exception:
+            frame.take_back(scene)
+            raise
+        image_base64 = _image_to_thumbnail_base64(written)
 
-    # Samples ---
-    current_engine = render.engine
-    if current_engine == "CYCLES":
-        scene.cycles.samples = int(samples)
-    elif current_engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
-        if hasattr(scene.eevee, "taa_render_samples"):
-            scene.eevee.taa_render_samples = int(samples)
-        elif hasattr(scene.eevee, "samples"):
-            scene.eevee.samples = int(samples)
-
-    # Output path & format ---
-    output_path = bpy.path.abspath(output_path)
-    dirpath = os.path.dirname(output_path)
-    if dirpath:
-        os.makedirs(dirpath, exist_ok=True)
-
-    ext_format_map = {
-        ".png": "PNG",
-        ".jpg": "JPEG",
-        ".jpeg": "JPEG",
-        ".bmp": "BMP",
-        ".tif": "TIFF",
-        ".tiff": "TIFF",
-        ".exr": "OPEN_EXR",
-        ".hdr": "HDR",
-    }
-    ext = os.path.splitext(output_path)[1].lower()
-    file_format = ext_format_map.get(ext, "PNG")
-
-    render.filepath = output_path
-    render.image_settings.file_format = file_format
-
-    # Render ---
-    result = bpy.ops.render.render(write_still=True)
-    if result != {"FINISHED"}:
-        return {"error": "Render did not complete successfully."}
-
-    # Base64 encode a thumbnail of the result ---
-    image_base64 = ""
-    if os.path.isfile(output_path):
-        image_base64 = _image_to_thumbnail_base64(output_path)
-
-    return {
-        "filepath": output_path,
-        "resolution": [render.resolution_x, render.resolution_y],
-        "engine": current_engine,
-        "samples": int(samples),
+    if ext and ext not in _FORMAT_OF:
+        frame.warnings.append(f"'{ext}' is no picture format these tools write, so the file is a PNG.")
+    reply = {
+        "filepath": written,
+        "resolution": [scene.render.resolution_x, scene.render.resolution_y],
+        "engine": scene.render.engine,
+        "samples": frame.samples,
         "image_base64": image_base64,
     }
+    if frame.note(scene):
+        reply["note"] = frame.note(scene)
+    return checks.with_warnings(reply, frame.warnings)
 
 
 def set_render_output(format="PNG", path=None, color_depth=None,
@@ -241,26 +351,46 @@ def set_render_output(format="PNG", path=None, color_depth=None,
     render = scene.render
     img = render.image_settings
 
-    img.file_format = format.upper()
+    format = format_name(format)
+    if path is not None:
+        checks.text("path", path)
+    if compression is not None:
+        compression = checks.number("compression", compression, 0, 100, integer=True)
+    if quality is not None:
+        quality = checks.number("quality", quality, 0, 100, integer=True)
 
+    warnings = []
+    old = [(name, getattr(img, name)) for name in _KEPT if hasattr(img, name)]
+    set_file_format(scene, format)
+    if color_depth is not None:
+        try:
+            img.color_depth = str(color_depth)
+        except TypeError:
+            for name, value in old:
+                with contextlib.suppress(TypeError):
+                    setattr(img, name, value)
+            raise ValueError(f"color_depth {color_depth} is not possible in {format}. PNG and TIFF have 8 and 16, "
+                             "OPEN_EXR 16 and 32, HDR 32, the others 8.") from None
     if path is not None:
         render.filepath = path
 
-    if color_depth is not None:
-        img.color_depth = str(color_depth)
+    if compression is not None:
+        img.compression = compression
+        if format != "PNG":
+            warnings.append(f"compression has no effect in {format}. Only PNG uses it.")
+    if quality is not None:
+        img.quality = quality
+        if format not in ("JPEG", "WEBP"):
+            warnings.append(f"quality has no effect in {format}. Only JPEG and WEBP use it.")
 
-    if compression is not None and hasattr(img, "compression"):
-        img.compression = int(compression)
-
-    if quality is not None and hasattr(img, "quality"):
-        img.quality = int(quality)
-
-    return {
+    return checks.with_warnings({
         "file_format": img.file_format,
         "filepath": render.filepath,
         "color_depth": img.color_depth,
         "color_mode": img.color_mode,
-    }
+        "compression": img.compression,
+        "quality": img.quality,
+    }, warnings)
 
 
 def set_render_settings(samples=None, use_denoising=None, denoiser=None,
@@ -278,48 +408,48 @@ def set_render_settings(samples=None, use_denoising=None, denoiser=None,
     render = scene.render
     engine = render.engine
 
-    # --- Samples ---
+    warnings = []
+    eevee = engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE")
     if samples is not None:
-        samples = int(samples)
-        if engine == "CYCLES":
-            scene.cycles.samples = samples
-        elif engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
-            if hasattr(scene.eevee, "taa_render_samples"):
-                scene.eevee.taa_render_samples = samples
-            elif hasattr(scene.eevee, "samples"):
-                scene.eevee.samples = samples
+        samples = checks.number("samples", samples, low=1, integer=True)
 
     # --- Denoising ---
+    if denoiser is not None:        # first: this one can be refused
+        if engine != "CYCLES" or not hasattr(scene.cycles, "denoiser"):
+            warnings.append(f"denoiser has no effect in {engine}. Only Cycles has one.")
+        else:
+            try:
+                scene.cycles.denoiser = checks.text("denoiser", denoiser).strip().upper()
+            except TypeError as e:
+                raise ValueError(f"denoiser '{denoiser}' is not available on this computer: {str(e).split('enum ')[-1]}") from None
     if use_denoising is not None:
         if engine == "CYCLES":
             scene.cycles.use_denoising = bool(use_denoising)
-        elif hasattr(render, "use_eevee_denoising"):
+        elif eevee and hasattr(render, "use_eevee_denoising"):
             render.use_eevee_denoising = bool(use_denoising)
+        else:
+            warnings.append(f"use_denoising has no effect in {engine} in this version of Blender.")
 
-    if denoiser is not None and engine == "CYCLES":
-        if hasattr(scene.cycles, "denoiser"):
-            scene.cycles.denoiser = denoiser.upper()
+    # --- Samples ---
+    if samples is not None:
+        set_samples(scene, samples, warnings)
 
     # --- Film transparent ---
     if film_transparent is not None:
         render.film_transparent = bool(film_transparent)
 
-    # --- Motion blur ---
+    # --- Motion blur --- (EEVEE had its own switch before Blender 4.2)
+    own_blur = scene.eevee if eevee and hasattr(scene.eevee, "use_motion_blur") else render
     if use_motion_blur is not None:
-        if engine == "CYCLES":
-            render.use_motion_blur = bool(use_motion_blur)
-        elif hasattr(scene.eevee, "use_motion_blur"):
-            scene.eevee.use_motion_blur = bool(use_motion_blur)
+        own_blur.use_motion_blur = bool(use_motion_blur)
 
-    # --- Bloom (EEVEE only) ---
-    if use_bloom is not None:
-        if hasattr(scene.eevee, "use_bloom"):
-            scene.eevee.use_bloom = bool(use_bloom)
-
-    # --- Ambient Occlusion (EEVEE) ---
-    if use_ambient_occlusion is not None:
-        if hasattr(scene.eevee, "use_gtao"):
-            scene.eevee.use_gtao = bool(use_ambient_occlusion)
+    # --- Bloom and ambient occlusion (EEVEE before Blender 4.2) ---
+    for label, name, value in (("use_bloom", "use_bloom", use_bloom), ("use_ambient_occlusion", "use_gtao", use_ambient_occlusion)):
+        if value is not None:
+            if hasattr(scene.eevee, name):
+                setattr(scene.eevee, name, bool(value))
+            else:
+                warnings.append(f"{label} has no effect: this version of Blender does not have it.")
 
     # --- Build response ---
     result = {"engine": engine}
@@ -340,9 +470,9 @@ def set_render_settings(samples=None, use_denoising=None, denoiser=None,
             result["use_ambient_occlusion"] = scene.eevee.use_gtao
 
     result["film_transparent"] = render.film_transparent
-    result["use_motion_blur"] = getattr(render, "use_motion_blur", False)
+    result["use_motion_blur"] = own_blur.use_motion_blur
 
-    return result
+    return checks.with_warnings(result, warnings)
 
 
 HANDLERS = {

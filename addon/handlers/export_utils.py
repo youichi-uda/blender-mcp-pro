@@ -12,8 +12,49 @@ from collections import Counter
 import bpy
 import numpy as np
 from mathutils import Matrix
+from mathutils.kdtree import KDTree
 
 from .animation import _get_fcurves
+
+
+@contextlib.contextmanager
+def object_mode_and_selection(only=None):
+    """Object Mode, with only these objects selected when given. Puts mode, selection and active object back."""
+    layer = bpy.context.view_layer
+    active = layer.objects.active
+    mode = active.mode if active else 'OBJECT'
+    together = [o for o in layer.objects if o.mode == mode] if mode != 'OBJECT' else []
+    if mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    selected = [o for o in layer.objects if o.select_get()]
+    locked = [o for o in only or () if o.hide_select]       # these cannot be selected
+    try:
+        if only is not None:
+            for obj in locked:
+                obj.hide_select = False
+            for obj in layer.objects:
+                obj.select_set(False)
+            for obj in only:
+                obj.select_set(True)
+            layer.update()
+        yield
+    finally:
+        if only is not None:
+            for obj in layer.objects:
+                obj.select_set(False)
+            for obj in locked:
+                obj.hide_select = True
+        if mode != 'OBJECT':        # several objects can be in Edit Mode together
+            if bpy.context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            for obj in layer.objects:
+                obj.select_set(obj in together)
+            layer.objects.active = active
+            bpy.ops.object.mode_set(mode=mode)
+        if only is not None or mode != 'OBJECT':
+            for obj in layer.objects:
+                obj.select_set(obj in selected)
+        layer.objects.active = active
 
 
 # ============================================================
@@ -254,19 +295,52 @@ def _shape_modifiers(obj):
     return [m.name for m in live_modifiers(obj) if m.type not in {'SUBSURF', 'TRIANGULATE'}]
 
 
-def _shapes():
-    """{mesh object with such modifiers: positions of its evaluated vertices in the world}"""
-    found, graph = {}, None
+# These read other objects or the scene without pointing to them
+_READS_SCENE = {'NODES', 'CLOTH', 'SOFT_BODY', 'FLUID', 'DYNAMIC_PAINT', 'PARTICLE_SYSTEM', 'COLLISION', 'SURFACE'}
+
+
+def _shape_at_risk(moving):
+    """Mesh objects whose shape can change when the objects in *moving* are applied."""
+    found = []
     for obj in bpy.context.view_layer.objects:
-        if obj.type != 'MESH' or not _shape_modifiers(obj):
-            continue
-        graph = graph or bpy.context.evaluated_depsgraph_get()
-        evaluated = obj.evaluated_get(graph)
+        names = _shape_modifiers(obj) if obj.type == 'MESH' else []
+        if names and (obj in moving or any(
+                m.type in _READS_SCENE or any(p.type == 'POINTER' and p.identifier != "rna_type" and getattr(m, p.identifier) is not None
+                                              for p in m.bl_rna.properties)
+                for m in live_modifiers(obj) if m.name in names)):
+            found.append(obj)
+    return found
+
+
+def _shape(obj):
+    """Positions of the evaluated vertices of the object in the world."""
+    try:
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
         points = np.empty(len(evaluated.data.vertices) * 3, np.float32)
         evaluated.data.vertices.foreach_get("co", points)
         turn, place = np.array(evaluated.matrix_world.to_3x3(), np.float32), np.array(evaluated.matrix_world.translation, np.float32)
-        found[obj] = points.reshape(-1, 3) @ turn.T + place
-    return found
+        return points.reshape(-1, 3) @ turn.T + place
+    except Exception as e:
+        raise TransformError(f"Could not read the shape of '{obj.name}': {str(e).strip().rstrip('.')}.") from e
+
+
+def _same_shape(before, after):
+    """True if the points are in the same places. Their order may differ (Geometry Nodes can sort by place)."""
+    if before.shape != after.shape:
+        return False
+    limit = 1e-4 * max(1, np.abs(after).max(initial=0))
+    if np.abs(before - after).max(initial=0) <= limit:
+        return True
+    if len(before) > 200000:        # comparing in any order would take too long
+        return False
+    for points, others in ((before, after), (after, before)):
+        tree = KDTree(len(points))
+        for i, point in enumerate(points):
+            tree.insert(point, i)
+        tree.balance()
+        if any(tree.find(point)[2] > 2 * limit for point in others):
+            return False
+    return True
 
 
 class TransformError(RuntimeError):
@@ -408,7 +482,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
 
     holders = {}
     try:
-        shapes = _shapes() if moving else {}
+        shapes = {obj: _shape(obj) for obj in _shape_at_risk(moving)} if moving else {}
         for _level, members in sorted(levels.items()):
             todo = [o for o in members if o in still and _has_transform(o, location, rotation, scale)]
             for obj in todo:    # first all copies: each one makes Blender rebuild its dependency graph
@@ -456,10 +530,10 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                         obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
         if state.applied and shapes:
             bpy.context.view_layer.update()
-            for obj, after in _shapes().items():
-                before = shapes.get(obj, after)
-                if before.shape != after.shape or np.abs(before - after).max(initial=0) > 1e-4 * max(1, np.abs(after).max(initial=0)):
-                    state.reshaped[obj.name] = _shape_modifiers(obj)
+            while shapes:       # one at a time: a scene can have many large meshes
+                other, before = shapes.popitem()
+                if not _same_shape(before, _shape(other)):
+                    state.reshaped[other.name] = _shape_modifiers(other)
     except TransformError:
         state.rollback()
         raise
@@ -467,9 +541,12 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
         state.rollback()
         raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip().rstrip('.')}.") from e
     for obj in (o for members in levels.values() for o in members if o not in still):
+        asked = (location, rotation, scale)
         kinds = [kind for i, kind in enumerate(("location", "rotation", "scale"))
-                 if (location, rotation, scale)[i] and _has_transform(obj, *(i == n for n in range(3)))]
-        if kinds or any(abs(a - b) > 1e-6 for x, y in zip(obj.matrix_local, Matrix.Identity(4)) for a, b in zip(x, y)):
+                 if asked[i] and _has_transform(obj, *(i == n for n in range(3)))]
+        place, turn, size = obj.matrix_local.decompose()        # also what constraints and parents make
+        moved = any(abs(v) > 1e-6 for v in place), abs(turn.w) < 1 - 1e-9, any(abs(v - 1) > 1e-6 for v in size)
+        if kinds or any(a and m for a, m in zip(asked, moved)):
             state.kept[obj.name] = kinds, *motion.of(obj)
     return state
 

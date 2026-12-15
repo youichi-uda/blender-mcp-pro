@@ -5,33 +5,85 @@ Blender addon handler for import/export operations.
 import os
 import bpy
 
-from . import export_utils
+from . import checks, export_utils
 
 
-def _get_blender_major_version():
-    """Return the major version of Blender (e.g. 3 or 4)."""
-    return bpy.app.version[0]
+# Operators that read or write each format, the preferred one first. Blender 3.x has
+# add-ons for OBJ, STL and PLY; newer versions have built-in operators and no Collada.
+# Exporters: (operator, option for "only the selected objects").
+_IMPORTERS = {
+    "FBX": ("import_scene.fbx",),
+    "OBJ": ("wm.obj_import", "import_scene.obj"),
+    "GLTF": ("import_scene.gltf",),
+    "GLB": ("import_scene.gltf",),
+    "USD": ("wm.usd_import",),
+    "STL": ("wm.stl_import", "import_mesh.stl"),
+    "DAE": ("wm.collada_import",),
+    "PLY": ("wm.ply_import", "import_mesh.ply"),
+    "SVG": ("import_curve.svg",),
+    "ABC": ("wm.alembic_import",),
+}
+_EXPORTERS = {
+    "FBX": (("export_scene.fbx", "use_selection"),),
+    "OBJ": (("wm.obj_export", "export_selected_objects"), ("export_scene.obj", "use_selection")),
+    "USD": (("wm.usd_export", "selected_objects_only"),),
+    "STL": (("wm.stl_export", "export_selected_objects"), ("export_mesh.stl", "use_selection")),
+    "DAE": (("wm.collada_export", "selected"),),
+    "PLY": (("wm.ply_export", "export_selected_objects"), ("export_mesh.ply", "use_selection")),
+    "ABC": (("wm.alembic_export", "selected"),),
+}
+_OLD_EXPORTERS = {"export_scene.obj", "export_mesh.stl", "export_mesh.ply"}
+
+_EXTENSIONS = {
+    ".fbx": "FBX", ".obj": "OBJ", ".gltf": "GLTF", ".glb": "GLB", ".usd": "USD", ".usda": "USD", ".usdc": "USD",
+    ".usdz": "USD", ".stl": "STL", ".dae": "DAE", ".ply": "PLY", ".svg": "SVG", ".abc": "ABC",
+}
+
+
+def _operator(name):
+    """The operator, or None when this Blender does not have it."""
+    module, _, func = name.partition(".")
+    op = getattr(getattr(bpy.ops, module), func)
+    try:
+        op.get_rna_type()
+    except (KeyError, RuntimeError):
+        return None
+    return op
+
+
+def _pick(names):
+    """First operator of the list that exists. Blender 3.x prefers its add-ons."""
+    if bpy.app.version < (4, 0, 0):
+        names = list(reversed(names))
+    return next((name for name in names if _operator(name)), None)
+
+
+def _no_operator(format, what):
+    version = ".".join(map(str, bpy.app.version[:2]))
+    if format == "DAE":
+        return f"Blender {version} cannot {what} Collada (DAE): Blender 5.0 removed it. Use FBX or GLB instead."
+    return f"Blender {version} has no operator to {what} {format}. Its add-on may be disabled in the preferences."
 
 
 def _detect_format(filepath):
     """Auto-detect format from file extension."""
-    ext = os.path.splitext(filepath)[1].lower()
-    format_map = {
-        ".fbx": "FBX",
-        ".obj": "OBJ",
-        ".gltf": "GLTF",
-        ".glb": "GLB",
-        ".usd": "USD",
-        ".usda": "USD",
-        ".usdc": "USD",
-        ".usdz": "USD",
-        ".stl": "STL",
-        ".dae": "DAE",
-        ".ply": "PLY",
-        ".svg": "SVG",
-        ".abc": "ABC",
-    }
-    return format_map.get(ext)
+    return _EXTENSIONS.get(os.path.splitext(filepath)[1].lower())
+
+
+def _resolve(filepath, format):
+    """(absolute path, format), or ValueError."""
+    checks.text("filepath", filepath)
+    path = os.path.abspath(bpy.path.abspath(filepath))
+    if format is None:
+        format = _detect_format(filepath)
+        if format is None:
+            raise ValueError(f"Could not detect format for: {filepath}. Use one of the extensions "
+                             f"{', '.join(_EXTENSIONS)}, or pass format.")
+    return path, checks.text("format", format).strip().lstrip(".").upper()
+
+
+def _error(message):
+    return {"status": "error", "message": message}
 
 
 def import_file(filepath, format=None):
@@ -48,90 +100,96 @@ def import_file(filepath, format=None):
     Returns:
         dict with status, imported object names, and format.
     """
-    if not os.path.isfile(filepath):
-        return {"status": "error", "message": f"File not found: {filepath}"}
-
-    if format is None:
-        format = _detect_format(filepath)
-    if format is None:
-        return {"status": "error", "message": f"Could not detect format for: {filepath}"}
-
-    format = format.upper()
-    major = _get_blender_major_version()
-
-    # Track existing objects before import
-    existing_objects = set(obj.name for obj in bpy.data.objects)
-
     try:
-        if format == "FBX":
-            bpy.ops.import_scene.fbx(filepath=filepath)
+        path, format = _resolve(filepath, format)
+    except ValueError as e:
+        return _error(str(e))
+    if not os.path.isfile(path):
+        return _error(f"File not found: {filepath}")
+    if format not in _IMPORTERS:
+        return _error(f"Unsupported format: {format}. Use one of {', '.join(_IMPORTERS)}.")
+    operator = _pick(_IMPORTERS[format])
+    if operator is None:
+        return _error(_no_operator(format, "import"))
+    if bpy.context.mode != 'OBJECT':
+        return _error(f"Blender is in {bpy.context.mode} mode. Switch to Object Mode before importing.")
 
-        elif format == "OBJ":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.obj_import(filepath=filepath)
-                except Exception:
-                    bpy.ops.import_scene.obj(filepath=filepath)
-            else:
-                try:
-                    bpy.ops.import_scene.obj(filepath=filepath)
-                except Exception:
-                    bpy.ops.wm.obj_import(filepath=filepath)
-
-        elif format in ("GLTF", "GLB"):
-            bpy.ops.import_scene.gltf(filepath=filepath)
-
-        elif format == "USD":
-            bpy.ops.wm.usd_import(filepath=filepath)
-
-        elif format == "STL":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.stl_import(filepath=filepath)
-                except Exception:
-                    bpy.ops.import_mesh.stl(filepath=filepath)
-            else:
-                try:
-                    bpy.ops.import_mesh.stl(filepath=filepath)
-                except Exception:
-                    bpy.ops.wm.stl_import(filepath=filepath)
-
-        elif format == "DAE":
-            bpy.ops.wm.collada_import(filepath=filepath)
-
-        elif format == "PLY":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.ply_import(filepath=filepath)
-                except Exception:
-                    bpy.ops.import_mesh.ply(filepath=filepath)
-            else:
-                try:
-                    bpy.ops.import_mesh.ply(filepath=filepath)
-                except Exception:
-                    bpy.ops.wm.ply_import(filepath=filepath)
-
-        elif format == "SVG":
-            bpy.ops.import_curve.svg(filepath=filepath)
-
-        elif format == "ABC":
-            bpy.ops.wm.alembic_import(filepath=filepath)
-
-        else:
-            return {"status": "error", "message": f"Unsupported format: {format}"}
-
+    existing = {coll: set(getattr(bpy.data, coll)) for coll in _IMPORTED_DATA}
+    try:
+        result = _operator(operator)(filepath=path)
     except Exception as e:
-        return {"status": "error", "message": f"Import failed: {str(e)}"}
+        _remove_new(existing)
+        return _error(f"Import failed: {str(e).strip()}")
 
-    # Identify newly imported objects
-    new_objects = [obj.name for obj in bpy.data.objects if obj.name not in existing_objects]
+    new_objects = [obj.name for obj in bpy.data.objects if obj not in existing["objects"]]
+    reply = {"status": "success", "format": format, "imported_objects": new_objects, "count": len(new_objects)}
+    if not new_objects:
+        other = [f"{len(new)} {coll.replace('_', ' ')}" for coll in _IMPORTED_DATA
+                 if (new := set(getattr(bpy.data, coll)) - existing[coll])]
+        if 'FINISHED' not in result or not other:
+            _remove_new(existing)
+            return _error(f"Import failed: Blender found no objects in {filepath}. The file may be empty, damaged or not {format}.")
+        reply["warnings"] = [f"The file has no objects. Blender imported only {', '.join(other)}."]
+    return reply
 
-    return {
-        "status": "success",
-        "format": format,
-        "imported_objects": new_objects,
-        "count": len(new_objects),
-    }
+
+_IMPORTED_DATA = ("objects", "meshes", "curves", "armatures", "cameras", "lights", "materials", "images", "actions", "collections")
+
+
+def _remove_new(existing):
+    """Take back what a failed import left in the file."""
+    left = [item for coll in _IMPORTED_DATA for item in getattr(bpy.data, coll) if item not in existing[coll]]
+    if left:
+        bpy.data.batch_remove(left)
+
+
+_VIEWPORT_ONLY = {"LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"}
+_NO_SURFACE = _VIEWPORT_ONLY | {"ARMATURE", "LATTICE", "EMPTY", "GPENCIL", "GREASEPENCIL"}
+_NOT_WRITTEN = {
+    "OBJ": _NO_SURFACE, "STL": _NO_SURFACE, "PLY": _NO_SURFACE, "GLTF": _VIEWPORT_ONLY, "GLB": _VIEWPORT_ONLY,
+    "FBX": {"LATTICE", "SPEAKER", "LIGHT_PROBE"}, "USD": {"LATTICE", "SPEAKER", "LIGHT_PROBE"},
+}
+
+
+def _rendered_objects(layer_collection):
+    """Objects in collections that are neither excluded nor disabled in renders."""
+    if layer_collection.exclude or layer_collection.collection.hide_render:
+        return set()
+    found = set(layer_collection.collection.objects)
+    for child in layer_collection.children:
+        found |= _rendered_objects(child)
+    return found
+
+
+def _left_out(format, objects, by_name):
+    """{object name: why the exporter does not write it}. by_name: only selected objects are exported."""
+    gltf = format in ("GLTF", "GLB")
+    layer = bpy.context.view_layer
+    rendered = _rendered_objects(layer.layer_collection) if format in ("USD", "ABC", "STL", "PLY") else None
+    graph = bpy.context.evaluated_depsgraph_get()
+    found = {}
+    for obj in objects:
+        in_layer = obj.name in layer.objects and layer.objects[obj.name] == obj
+        if obj.type in _NOT_WRITTEN.get(format, ()) and obj.instance_type == 'NONE':
+            found[obj.name] = "this export does not write lights, cameras and probes" if gltf else (
+                f"{format} files hold only geometry" if format in ("OBJ", "STL", "PLY") else f"{format} export does not write this type")
+        elif not in_layer:
+            if not gltf or by_name:
+                found[obj.name] = "it is in an excluded collection or another scene"
+        elif rendered is not None and (obj.hide_render or obj not in rendered):
+            found[obj.name] = f"it is disabled in renders, and {format} export skips that"
+        elif by_name and not obj.select_get() or format == "FBX" and by_name and not obj.visible_get():
+            found[obj.name] = "it is hidden in the viewport"
+        elif format == "OBJ" and (obj.hide_get() or not obj.evaluated_get(graph).is_evaluated):
+            found[obj.name] = "it is hidden in the viewport"
+    return found
+
+
+def _left_out_warnings(left_out):
+    groups = {}
+    for name, why in left_out.items():
+        groups.setdefault(why, []).append(name)
+    return [f"Not in the file: {export_utils._names(names)}, because {why}." for why, names in groups.items()]
 
 
 def _modifier_option(format, objects, apply_modifiers):
@@ -158,16 +216,96 @@ def _modifier_option(format, objects, apply_modifiers):
     return {key: apply_modifiers}, {"use_mesh_modifiers": apply_modifiers}, reply
 
 
+def _export(filepath, format, apply_modifiers, object_names=None):
+    """Write the named objects, or the whole scene, and check that the file is there."""
+    path, format = _resolve(filepath, format)
+    gltf = format in ("GLTF", "GLB")
+    if gltf:        # the exporter goes by the extension, and adds one when there is none
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".glb", ".gltf"):
+            format = ext[1:].upper()
+        else:
+            path += f".{format.lower()}"
+    elif format not in _EXPORTERS:
+        raise ValueError(f"Unsupported export format: {format}. Use one of GLB, GLTF, {', '.join(_EXPORTERS)}.")
+    operator = "export_scene.gltf" if gltf else _pick([name for name, _ in _EXPORTERS[format]])
+    if operator is None or not _operator(operator):
+        raise ValueError(_no_operator(format, "export"))
+    if os.path.isdir(path):
+        raise ValueError(f"{path} is a folder. Add a file name.")
+
+    bpy.context.view_layer.update()     # objects linked a moment ago are missing without this
+    by_name = object_names is not None
+    if by_name:
+        object_names = checks.unique("object_names", object_names)
+        missing = [name for name in object_names if bpy.data.objects.get(name) is None]
+        if missing:
+            raise ValueError(f"Objects not found: {missing}")
+        objects = [bpy.data.objects[name] for name in object_names]
+        outside = [o.name for o in objects if o.name not in bpy.context.view_layer.objects]
+        if outside:
+            raise ValueError(f"{export_utils._names(outside)} cannot be exported: not in the current view layer "
+                             "(excluded collection or another scene).")
+    else:
+        objects = list(bpy.context.scene.objects)
+
+    with export_utils.object_mode_and_selection(objects if by_name else None):
+        left_out = _left_out(format, objects, by_name)
+        if by_name and len(left_out) == len(objects):
+            raise ValueError("Nothing to export. " + " ".join(_left_out_warnings(left_out)))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        before = _stamp(path)
+        options, old_options, reply = _modifier_option(format, [o for o in objects if o.name not in left_out], apply_modifiers)
+        if gltf:
+            reply = export_utils.export_gltf(objects, apply_modifiers, filepath=path, use_selection=by_name,
+                                             export_format="GLB" if format == "GLB" else "GLTF_SEPARATE")
+        else:
+            if format == "FBX" and reply["modifiers_applied"]:
+                graph = bpy.context.evaluated_depsgraph_get()
+                plain = [o.name for o in objects if o.name not in left_out and export_utils.live_modifiers(o)
+                         and not o.evaluated_get(graph).is_evaluated]
+                if plain:
+                    reply["warnings"].append(f"Modifiers not applied on {export_utils._names(plain)}: they are disabled in the "
+                                             "viewport. Show them, then export again.")
+            selected_only = dict(_EXPORTERS[format])[operator]
+            options = old_options if operator in _OLD_EXPORTERS else options
+            _operator(operator)(filepath=path, **({selected_only: True} if by_name else {}), **options)
+    after = _stamp(path)
+    if after is None or after == before:
+        raise RuntimeError(f"Blender wrote no file at {path}")
+
+    reply["warnings"] += _left_out_warnings(left_out)
+    others = [scene.name for scene in bpy.data.scenes if scene != bpy.context.scene and len(scene.objects)]
+    if gltf and not by_name and others:
+        reply["warnings"].append(f"The file also has the objects of the other scenes: {export_utils._names(others)}.")
+    if _EXTENSIONS.get(os.path.splitext(path)[1].lower(), format) != format:
+        reply["warnings"].append(f"The file holds {format} data, but its name ends in {os.path.splitext(path)[1]}. "
+                                 "Other programs may refuse it.")
+    result = {"status": "success", "filepath": filepath, "saved_to": path, "format": format}
+    if by_name:
+        result["exported_objects"] = [name for name in object_names if name not in left_out]
+    return {**result, **reply}
+
+
+def _stamp(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
 def export_object(object_names, filepath, format=None, apply_modifiers=None):
     """
     Export specific objects to a file.
 
-    Selects only the named objects and exports with use_selection=True.
+    Selects only the named objects and exports with use_selection=True; mode and
+    selection are put back afterwards.
 
     Args:
         object_names: List of object names to export.
-        filepath: Destination file path.
-        format: Optional format override.
+        filepath: Destination file path. Missing folders are created.
+        format: Optional format override. For glTF the extension decides (.glb or .gltf).
         apply_modifiers: Write the mesh as the modifiers shape it (viewport
             settings in glTF, FBX and OBJ; render settings in STL, PLY, USD
             and ABC, as Blender's exporters do).
@@ -179,103 +317,18 @@ def export_object(object_names, filepath, format=None, apply_modifiers=None):
             glTF and FBX export Armature modifiers as the skin.
 
     Returns:
-        dict with status, filepath, modifiers_applied and warnings.
+        dict with status, filepath, saved_to (absolute path), exported_objects,
+        modifiers_applied and warnings. Objects that the exporter leaves out
+        (hidden ones, lights in glTF, ...) are named in warnings.
     """
-    if format is None:
-        format = _detect_format(filepath)
-    if format is None:
-        return {"status": "error", "message": f"Could not detect format for: {filepath}"}
-
-    format = format.upper()
-
-    # Deselect all, then select only the requested objects
-    bpy.ops.object.select_all(action="DESELECT")
-    missing = []
-    for name in object_names:
-        obj = bpy.data.objects.get(name)
-        if obj is None:
-            missing.append(name)
-        else:
-            obj.select_set(True)
-
-    if missing:
-        return {"status": "error", "message": f"Objects not found: {missing}"}
-    objects = [bpy.data.objects[name] for name in dict.fromkeys(object_names)]
-
-    major = _get_blender_major_version()
-    options, old_options, reply = _modifier_option(format, objects, apply_modifiers)
-    ext = os.path.splitext(filepath)[1].lower()
-
+    if object_names is None:
+        return _error("object_names must not be empty.")
     try:
-        if format == "FBX":
-            bpy.ops.export_scene.fbx(filepath=filepath, use_selection=True, **options)
-
-        elif format == "OBJ":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.obj_export(filepath=filepath, export_selected_objects=True, **options)
-                except Exception:
-                    bpy.ops.export_scene.obj(filepath=filepath, use_selection=True, **old_options)
-            else:
-                try:
-                    bpy.ops.export_scene.obj(filepath=filepath, use_selection=True, **old_options)
-                except Exception:
-                    bpy.ops.wm.obj_export(filepath=filepath, export_selected_objects=True, **options)
-
-        elif format in ("GLTF", "GLB"):
-            if ext == ".glb":
-                export_fmt = "GLB"
-            else:
-                export_fmt = "GLTF_SEPARATE"
-            reply = export_utils.export_gltf(objects, apply_modifiers, filepath=filepath,
-                                             use_selection=True, export_format=export_fmt)
-
-        elif format == "USD":
-            bpy.ops.wm.usd_export(filepath=filepath, selected_objects_only=True)
-
-        elif format == "STL":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.stl_export(filepath=filepath, export_selected_objects=True, **options)
-                except Exception:
-                    bpy.ops.export_mesh.stl(filepath=filepath, use_selection=True, **old_options)
-            else:
-                try:
-                    bpy.ops.export_mesh.stl(filepath=filepath, use_selection=True, **old_options)
-                except Exception:
-                    bpy.ops.wm.stl_export(filepath=filepath, export_selected_objects=True, **options)
-
-        elif format == "DAE":
-            bpy.ops.wm.collada_export(filepath=filepath, selected=True, **options)
-
-        elif format == "PLY":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.ply_export(filepath=filepath, export_selected_objects=True, **options)
-                except Exception:
-                    bpy.ops.export_mesh.ply(filepath=filepath, use_selection=True, **old_options)
-            else:
-                try:
-                    bpy.ops.export_mesh.ply(filepath=filepath, use_selection=True, **old_options)
-                except Exception:
-                    bpy.ops.wm.ply_export(filepath=filepath, export_selected_objects=True, **options)
-
-        elif format == "ABC":
-            bpy.ops.wm.alembic_export(filepath=filepath, selected=True)
-
-        else:
-            return {"status": "error", "message": f"Unsupported export format: {format}"}
-
+        return _export(filepath, format, apply_modifiers, object_names)
+    except ValueError as e:
+        return _error(str(e))
     except Exception as e:
-        return {"status": "error", "message": f"Export failed: {str(e)}"}
-
-    return {
-        "status": "success",
-        "filepath": filepath,
-        "format": format,
-        "exported_objects": object_names,
-        **reply,
-    }
+        return _error(f"Export failed: {str(e).strip()}")
 
 
 def export_scene(filepath, format=None, apply_modifiers=None):
@@ -283,92 +336,20 @@ def export_scene(filepath, format=None, apply_modifiers=None):
     Export the entire scene to a file.
 
     Args:
-        filepath: Destination file path.
+        filepath: Destination file path. Missing folders are created.
         format: Optional format override.
         apply_modifiers: See export_object().
 
     Returns:
-        dict with status and filepath.
+        dict with status, filepath, saved_to (absolute path), modifiers_applied
+        and warnings, which name the objects that are not in the file.
     """
-    if format is None:
-        format = _detect_format(filepath)
-    if format is None:
-        return {"status": "error", "message": f"Could not detect format for: {filepath}"}
-
-    format = format.upper()
-    objects = list(bpy.context.scene.objects)
-    major = _get_blender_major_version()
-    options, old_options, reply = _modifier_option(format, objects, apply_modifiers)
-    ext = os.path.splitext(filepath)[1].lower()
-
     try:
-        if format == "FBX":
-            bpy.ops.export_scene.fbx(filepath=filepath, **options)
-
-        elif format == "OBJ":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.obj_export(filepath=filepath, **options)
-                except Exception:
-                    bpy.ops.export_scene.obj(filepath=filepath, **old_options)
-            else:
-                try:
-                    bpy.ops.export_scene.obj(filepath=filepath, **old_options)
-                except Exception:
-                    bpy.ops.wm.obj_export(filepath=filepath, **options)
-
-        elif format in ("GLTF", "GLB"):
-            if ext == ".glb":
-                export_fmt = "GLB"
-            else:
-                export_fmt = "GLTF_SEPARATE"
-            reply = export_utils.export_gltf(objects, apply_modifiers, filepath=filepath, export_format=export_fmt)
-
-        elif format == "USD":
-            bpy.ops.wm.usd_export(filepath=filepath)
-
-        elif format == "STL":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.stl_export(filepath=filepath, **options)
-                except Exception:
-                    bpy.ops.export_mesh.stl(filepath=filepath, **old_options)
-            else:
-                try:
-                    bpy.ops.export_mesh.stl(filepath=filepath, **old_options)
-                except Exception:
-                    bpy.ops.wm.stl_export(filepath=filepath, **options)
-
-        elif format == "DAE":
-            bpy.ops.wm.collada_export(filepath=filepath, **options)
-
-        elif format == "PLY":
-            if major >= 4:
-                try:
-                    bpy.ops.wm.ply_export(filepath=filepath, **options)
-                except Exception:
-                    bpy.ops.export_mesh.ply(filepath=filepath, **old_options)
-            else:
-                try:
-                    bpy.ops.export_mesh.ply(filepath=filepath, **old_options)
-                except Exception:
-                    bpy.ops.wm.ply_export(filepath=filepath, **options)
-
-        elif format == "ABC":
-            bpy.ops.wm.alembic_export(filepath=filepath)
-
-        else:
-            return {"status": "error", "message": f"Unsupported export format: {format}"}
-
+        return _export(filepath, format, apply_modifiers)
+    except ValueError as e:
+        return _error(str(e))
     except Exception as e:
-        return {"status": "error", "message": f"Export failed: {str(e)}"}
-
-    return {
-        "status": "success",
-        "filepath": filepath,
-        "format": format,
-        **reply,
-    }
+        return _error(f"Export failed: {str(e).strip()}")
 
 
 def import_image_as_plane(filepath, location=(0, 0, 0)):
@@ -385,18 +366,24 @@ def import_image_as_plane(filepath, location=(0, 0, 0)):
     Returns:
         dict with status and the created object name.
     """
-    if not os.path.isfile(filepath):
-        return {"status": "error", "message": f"File not found: {filepath}"}
+    try:
+        path = os.path.abspath(bpy.path.abspath(checks.text("filepath", filepath)))
+        location = checks.vector("location", location)
+    except ValueError as e:
+        return _error(str(e))
+    if not os.path.isfile(path):
+        return _error(f"File not found: {filepath}")
 
     try:
-        img = bpy.data.images.load(filepath)
+        img = bpy.data.images.load(path)
     except Exception as e:
-        return {"status": "error", "message": f"Failed to load image: {str(e)}"}
+        return _error(f"Failed to load image: {str(e)}")
 
     # Calculate aspect ratio for the plane
     width, height = img.size
     if width == 0 or height == 0:
-        return {"status": "error", "message": "Image has zero dimensions"}
+        bpy.data.images.remove(img)
+        return _error(f"Blender cannot read {filepath} as an image.")
     aspect = width / height
 
     # Create plane mesh

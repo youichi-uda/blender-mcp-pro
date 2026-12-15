@@ -1,29 +1,90 @@
 import bpy
 
+from . import checks
+
 
 def create_material(name):
     """Create a new material with nodes enabled."""
-    mat = bpy.data.materials.new(name=name)
+    mat = bpy.data.materials.new(name=checks.text("name", name))
     mat.use_nodes = True
-    return {"material_name": mat.name}
+    return checks.with_warnings({"material_name": mat.name}, [checks.differs("name", name, mat.name)])
+
+
+def _object_for_material(object_name):
+    """Return (object, error_dict); the object can hold materials."""
+    obj = bpy.data.objects.get(object_name)
+    if obj is None:
+        return None, {"error": f"Object '{object_name}' not found"}
+    if not hasattr(obj.data, "materials"):
+        return None, {"error": f"Object '{object_name}' ({obj.type}) cannot have materials"}
+    return obj, None
+
+
+def _shared_note(obj, slot):
+    """A material on the data of several objects changes all of them."""
+    others = [o.name for o in bpy.data.objects if o.data == obj.data and o != obj]
+    if slot.link == "DATA" and others:
+        return f"'{obj.name}' shares its data with {', '.join(others)}, so the material changed there too."
+    return None
 
 
 def assign_material(object_name, material_name):
     """Assign a material to an object."""
-    obj = bpy.data.objects.get(object_name)
-    if obj is None:
-        return {"error": f"Object '{object_name}' not found"}
+    obj, err = _object_for_material(object_name)
+    if err:
+        return err
 
     mat = bpy.data.materials.get(material_name)
     if mat is None:
         return {"error": f"Material '{material_name}' not found"}
 
-    if len(obj.data.materials) == 0:
+    if len(obj.material_slots) == 0:
         obj.data.materials.append(mat)
     else:
-        obj.data.materials[0] = mat
+        obj.material_slots[0].material = mat
 
-    return {"message": f"Material '{material_name}' assigned to object '{object_name}'"}
+    warnings = [_shared_note(obj, obj.material_slots[0])]
+    if len(obj.material_slots) > 1:
+        warnings.append(f"'{object_name}' has {len(obj.material_slots)} material slots; only slot 0 was changed. "
+                        "Use set_material_slot for the others.")
+    return checks.with_warnings(
+        {"message": f"Material '{material_name}' assigned to object '{object_name}'"}, warnings)
+
+
+# Parameter -> input name in Blender 4.0+, then the name in 3.x.
+_PRINCIPLED_INPUTS = {
+    "base_color": ("Base Color",),
+    "metallic": ("Metallic",),
+    "roughness": ("Roughness",),
+    "specular": ("Specular IOR Level", "Specular"),
+    "emission_color": ("Emission Color", "Emission"),
+    "emission_strength": ("Emission Strength",),
+    "alpha": ("Alpha",),
+    "transmission_weight": ("Transmission Weight", "Transmission"),
+    "ior": ("IOR",),
+    "subsurface_weight": ("Subsurface Weight", "Subsurface"),
+    "coat_weight": ("Coat Weight", "Clearcoat"),
+    "sheen_weight": ("Sheen Weight", "Sheen"),
+    "anisotropic": ("Anisotropic",),
+}
+
+
+def _output_node(tree):
+    """The Material Output that Blender renders, or None."""
+    node = tree.get_output_node("ALL") if hasattr(tree, "get_output_node") else None
+    return node or next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+
+
+def _upstream(node):
+    """Names of all nodes that lead into *node*."""
+    seen, todo = set(), [node] if node else []
+    while todo:
+        for inp in todo.pop().inputs:
+            for link in inp.links:
+                if link.from_node.name not in seen:
+                    seen.add(link.from_node.name)
+                    todo.append(link.from_node)
+    return seen
 
 
 def set_principled_bsdf(
@@ -48,60 +109,13 @@ def set_principled_bsdf(
 
     Fix for Issue #190: Always checks for an existing Principled BSDF node
     before creating one, preventing duplicate nodes.
+
+    normal_strength sets the Strength of the Normal Map or Bump node that is
+    connected to the Normal input.
     """
     mat = bpy.data.materials.get(material_name)
     if mat is None:
         return {"error": f"Material '{material_name}' not found"}
-
-    if not mat.use_nodes:
-        mat.use_nodes = True
-
-    node_tree = mat.node_tree
-
-    # Fix for Issue #190 - Find existing Principled BSDF node instead of
-    # always creating a new one, which caused duplicate nodes.
-    principled_node = None
-    for node in node_tree.nodes:
-        if node.type == "BSDF_PRINCIPLED":
-            principled_node = node
-            break
-
-    if principled_node is None:
-        principled_node = node_tree.nodes.new(type="ShaderNodeBsdfPrincipled")
-        principled_node.location = (0, 0)
-
-        # Connect to Material Output if one exists
-        output_node = None
-        for node in node_tree.nodes:
-            if node.type == "OUTPUT_MATERIAL":
-                output_node = node
-                break
-
-        if output_node is None:
-            output_node = node_tree.nodes.new(type="ShaderNodeOutputMaterial")
-            output_node.location = (300, 0)
-
-        node_tree.links.new(
-            principled_node.outputs["BSDF"], output_node.inputs["Surface"]
-        )
-
-    # Map parameter names to Blender 4.x Principled BSDF input names
-    param_to_input = {
-        "base_color": "Base Color",
-        "metallic": "Metallic",
-        "roughness": "Roughness",
-        "specular": "Specular IOR Level",
-        "emission_color": "Emission Color",
-        "emission_strength": "Emission Strength",
-        "alpha": "Alpha",
-        "transmission_weight": "Transmission Weight",
-        "ior": "IOR",
-        "subsurface_weight": "Subsurface Weight",
-        "coat_weight": "Coat Weight",
-        "sheen_weight": "Sheen Weight",
-        "anisotropic": "Anisotropic",
-        "normal_strength": "Normal",
-    }
 
     params = {
         "base_color": base_color,
@@ -119,28 +133,74 @@ def set_principled_bsdf(
         "anisotropic": anisotropic,
         "normal_strength": normal_strength,
     }
+    params = {k: v for k, v in params.items() if v is not None}
+    if not params:
+        return {"error": f"No value given. Give at least one of: {', '.join([*_PRINCIPLED_INPUTS, 'normal_strength'])}"}
+    for name, value in params.items():
+        if name in ("base_color", "emission_color"):
+            checks.color(name, value)
+        else:
+            checks.number(name, value)
+
+    if not mat.use_nodes:
+        mat.use_nodes = True
+    node_tree = mat.node_tree
+    warnings = []
+
+    # Fix for Issue #190 - Find existing Principled BSDF node instead of
+    # always creating a new one, which caused duplicate nodes.
+    # One that leads to the output comes before a loose one.
+    visible = _upstream(_output_node(node_tree))
+    found = [n for n in node_tree.nodes if n.type == "BSDF_PRINCIPLED"]
+    found.sort(key=lambda n: n.name not in visible)
+    principled_node = found[0] if found else None
+
+    bump = None
+    if normal_strength is not None:
+        links = principled_node.inputs["Normal"].links if principled_node else ()
+        bump = links[0].from_node if links else None
+        if bump is None or bump.type not in ("NORMAL_MAP", "BUMP"):
+            return {"error": "normal_strength needs a Normal Map or Bump node connected to the Normal input "
+                             f"of the Principled BSDF; '{material_name}' has none"}
+
+    if principled_node is None:
+        principled_node = node_tree.nodes.new(type="ShaderNodeBsdfPrincipled")
+        principled_node.location = (0, 0)
+
+        # Connect to Material Output if one exists
+        output_node = _output_node(node_tree)
+        if output_node is None:
+            output_node = node_tree.nodes.new(type="ShaderNodeOutputMaterial")
+            output_node.location = (300, 0)
+
+        surface = output_node.inputs["Surface"]
+        if surface.is_linked:
+            warnings.append(f"'{material_name}' had no Principled BSDF. One was added and now takes the place of "
+                            f"'{surface.links[0].from_node.name}' at the material output.")
+        node_tree.links.new(principled_node.outputs["BSDF"], surface)
+    else:
+        if len(found) > 1:
+            warnings.append(f"'{material_name}' has {len(found)} Principled BSDF nodes; '{principled_node.name}' was changed.")
+        if principled_node.name not in visible:
+            warnings.append(f"'{principled_node.name}' is not connected to the material output, so the change is not visible.")
 
     set_values = {}
-
     for param_name, value in params.items():
-        if value is None:
-            continue
-
-        input_name = param_to_input.get(param_name)
-        if input_name is None:
-            continue
-
-        if input_name not in principled_node.inputs:
-            continue
-
-        if isinstance(value, list):
-            principled_node.inputs[input_name].default_value = value
+        if param_name == "normal_strength":
+            inp = bump.inputs["Strength"]
         else:
-            principled_node.inputs[input_name].default_value = value
+            inp = next((principled_node.inputs[n] for n in _PRINCIPLED_INPUTS[param_name] if n in principled_node.inputs), None)
+        if inp is None:
+            warnings.append(f"{param_name}: the Principled BSDF of this Blender version has no such input.")
+            continue
+        actual = checks.set_socket(inp, value, param_name, warnings)
+        set_values[param_name] = value if checks.same(value, actual) else actual
 
-        set_values[param_name] = value
+    strength = principled_node.inputs.get("Emission Strength")
+    if emission_color is not None and strength is not None and not strength.is_linked and strength.default_value == 0:
+        warnings.append("The emission strength is 0, so the emission color is not visible. Set emission_strength too.")
 
-    return {"material_name": material_name, "set_values": set_values}
+    return checks.with_warnings({"material_name": material_name, "set_values": set_values}, warnings)
 
 
 def get_material_info(material_name):
@@ -160,16 +220,12 @@ def get_material_info(material_name):
             "name": node.name,
             "inputs": {},
         }
-        for inp in node.inputs:
-            try:
-                node_info["inputs"][inp.name] = {
-                    "type": inp.type,
-                    "default_value": list(inp.default_value)
-                    if hasattr(inp.default_value, "__iter__")
-                    else inp.default_value,
-                }
-            except (AttributeError, TypeError):
-                node_info["inputs"][inp.name] = {"type": inp.type}
+        # Several inputs can have one name: the first one in use keeps it, the others go by identifier.
+        for inp in sorted(node.inputs, key=lambda s: not s.enabled):
+            entry = {"type": inp.type}
+            if hasattr(inp, "default_value"):
+                entry["default_value"] = checks.plain(inp.default_value)
+            node_info["inputs"][inp.identifier if inp.name in node_info["inputs"] else inp.name] = entry
         result["nodes"].append(node_info)
 
     for link in mat.node_tree.links:
@@ -196,30 +252,36 @@ def delete_material(name):
     if mat is None:
         return {"error": f"Material '{name}' not found"}
 
+    users = [o.name for o in bpy.data.objects if any(s.material == mat for s in o.material_slots)]
     bpy.data.materials.remove(mat)
-    return {"message": f"Material '{name}' deleted"}
+    warnings = []
+    if users:
+        warnings.append(f"The material was in use; its slots are empty now on: {', '.join(users)}.")
+    return checks.with_warnings({"message": f"Material '{name}' deleted"}, warnings)
 
 
 def set_material_slot(object_name, slot_index, material_name):
     """Set a specific material slot on an object to a given material."""
-    obj = bpy.data.objects.get(object_name)
-    if obj is None:
-        return {"error": f"Object '{object_name}' not found"}
+    obj, err = _object_for_material(object_name)
+    if err:
+        return err
 
     mat = bpy.data.materials.get(material_name)
     if mat is None:
         return {"error": f"Material '{material_name}' not found"}
 
-    if slot_index < 0 or slot_index >= len(obj.data.materials):
+    slot_index = checks.number("slot_index", slot_index, integer=True)
+    if slot_index < 0 or slot_index >= len(obj.material_slots):
         return {
             "error": f"Slot index {slot_index} out of range "
-            f"(object has {len(obj.data.materials)} slots)"
+            f"(object has {len(obj.material_slots)} slots)"
         }
 
-    obj.data.materials[slot_index] = mat
-    return {
+    slot = obj.material_slots[slot_index]
+    slot.material = mat
+    return checks.with_warnings({
         "message": f"Material slot {slot_index} on '{object_name}' set to '{material_name}'"
-    }
+    }, [_shared_note(obj, slot)])
 
 
 HANDLERS = {
