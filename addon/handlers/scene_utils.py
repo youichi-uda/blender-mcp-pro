@@ -139,9 +139,9 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
     If object_names is None, applies to all mesh objects of the current view layer.
     Objects that share a mesh get their own copy of it first. All or nothing:
     on an error the scene is put back. Lights, cameras and other objects without
-    geometry are left as they are and listed in "skipped". So are objects with
-    animated transforms, as far as applying would change the animation; "warnings"
-    has the reasons.
+    geometry are left as they are and listed in "skipped". So are objects
+    that have to do with animation, NLA, constraints or drivers; "warnings" has
+    the reasons and how to apply them by hand.
     """
     if object_names:
         targets = []

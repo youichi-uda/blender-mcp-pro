@@ -491,7 +491,7 @@ def prepare_for_export(
     transforms = None
     if apply_transforms:
         try:
-            transforms = export_utils.apply_transforms(targets, every_action=format == "FBX")
+            transforms = export_utils.apply_transforms(targets)
         except export_utils.TransformError as e:
             return {"status": "error", "message": f"{e} Nothing was changed.", "format": format, "errors": errors}
         for name in transforms.applied:
