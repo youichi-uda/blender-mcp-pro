@@ -486,10 +486,13 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
     sign = 1 if lean > 0 else -1
     to_rig = armature_obj.matrix_world.inverted() @ mesh_obj.matrix_world
     points = [to_rig @ v.co for v in mesh_obj.data.vertices]
+    size = max(max(p[i] for p in points) - min(p[i] for p in points) for i in range(3))
+    on_plane, reach = size * 1e-5, size * 1e-3
     source_groups = {vg.index for vg in groups if vg.name in bones and vg.name.endswith(src_suffix)}
     side = [0.0, 0.0]       # weight of the source bones on their own half, on the other half
     for p, v in zip(points, mesh_obj.data.vertices):
-        side[p.x * sign < 0] += sum(g.weight for g in v.groups if g.group in source_groups)
+        if abs(p.x) > on_plane:
+            side[p.x * sign < 0] += sum(g.weight for g in v.groups if g.group in source_groups)
     if side[1] > side[0]:
         return {"mesh": mesh_obj.name,
                 "skipped": f"most of its {src_suffix} weights are on the other half than the {src_suffix} bones"}
@@ -498,9 +501,6 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
     for name in [vg.name for vg in groups]:
         if name in bones and name.endswith(src_suffix) and flip(name) not in groups:
             created.append(groups.new(name=flip(name)).name)
-
-    size = max(max(p[i] for p in points) - min(p[i] for p in points) for i in range(3))
-    on_plane, reach = size * 1e-5, size * 1e-3
 
     tree = KDTree(len(points))
     for i, p in enumerate(points):

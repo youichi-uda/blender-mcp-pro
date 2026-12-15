@@ -518,7 +518,7 @@ def prepare_for_export(
                                     "(FBX export would drop the shape keys). It keeps its quads/ngons")
                 continue
             old = next((m for m in obj.modifiers
-                        if m.type == 'TRIANGULATE' and m.name.startswith("Export_Triangulate")), None)
+                        if export_utils.is_export_triangulate(m)), None)
             if old:     # from an earlier call: it must be on, and the last modifier
                 index = obj.modifiers.find(old.name)
                 reused.append((obj, old, index, old.show_viewport, old.show_render))
@@ -579,8 +579,7 @@ def _export_warnings(targets, format):
             warnings.append(f"'{obj.name}' has no UV map — textures will not display correctly")
 
         # Unapplied modifiers
-        unapplied = [m.name for m in obj.modifiers if m.type != 'ARMATURE'
-                     and not (m.type == 'TRIANGULATE' and m.name.startswith("Export_Triangulate"))]
+        unapplied = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and not export_utils.is_export_triangulate(m)]
         if unapplied:
             message = f"'{obj.name}' has unapplied modifiers: {', '.join(unapplied)}. "
             if gltf and export_utils.has_shape_keys(obj):
