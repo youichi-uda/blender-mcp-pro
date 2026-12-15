@@ -48,12 +48,12 @@ def _has_transform(obj, location, rotation, scale):
     return False
 
 
-def _depth(obj):
-    depth = 0
+def _parents(obj):
+    found = []
     while obj.parent:
         obj = obj.parent
-        depth += 1
-    return depth
+        found.append(obj)
+    return found
 
 
 def _remap_shape_key_drivers(old, new):
@@ -114,15 +114,21 @@ class AppliedTransforms:
             if backup is None:
                 obj.data = holder[0]
             else:
-                name = changed.name
+                name, key_name = changed.name, None
                 if getattr(changed, "shape_keys", None):
+                    key_name = changed.shape_keys.name
                     _remap_shape_key_drivers(changed.shape_keys, backup.shape_keys)
+                if changed.asset_data:      # ID.copy() leaves it behind
+                    backup.asset_mark()
+                    backup.asset_data = changed.asset_data
                 changed.user_remap(backup)
                 backup.use_fake_user = changed.use_fake_user
                 holder[0] = backup
             bpy.data.batch_remove([changed])
             if backup is not None:
                 backup.name = name
+                if key_name:
+                    backup.shape_keys.name = key_name
         for obj, values in reversed(self._transforms):
             for prop, value in values.items():
                 setattr(obj, prop, value)
@@ -146,17 +152,23 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
         if obj.type in _NO_TRANSFORM_DATA:
             state.skipped.append(obj.name)
         else:
-            levels.setdefault(_depth(obj), []).append(obj)
+            levels.setdefault(len(_parents(obj)), []).append(obj)
+
+    moving = set()      # what has a transform now or can get one from a parent
+    for _level, members in sorted(levels.items()):
+        for obj in members:
+            if not _has_transform(obj, location, rotation, scale) and not any(p in moving for p in _parents(obj)):
+                continue
+            moving.add(obj)
+            if obj.mode != 'OBJECT':
+                raise TransformError(f"'{obj.name}' is in {obj.mode} mode. Switch to Object Mode first.")
+            if obj.library or (obj.data is not None and obj.data.library):
+                raise TransformError(f"'{obj.name}' is linked from another .blend file. Make it local first.")
 
     holders = {}
     try:
         for _level, members in sorted(levels.items()):
             todo = [o for o in members if _has_transform(o, location, rotation, scale)]
-            for obj in todo:
-                if obj.mode != 'OBJECT':
-                    raise TransformError(f"'{obj.name}' is in {obj.mode} mode. Switch to Object Mode first.")
-                if obj.library or (obj.data is not None and obj.data.library):
-                    raise TransformError(f"'{obj.name}' is linked from another .blend file. Make it local first.")
             for obj in todo:    # first all copies: each one makes Blender rebuild its dependency graph
                 state._save(obj, holders)
             if todo:
@@ -168,9 +180,6 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 if 'FINISHED' not in result:
                     raise RuntimeError("Blender cancelled the operation")
                 state.applied.append(obj.name)
-    except TransformError:
-        state.rollback()
-        raise
     except Exception as e:
         state.rollback()
         raise TransformError(f"Could not apply transforms on '{obj.name}': {str(e).strip().rstrip('.')}.") from e
@@ -208,40 +217,55 @@ def is_export_triangulate(mod):
 
 
 def _gltf_scope(objects, use_selection):
-    """{object: (scene, view layer)} for the objects and everything else Blender's glTF exporter writes with them.
+    """{object: [(scene, view layer)]} for the objects and everything else Blender's glTF exporter writes with them.
 
     It also writes the contents of collection instances and all other scenes
-    (with use_selection: what is selected there), each in the view layer that
-    becomes active when the exporter switches to the scene.
+    (with use_selection: what is selected there). The exporter goes through
+    the scenes in order; Blender keeps the name of the active view layer when
+    it switches, or takes the first one of the scene.
     """
-    active = bpy.context.view_layer
-    scope = dict.fromkeys(objects, (bpy.context.scene, active))
+    current, name = bpy.context.scene, bpy.context.view_layer.name
+    scope = {obj: [(current, bpy.context.view_layer)] for obj in objects}
     for scene in bpy.data.scenes:
-        if scene != bpy.context.scene:
-            layer = (scene.view_layers.get(active.name)
-                     or next((v for v in scene.view_layers if v.use), scene.view_layers[0]))
+        layer = scene.view_layers.get(name) or scene.view_layers[0]
+        name = layer.name
+        if scene != current:
             for obj in scene.objects:
                 if not use_selection or obj.select_get(view_layer=layer):
-                    scope.setdefault(obj, (scene, layer))
+                    scope.setdefault(obj, []).append((scene, layer))
 
-    queue, collections, children = list(scope), set(), None
+    queue, seen, children = list(scope), set(), None
     while queue:
         obj = queue.pop()
         collection = obj.instance_collection if obj.instance_type == 'COLLECTION' else None
-        if collection is None or collection in collections:
+        if collection is None:
             continue
-        collections.add(collection)
         if children is None:
             children = {}
             for o in bpy.data.objects:
                 children.setdefault(o.parent, []).append(o)
-        members = [o for o in collection.all_objects if o.parent is None]   # the exporter starts at these
-        while members:
-            member = members.pop()
-            members += children.get(member, ())
-            if member not in scope:
-                scope[member] = scope[obj]
-                queue.append(member)
+        for place in scope[obj]:
+            if (collection, place) in seen:
+                continue
+            seen.add((collection, place))
+            # Where the exporter starts: objects without a parent, and in child
+            # collections also objects whose parent is in another collection
+            # (with use_selection only if they are selected).
+            members = [o for o in collection.all_objects if o.parent is None]
+            members += [o for c in collection.children_recursive for o in c.objects
+                        if o.parent and o.parent.users_collection[:1] != o.users_collection[:1]
+                        and (not use_selection or o.select_get(view_layer=place[1]))]
+            visited = set()
+            while members:
+                member = members.pop()
+                if member in visited:
+                    continue
+                visited.add(member)
+                members += children.get(member, ())
+                places = scope.setdefault(member, [])
+                if place not in places:
+                    places.append(place)
+                    queue.append(member)
     return scope
 
 
@@ -257,8 +281,8 @@ def modifier_plan(objects, apply_modifiers=None):
     """
     objects = list(dict.fromkeys(objects))
     keyed = {o for o in objects if o.type == 'MESH' and has_shape_keys(o) and len(o.modifiers)}
-    modified = [o for o in objects if live_modifiers(o)]
-    own_material = [o.name for o in modified if o.type == 'MESH' and any(s.link == 'OBJECT' for s in o.material_slots)]
+    own_material = [o.name for o in objects if o.type == 'MESH' and len(o.modifiers)    # also switched-off ones
+                    and any(s.link == 'OBJECT' for s in o.material_slots)]
     keep_keys = bool(keyed) and not apply_modifiers
     warnings = [
         f"Shape keys of {_names(o.name for o in objects if o in keyed)} were not exported, because apply_modifiers=True. "
@@ -289,24 +313,27 @@ def modifier_plan(objects, apply_modifiers=None):
 
 
 def _evaluate(objects, scope, use):
-    """Call use(object, evaluated object, depsgraph) in the view layer the object is exported from.
+    """Call use(object, evaluated object, depsgraph) in the first view layer it is exported from that evaluates it.
 
-    Returns the objects that view layer does not evaluate: disabled in the
-    viewport, or only in excluded collections.
+    Returns the objects none of them evaluates: disabled in the viewport, or
+    only in excluded collections.
     """
-    places, missing = {}, []
+    places, done = {}, set()
     for obj in objects:
-        places.setdefault(scope[obj], []).append(obj)
+        for place in scope[obj]:
+            places.setdefault(place, []).append(obj)
     for (scene, layer), members in places.items():
+        members = [o for o in members if o not in done]
+        if not members:
+            continue
         with bpy.context.temp_override(scene=scene, view_layer=layer):
             depsgraph = bpy.context.evaluated_depsgraph_get()
             for obj in members:
                 evaluated = obj.evaluated_get(depsgraph)
                 if evaluated.is_evaluated:
                     use(obj, evaluated, depsgraph)
-                else:
-                    missing.append(obj)
-    return missing
+                    done.add(obj)
+    return [o for o in objects if o not in done]
 
 
 def _bake_meshes(objects, scope):
