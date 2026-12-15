@@ -4,6 +4,7 @@ Blender addon handler for import/export operations.
 
 import contextlib
 import os
+import tempfile
 import time
 
 import bpy
@@ -373,7 +374,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
             raise ValueError(nothing)
         if format in ("STL", "PLY") and apply_modifiers is False and _STL_BY_VIEW and operator not in _OLD_EXPORTERS:
             # Blender itself crashes on these (fixed in 5.2)
-            curves = _crashes_without_modifiers(objects)
+            curves = _crashes_without_modifiers([o for o in objects if left_out.get(o.name, _FACELESS) == _FACELESS])
             if curves:
                 raise ValueError(f"This version of Blender can crash when it writes {export_utils._names(curves)} with apply_modifiers=False. "
                                  "Leave apply_modifiers out, or convert them to meshes first.")
@@ -393,15 +394,16 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                                              "viewport. Show them, then export again.")
             selected_only = dict(_EXPORTERS[format])[operator]
             options = old_options if operator in _OLD_EXPORTERS else options
-            target = f"{path}.{os.getpid()}.{format.lower()}" if doubtful else path
-            result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
-            if 'FINISHED' not in result:
-                raise RuntimeError("Blender cancelled the export.")
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) if doubtful else contextlib.nullcontext() as folder:
+                target = os.path.join(folder, f"file.{format.lower()}") if doubtful else path
+                result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
+                if 'FINISHED' not in result:
+                    raise RuntimeError("Blender cancelled the export.")
+                if doubtful:
+                    if _is_empty(format, target):
+                        raise ValueError(nothing)
+                    os.replace(target, path)
             if doubtful:
-                if _is_empty(format, target):
-                    os.remove(target)
-                    raise ValueError(nothing)
-                os.replace(target, path)
                 left_out = {name: why for name, why in left_out.items() if why != _FACELESS}
     after = _stamp(path)
     if after is None or after == before and time.time() - after[0] / 1e9 > 3:    # some drives count time in steps of 2 s

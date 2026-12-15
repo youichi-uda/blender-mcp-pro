@@ -412,7 +412,7 @@ def join_objects(object_names):
                 "selected_editable_objects": objects}
 
     for obj in others:
-        if obj.type == 'ARMATURE' and any(s != bpy.context.scene and obj.name in s.objects for s in bpy.data.scenes):
+        if obj.type == 'ARMATURE' and any(s != bpy.context.scene and any(o == obj for o in s.objects) for s in bpy.data.scenes):
             return {"error": f"'{obj.name}' is also in another scene and would lose its bones there. Duplicate it and join the copy."}
 
     def join(op):
@@ -436,7 +436,7 @@ def join_objects(object_names):
         warnings.append(f"These objects have no parent any more: {', '.join(c.name for c in children)}."
                         + (f" They moved: {', '.join(moving)}." if moving else ""))
     def elsewhere(obj):
-        return [s.name for s in bpy.data.scenes if s != bpy.context.scene and obj.name in s.objects and s.objects[obj.name] == obj]
+        return [s.name for s in bpy.data.scenes if s != bpy.context.scene and any(o == obj for o in s.objects)]
 
     # One that is also in another scene stays there
     sharing = [o.name for o in bpy.data.objects if o.data == target.data and (o not in objects or o != target and elsewhere(o))]
