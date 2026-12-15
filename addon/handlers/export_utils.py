@@ -653,7 +653,7 @@ def _bake_meshes(objects, scope):
     try:
         # Modifiers may read the pose and the instances of other objects: change only the object that is captured
         makers = _instances(objects, scope)
-        exact = hasattr(bpy.types.Object, "evaluated_geometry")     # older Blender can miss some makers
+        exact = _reads_instances()
         alone = [o for o in nodes if o in makers or armatures.get(o) or not exact]
         if alone:
             group = _realize_group()
@@ -812,6 +812,25 @@ def evaluated_meshes(objects, scope):
         bpy.context.view_layer.update()
 
 
+def _reads_instances():
+    """False on older Blender, which can miss objects that make instances."""
+    return hasattr(bpy.types.Object, "evaluated_geometry")
+
+
+def _replaces_materials(obj):
+    """True if a node group of the object, or a group inside it, has a Replace Material node."""
+    trees, seen = [m.node_group for m in live_modifiers(obj) if m.type == 'NODES'], set()
+    while trees:
+        tree = trees.pop()
+        if tree is None or tree in seen:
+            continue
+        seen.add(tree)
+        if any(n.bl_idname == "GeometryNodeReplaceMaterial" for n in tree.nodes):
+            return True
+        trees += [getattr(n, "node_tree", None) for n in tree.nodes]
+    return False
+
+
 def _instances(objects, scope):
     """{object: number of Geometry Nodes instances} for the objects that make any."""
     counts, listed = {}, {}
@@ -884,6 +903,11 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
         hidden = _evaluate(written, scope, lambda *_: None)
         counts = _instances(written, scope)
         missing = []
+        scattered = [] if _reads_instances() else [o.name for o in written if o not in counts and o.hide_get()
+                                                   and any(m.type == 'NODES' for m in live_modifiers(o))]
+        if scattered:
+            warnings.append(f"This version of Blender cannot tell whether the hidden objects {_names(scattered)} make Geometry "
+                            "Nodes instances. If they do, those are not in the file: show the objects and export again")
         if export_apply and counts:
             # The exporter skips instances by default, and its own option for them loses colors, shear and the
             # place of collection instances. So they become geometry of their object. Other objects with nodes are
@@ -897,6 +921,12 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
                 meshes = {o for o in new if o.type == 'MESH'}
                 new = [o for o in local if o not in bake and _reads(o, meshes)]
                 bake = bake + new
+            unsure = [o.name for o in bake if o.type != 'MESH' and any(s.link == 'OBJECT' for s in o.material_slots)
+                      and _replaces_materials(o)]
+            if unsure:
+                warnings.append(f"Check the materials of {_names(unsure)} in the file: a material that is set on the object "
+                                "can be lost when the object also has a Replace Material node. If it is wrong, set the "
+                                "material on the curve data instead")
             missing = [o for o in counts if o not in bake]
         with evaluated_meshes(bake, scope):
             bpy.ops.export_scene.gltf(export_apply=export_apply, **kwargs)
