@@ -3,6 +3,22 @@
 import re
 
 import bpy
+from mathutils import Matrix, Vector
+from mathutils.kdtree import KDTree
+
+
+def _meshes_of(armature_obj):
+    """Local mesh objects that follow the armature: parented to it, or with an Armature modifier on it.
+
+    Objects that share a mesh also share its vertex groups, so each mesh is returned once.
+    """
+    found = {}
+    for obj in bpy.data.objects:
+        if obj.type == 'MESH' and not obj.data.library and (
+                obj.parent == armature_obj
+                or any(m.type == 'ARMATURE' and m.object == armature_obj for m in obj.modifiers)):
+            found.setdefault(obj.data, obj)
+    return list(found.values())
 
 
 def diagnose_rig(armature_name):
@@ -13,6 +29,7 @@ def diagnose_rig(armature_name):
     - Disconnected bone chains
     - Deform bones with missing vertex groups
     - Vertices with zero total weight
+    - Vertices whose weights do not sum to 1
     - Vertices influenced by too many bones (>4)
     - Constraints with missing targets
     - Bone roll inconsistencies between symmetrical pairs
@@ -124,6 +141,7 @@ def diagnose_rig(armature_name):
         # Zero-weight and over-influenced vertices
         zero_weight_count = 0
         over_influenced_count = 0
+        bad_sums = []
         for vert in mesh_obj.data.vertices:
             total_weight = 0.0
             influence_count = 0
@@ -136,6 +154,8 @@ def diagnose_rig(armature_name):
                             influence_count += 1
             if total_weight < 0.001:
                 zero_weight_count += 1
+            elif abs(total_weight - 1.0) > 0.01:
+                bad_sums.append(total_weight)
             if influence_count > 4:
                 over_influenced_count += 1
 
@@ -145,6 +165,16 @@ def diagnose_rig(armature_name):
                 "severity": "error",
                 "message": f"Mesh '{mesh_obj.name}' has {zero_weight_count} vertex(es) with zero deform weight",
                 "details": {"vertex_count": zero_weight_count, "total_vertices": len(mesh_obj.data.vertices)},
+            })
+
+        if bad_sums:
+            issues.append({
+                "type": "unnormalized_weights",
+                "severity": "warning",
+                "message": f"Mesh '{mesh_obj.name}' has {len(bad_sums)} vertex(es) whose deform weights do not sum to 1 "
+                           f"({min(bad_sums):.2f} to {max(bad_sums):.2f}). Run normalize_weights()",
+                "details": {"vertex_count": len(bad_sums), "total_vertices": len(mesh_obj.data.vertices),
+                            "min_sum": round(min(bad_sums), 4), "max_sum": round(max(bad_sums), 4)},
             })
 
         if over_influenced_count > 0:
@@ -238,7 +268,10 @@ def diagnose_rig(armature_name):
 def fix_bone_names(armature_name, convention="BLENDER"):
     """Rename bones to follow Blender naming convention (.L/.R).
 
-    Also renames matching vertex groups on skinned meshes.
+    Also renames matching vertex groups on skinned meshes. Blender renames
+    them itself on meshes whose Armature modifier points to this rig; the
+    other meshes parented to the rig are done here. Both are counted in
+    vertex_groups_renamed.
 
     convention:
     - BLENDER: Suffix .L / .R (default)
@@ -270,6 +303,8 @@ def fix_bone_names(armature_name, convention="BLENDER"):
     ]
 
     renames = {}  # old_name -> new_name
+    meshes = _meshes_of(armature_obj)
+    groups_before = [[vg.name for vg in obj.vertex_groups] for obj in meshes]
 
     bpy.context.view_layer.objects.active = armature_obj
     bpy.ops.object.mode_set(mode='EDIT')
@@ -303,31 +338,30 @@ def fix_bone_names(armature_name, convention="BLENDER"):
                         new_name = base + suffix
 
                     if new_name != name:
-                        renames[name] = new_name
                         ebone.name = new_name
+                        renames[name] = ebone.name      # ".001" when the name was taken
                     break
     finally:
         bpy.ops.object.mode_set(mode='OBJECT')
 
-    # Rename matching vertex groups on skinned meshes
-    vg_renames = 0
+    # Vertex groups: rename what Blender left alone, then count what changed
+    vg_renames = {}
     if renames:
-        skinned_meshes = [
-            obj for obj in bpy.data.objects
-            if obj.type == 'MESH' and obj.parent == armature_obj
-        ]
-        for mesh_obj in skinned_meshes:
-            for vg in mesh_obj.vertex_groups:
-                if vg.name in renames:
-                    vg.name = renames[vg.name]
-                    vg_renames += 1
+        for mesh_obj, before in zip(meshes, groups_before):
+            for vg, old_name in zip(mesh_obj.vertex_groups, before):
+                if vg.name == old_name and old_name in renames:
+                    vg.name = renames[old_name]
+            changed = sum(vg.name != old_name for vg, old_name in zip(mesh_obj.vertex_groups, before))
+            if changed:
+                vg_renames[mesh_obj.name] = changed
 
     return {
         "status": "success",
         "armature": armature_name,
         "convention": convention,
         "bones_renamed": len(renames),
-        "vertex_groups_renamed": vg_renames,
+        "vertex_groups_renamed": sum(vg_renames.values()),
+        "vertex_groups_renamed_per_mesh": vg_renames,
         "renames": renames,
     }
 
@@ -419,7 +453,94 @@ def normalize_weights(object_name, armature_name=None, limit_per_vertex=4):
     }
 
 
-def mirror_bones(armature_name, direction="LEFT_TO_RIGHT"):
+def _bones_without_weights(mesh_obj, bone_names):
+    """Names in bone_names that move no vertex of the mesh."""
+    index_to_name = {vg.index: vg.name for vg in mesh_obj.vertex_groups if vg.name in bone_names}
+    weighted = {index_to_name[g.group] for v in mesh_obj.data.vertices for g in v.groups
+                if g.group in index_to_name and g.weight > 0.001}
+    return sorted(set(bone_names) - weighted)
+
+
+def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
+    """Copy bone weights to the mirrored vertices, X = 0 of the armature being the mirror plane.
+
+    Only vertex groups named after bones of the rig are changed. Vertices on
+    the plane get the average of both sides. Destination vertices without a
+    mirrored twin keep their weights.
+    """
+    bones = armature_obj.data.bones
+    groups = mesh_obj.vertex_groups
+
+    def flip(name):
+        for a, b in ((src_suffix, dst_suffix), (dst_suffix, src_suffix)):
+            if name.endswith(a) and name[:-len(a)] + b in bones:
+                return name[:-len(a)] + b
+        return name
+
+    created = []
+    for name in [vg.name for vg in groups]:
+        if name in bones and name.endswith(src_suffix) and flip(name) not in groups:
+            created.append(groups.new(name=flip(name)).name)
+
+    to_rig = armature_obj.matrix_world.inverted() @ mesh_obj.matrix_world
+    sign = 1 if src_suffix == ".L" else -1      # .L is +X in Blender
+    points = [to_rig @ v.co for v in mesh_obj.data.vertices]
+    size = max((max(p[i] for p in points) - min(p[i] for p in points) for i in range(3)), default=0)
+    on_plane, reach = size * 1e-5, size * 1e-3
+
+    tree = KDTree(len(points))
+    for i, p in enumerate(points):
+        if p.x * sign > on_plane:
+            tree.insert(p, i)
+    tree.balance()
+
+    index_to_name = {vg.index: vg.name for vg in groups if vg.name in bones}
+    old = [{index_to_name[g.group]: g.weight for g in v.groups if g.group in index_to_name}
+           for v in mesh_obj.data.vertices]
+    mirror = Matrix.Scale(-1, 3, Vector((1, 0, 0)))
+    mirrored = centre = alone = 0
+
+    for i, p in enumerate(points):
+        if p.x * sign > on_plane:
+            continue
+        if abs(p.x) <= on_plane:
+            new = {}
+            for name, weight in old[i].items():
+                for n in (name, flip(name)):
+                    new[n] = new.get(n, 0.0) + weight / 2
+            # Averaging can add bones. Drop the weakest, always both sides of a pair.
+            if len(new) > max(limit, len(old[i])):
+                total, kept = sum(new.values()), {}
+                for pair in sorted({tuple(sorted({n, flip(n)})) for n in new},
+                                   key=lambda pair: (-sum(new[n] for n in pair), pair)):
+                    if len(kept) + len(pair) <= max(limit, len(old[i])):
+                        kept.update((n, new[n]) for n in pair)
+                rest = sum(kept.values())
+                new = {n: w * total / rest for n, w in kept.items()} if rest else new
+            centre += 1
+        else:
+            _co, twin, distance = tree.find(mirror @ p)
+            if twin is None or distance > reach:
+                alone += 1
+                continue
+            new = {flip(name): weight for name, weight in old[twin].items()}
+            mirrored += 1
+        for name in old[i]:
+            if name not in new:
+                groups[name].remove([i])
+        for name, weight in new.items():
+            groups[name].add([i], weight, 'REPLACE')
+
+    return {
+        "mesh": mesh_obj.name,
+        "groups_created": created,
+        "vertices_mirrored": mirrored,
+        "vertices_on_mirror_plane": centre,
+        "vertices_without_twin": alone,
+    }
+
+
+def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False):
     """Mirror bones from one side to the other.
 
     direction:
@@ -427,6 +548,11 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT"):
     - RIGHT_TO_LEFT: Copy .R bones to .L
 
     Mirrors head/tail positions (flips X axis), roll, and parent relationships.
+
+    mirror_weights: also copy the vertex weights of every mesh that follows the
+    rig to the mirrored vertices (replaces the bone weights on that side; the
+    mesh must be symmetrical around the armature's X = 0). Without it only
+    bones are made, and the reply lists the bones that move nothing yet.
     """
     armature_obj = bpy.data.objects.get(armature_name)
     if armature_obj is None or armature_obj.type != 'ARMATURE':
@@ -438,6 +564,12 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT"):
         src_suffix, dst_suffix = ".R", ".L"
     else:
         return {"status": "error", "message": f"Invalid direction '{direction}'. Use LEFT_TO_RIGHT or RIGHT_TO_LEFT"}
+
+    if mirror_weights:
+        editing = [m.name for m in _meshes_of(armature_obj) if m.mode == 'EDIT']
+        if editing:
+            return {"status": "error", "message": f"Mesh '{editing[0]}' is in Edit Mode. Switch to Object Mode "
+                                                  "first. Nothing was changed."}
 
     bpy.context.view_layer.objects.active = armature_obj
     bpy.ops.object.mode_set(mode='EDIT')
@@ -477,12 +609,42 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT"):
     finally:
         bpy.ops.object.mode_set(mode='OBJECT')
 
+    meshes = _meshes_of(armature_obj)
+    weights, warnings = [], []
+    if mirror_weights and created:
+        weights = [_mirror_weights(m, armature_obj, src_suffix, dst_suffix) for m in meshes]
+        for w in weights:
+            if w["vertices_without_twin"]:
+                warnings.append(f"Mesh '{w['mesh']}' is not symmetrical: {w['vertices_without_twin']} vertex(es) on the "
+                                f"{dst_suffix} side have no mirrored twin and kept their old weights.")
+
+    deform = [name for name in created if armature_obj.data.bones[name].use_deform]
+    for mesh_obj in meshes:
+        idle = _bones_without_weights(mesh_obj, deform)
+        source_idle = _bones_without_weights(
+            mesh_obj, [name[:-len(dst_suffix)] + src_suffix for name in deform])
+        idle = [name for name in idle if name[:-len(dst_suffix)] + src_suffix not in source_idle]
+        if not idle:
+            continue
+        if any(m.type == 'MIRROR' and m.use_mirror_vertex_groups and m.show_viewport for m in mesh_obj.modifiers):
+            if all(name in mesh_obj.vertex_groups for name in idle):
+                continue    # the Mirror modifier swaps .L/.R groups on the generated half
+        if mirror_weights:
+            warnings.append(f"Mesh '{mesh_obj.name}' still has no weights for {', '.join(idle)}.")
+        else:
+            warnings.append(f"Only bones were mirrored. Mesh '{mesh_obj.name}' has no weights for {', '.join(idle)}, "
+                            "so these bones move nothing. Call mirror_bones again with mirror_weights=True "
+                            "(symmetrical mesh) or paint the weights.")
+
     return {
         "status": "success",
         "armature": armature_name,
         "direction": direction,
         "bones_mirrored": len(created),
         "bones": created,
+        "weights_mirrored": bool(weights),
+        "meshes": weights,
+        "warnings": warnings,
     }
 
 
