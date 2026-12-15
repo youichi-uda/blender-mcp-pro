@@ -502,31 +502,37 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
         if name in bones and name.endswith(src_suffix) and flip(name) not in groups:
             created.append(groups.new(name=flip(name)).name)
 
-    tree, others = KDTree(len(points)), KDTree(len(points))     # source half, other half
+    tree = KDTree(len(points))      # of the source half
     for i, p in enumerate(points):
-        if abs(p.x) > on_plane:
-            (tree if p.x * sign > 0 else others).insert(p, i)
+        if p.x * sign > on_plane:
+            tree.insert(p, i)
     tree.balance()
-    others.balance()
 
     index_to_name = {vg.index: vg.name for vg in groups if vg.name in bones}
     old = [{index_to_name[g.group]: g.weight for g in v.groups if g.group in index_to_name}
            for v in mesh_obj.data.vertices]
     mirror = Matrix.Scale(-1, 3, Vector((1, 0, 0)))
     mirrored = centre = alone = 0
-    pairs = {}      # vertex -> its twin, or None, where several vertices with different weights share a place
-
-    def spread(kd, found):
-        """All vertices connected to the found ones by steps of on_plane."""
-        found, queue = set(found), list(found)
-        while queue:
-            for _c, index, _d in kd.find_range(points[queue.pop()], on_plane):
-                if index not in found:
-                    found.add(index)
-                    queue.append(index)
-        return found
-
     changed = False
+
+    # One twin for each vertex, nearest first. It matters where several vertices share a place (split seams,
+    # overlapping parts): each has to get the weights of another one.
+    edges, choices = [], {}
+    for i, p in enumerate(points):
+        if p.x * sign < -on_plane:
+            near = tree.find_n(mirror @ p, 16)
+            near = [(distance, index) for _c, index, distance in near
+                    if distance <= min(reach, near[0][2] + on_plane)]
+            choices[i] = [index for _distance, index in near]
+            edges += [(distance, i, index) for distance, index in near]
+    twins, taken = {}, set()
+    for _distance, i, index in sorted(edges):
+        if i not in twins and index not in taken:
+            twins[i] = index
+            taken.add(index)
+    for i, near in choices.items():
+        if near and i not in twins and all(old[index] == old[near[0]] for index in near):
+            twins[i] = near[0]      # more vertices than on the other half, but no doubt about the weights
 
     for i, p in enumerate(points):
         if p.x * sign > on_plane:
@@ -547,21 +553,7 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
                 new = {n: w * total / rest for n, w in kept.items()} if rest else new
             centre += 1
         else:
-            _co, twin, distance = tree.find(mirror @ p)
-            if twin is None or distance > reach:
-                alone += 1
-                continue
-            # Several vertices in one place (split seams, overlapping parts): pair each with one, nearest first
-            if i not in pairs and any(old[index] != old[twin] for _c, index, _d in tree.find_range(points[twin], on_plane)):
-                here = spread(others, [i])
-                same = spread(tree, {tree.find(mirror @ points[a])[1] for a in here})
-                taken = set()
-                pairs.update(dict.fromkeys(here))
-                for _d, a, b in sorted(((mirror @ points[a] - points[b]).length, a, b) for a in here for b in same):
-                    if pairs[a] is None and b not in taken:
-                        pairs[a] = b
-                        taken.add(b)
-            twin = pairs.get(i, twin)
+            twin = twins.get(i)
             if twin is None:
                 alone += 1
                 continue

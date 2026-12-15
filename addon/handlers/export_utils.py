@@ -413,7 +413,7 @@ def _bake_meshes(objects, scope):
     """
     armatures = {o: [m for m in o.modifiers if m.type == 'ARMATURE' and m.show_viewport]
                  for o in objects if o.type == 'MESH'}
-    nodes = {o for o in objects if any(m.type == 'NODES' for m in live_modifiers(o))}
+    nodes = [o for o in objects if any(m.type == 'NODES' for m in live_modifiers(o))]
     baked = {}
 
     @contextlib.contextmanager
@@ -432,15 +432,12 @@ def _bake_meshes(objects, scope):
 
     group = None
     try:
-        makers = _instances(objects, scope)
-        if makers:
-            group = _realize_group()
         # Node groups may read the pose and the instances of other objects, so those go one at a time
-        alone = [o for o in objects if o in makers or (o in nodes and armatures.get(o))]
-        for obj in alone:
-            with unposed([obj]), (_realized(obj, group) if obj in makers else contextlib.nullcontext()):
+        if nodes:
+            group = _realize_group()
+        for obj in nodes:
+            with unposed([obj]), _realized(obj, group):
                 _evaluate([obj], scope, bake)
-        _evaluate([o for o in objects if o in nodes and o not in alone], scope, bake)
         others = [o for o in objects if o not in nodes]
         with unposed(others):
             _evaluate(others, scope, bake)
@@ -458,25 +455,77 @@ def _modifier_switch_curves(obj):
     animation = obj.animation_data
     if not animation:
         return []
-    actions = {animation.action, *(s.action for t in animation.nla_tracks for s in t.strips)} - {None}
-    curves = [curve for action in actions for curve in _get_fcurves(action)] + list(animation.drivers)
+    curves = list(animation.drivers)
+    for user in (animation, *(s for t in animation.nla_tracks for s in t.strips)):
+        if user.action and hasattr(user.action, "slots"):      # other slots belong to other objects
+            curves += [curve for layer in user.action.layers for strip in layer.strips for bag in strip.channelbags
+                       if user.action_slot and bag.slot_handle == user.action_slot.handle for curve in bag.fcurves]
+        elif user.action:
+            curves += _get_fcurves(user.action)
     return [c for c in curves if not c.mute and re.fullmatch(r'modifiers\[.*\]\.show_viewport', c.data_path)]
 
 
-def _stand_in(obj, mesh, holder):
-    """(empty data of the same type, node group that outputs the mesh): what a curve shows while its result is exported."""
-    data = bpy.data.curves.new(obj.data.name, obj.type)
-    for material in mesh.materials:
-        data.materials.append(material)
+def _reads(obj, others):
+    """True if a modifier of the object points to one of the others (Shrinkwrap, Boolean, Curve, ...)."""
+    return any(prop.type == 'POINTER' and getattr(mod, prop.identifier) in others
+               for mod in live_modifiers(obj) for prop in mod.bl_rna.properties)
+
+
+def _result_group(holder):
+    """A node group that ignores its input and outputs the mesh of the holder object."""
     group = bpy.data.node_groups.new("Export_Result", 'GeometryNodeTree')
     if hasattr(group, "interface"):
-        group.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        for in_out in ('INPUT', 'OUTPUT'):
+            group.interface.new_socket("Geometry", in_out=in_out, socket_type='NodeSocketGeometry')
     else:
+        group.inputs.new('NodeSocketGeometry', "Geometry")
         group.outputs.new('NodeSocketGeometry', "Geometry")
     source, end = group.nodes.new('GeometryNodeObjectInfo'), group.nodes.new('NodeGroupOutput')
     source.inputs["Object"].default_value = holder
     group.links.new(source.outputs["Geometry"], end.inputs[0])
-    return data, group
+    return group
+
+
+@contextlib.contextmanager
+def _curve_results(results):
+    """Make curves export the given meshes {curve object: mesh}. Their own data stays, other objects may follow it."""
+    made, added = [], []        # data to delete, (curve data, number of added materials)
+    try:
+        with contextlib.ExitStack() as stack:
+            for obj, mesh in results.items():
+                # The exporter takes the materials from the slots of the curve and skips empty slots
+                shown = [obj.material_slots[i].material if i < len(obj.material_slots)
+                         and obj.material_slots[i].link == 'OBJECT' else m for i, m in enumerate(mesh.materials)]
+                if any(shown) and not all(shown):
+                    made.append(bpy.data.materials.new("Default"))
+                    shown = [m or made[-1] for m in shown]
+                slots = [s.material for s in obj.material_slots if s.material]
+                new = [m for m in dict.fromkeys(shown) if m and m not in slots]
+                added.append((obj.data, len(new)))
+                for material in new:
+                    obj.data.materials.append(material)
+                slots += new
+                if any(shown):
+                    index = np.empty(len(mesh.polygons), dtype=np.int32)
+                    mesh.polygons.foreach_get("material_index", index)
+                    place = np.array([slots.index(m) for m in shown], dtype=np.int32)
+                    mesh.materials.clear()
+                    for material in slots:
+                        mesh.materials.append(material)
+                    mesh.polygons.foreach_set("material_index", place[np.minimum(index, len(place) - 1)])
+                holder = bpy.data.objects.new("Export_Result", mesh)
+                group = _result_group(holder)
+                made += [holder, group]
+                stack.enter_context(_realized(obj, group))
+            yield
+    finally:
+        for data, number in reversed(added):
+            if number and number == len(data.materials):
+                data.materials.clear()      # pop() would leave one slot on the object
+            for _ in range(min(number, len(data.materials))):
+                data.materials.pop()
+        if made:
+            bpy.data.batch_remove(made)
 
 
 @contextlib.contextmanager
@@ -504,11 +553,10 @@ def evaluated_meshes(objects, scope):
     if bpy.context.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
     baked = _bake_meshes(objects, scope)
-    names = {o: o.data.name for o in baked}
+    names = {o: o.data.name for o in baked if o.type == 'MESH'}
     swapped, hidden, muted = [], [], []
-    extra, made = [], []        # for curves: data to delete, (object, its temporary modifier)
     try:
-        for obj, mesh in baked.items():
+        for obj in names:
             swapped.append((obj, obj.data, [(s.link, s.material) for s in obj.material_slots],
                             (obj.active_shape_key_index, obj.active_material_index)))
             for curve in _modifier_switch_curves(obj):
@@ -518,48 +566,27 @@ def evaluated_meshes(objects, scope):
                 if mod.type != 'PARTICLE_SYSTEM':       # its instances are not in the mesh
                     hidden.append(mod)
                     mod.show_viewport = False
-            if obj.type == 'MESH':
-                obj.data = mesh
-                continue
-            if any(mesh.materials) and not all(mesh.materials):     # the exporter skips empty slots of curves
-                empty = bpy.data.materials.new("Default")
-                extra.append(empty)
-                for i, material in enumerate(mesh.materials):
-                    if material is None:
-                        mesh.materials[i] = empty
-            holder = bpy.data.objects.new("Export_Result", mesh)
-            extra.append(holder)
-            data, group = _stand_in(obj, mesh, holder)
-            extra += [data, group]
-            obj.data = data
-            for slot in obj.material_slots:
-                slot.link = 'DATA'
-            mod = obj.modifiers.new("Export_Result", 'NODES')
-            made.append((obj, mod))
-            mod.node_group = group
+            obj.data = baked[obj]
         # The file should carry the original mesh names
         for obj, original, _slots, _active in swapped:
             if original.name == names[obj] and not original.library:
                 original.name = names[obj] + "_original"
             obj.data.name = names[obj]
-        yield
+        with _curve_results({o: mesh for o, mesh in baked.items() if o.type != 'MESH'}):
+            yield
     finally:
-        for obj, mod in made:
-            obj.modifiers.remove(mod)
         for obj, original, slots, active in swapped:
             obj.data = original
             for slot, (link, material) in zip(obj.material_slots, slots):
                 slot.link = link
                 slot.material = material
-            if obj.type == 'MESH':
-                obj.active_shape_key_index = active[0]
-            obj.active_material_index = active[1]
+            obj.active_shape_key_index, obj.active_material_index = active
         for mod in hidden:
             mod.show_viewport = True
         for curve in muted:
             curve.mute = False
         if baked:
-            bpy.data.batch_remove(extra + list(baked.values()))
+            bpy.data.batch_remove(list(baked.values()))
         for obj, original, _slots, _active in swapped:
             if not original.library:
                 original.name = names[obj]
@@ -641,10 +668,16 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
         if export_apply and counts:
             # The exporter skips instances by default, and its own option for them loses colors, shear and the
             # place of collection instances. So they become geometry of their object. Other objects with nodes are
-            # captured too, because they may read those instances.
+            # captured too, because they may read those instances, and so are objects whose modifiers point to a mesh
+            # that is swapped.
             local = [o for o in written if o.type in {'MESH', 'CURVE', 'SURFACE', 'FONT'}
-                     and not o.library and not o.override_library]
+                     and not o.library and not o.override_library and (o.type == 'MESH' or not o.data.library)]
             bake = [o for o in local if any(m.type == 'NODES' for m in live_modifiers(o))]
+            new = bake
+            while new:
+                meshes = {o for o in new if o.type == 'MESH'}
+                new = [o for o in local if o not in bake and _reads(o, meshes)]
+                bake = bake + new
             missing = [o for o in counts if o not in bake]
         with evaluated_meshes(bake, scope):
             bpy.ops.export_scene.gltf(export_apply=export_apply, **kwargs)
