@@ -92,22 +92,53 @@ def _edit_bones(armature_obj, one_side=False):
             armature_obj.data.use_mirror_x = True
 
 
+def _flat(armature_obj):
+    """Names of the edit bones without length, such as an extrusion that was cancelled."""
+    return [b.name for b in armature_obj.data.edit_bones if b.length <= 1e-6]
+
+
+def _flat_note(armature_obj):
+    names = _flat(armature_obj)
+    if names:
+        return (f"'{armature_obj.name}' is in Edit Mode and has bones without length: {', '.join(names)}. Blender can delete "
+                "them when Edit Mode ends; give them a length with set_bone_property.")
+    return None
+
+
 def _sync(armature_obj):
-    """Bring bones and pose up to date with a rig that is in Edit Mode."""
-    if armature_obj.mode == 'EDIT':
+    """Bring bones and pose up to date with a rig that is in Edit Mode.
+
+    Not while a bone has no length: Blender would delete it (or give it a tiny length).
+    """
+    if armature_obj.mode == 'EDIT' and not _flat(armature_obj):
         armature_obj.update_from_editmode()
 
 
+def _bones(armature_obj):
+    """The bones as they are now: the edit bones when the others cannot be brought up to date."""
+    _sync(armature_obj)
+    return armature_obj.data.edit_bones if _flat(armature_obj) else armature_obj.data.bones
+
+
+def _ends(bone):
+    """Head and tail in the space of the armature."""
+    return (bone.head, bone.tail) if isinstance(bone, bpy.types.EditBone) else (bone.head_local, bone.tail_local)
+
+
+def _follows(mesh_obj, armature_obj):
+    """Does this armature move the mesh? A parent counts when no Armature modifier points to a rig."""
+    rigs = [m.object for m in mesh_obj.modifiers if m.type == 'ARMATURE' and m.object]
+    return armature_obj in (rigs or [mesh_obj.parent])
+
+
 def _meshes_of(armature_obj):
-    """Local mesh objects that follow the armature: parented to it, or with an Armature modifier on it.
+    """Local mesh objects that follow the armature.
 
     Objects that share a mesh also share its vertex groups, so each mesh is returned once.
     """
     found = {}
     for obj in bpy.data.objects:
-        if obj.type == 'MESH' and not obj.data.library and (
-                obj.parent == armature_obj
-                or any(m.type == 'ARMATURE' and m.object == armature_obj for m in obj.modifiers)):
+        if obj.type == 'MESH' and not obj.data.library and _follows(obj, armature_obj):
             found.setdefault(obj.data, obj)
     return list(found.values())
 
@@ -153,8 +184,7 @@ def add_bone(armature_name, bone_name, head=(0, 0, 0), tail=(0, 0, 1), parent_bo
     tail = checks.vector("tail", tail)
     if (mathutils.Vector(tail) - mathutils.Vector(head)).length <= 1e-6:
         raise ValueError(f"The bone would have no length: head and tail are both at {head}.")
-    _sync(armature_obj)
-    if parent_bone is not None and parent_bone not in armature_obj.data.bones:
+    if parent_bone is not None and parent_bone not in _bones(armature_obj):
         return {"status": "error", "message": f"Parent bone '{parent_bone}' not found"}
 
     with _edit_bones(armature_obj, one_side=True) as edit_bones:
@@ -192,8 +222,8 @@ def set_bone_property(armature_name, bone_name, property, value):
     if property not in valid_properties:
         return {"status": "error", "message": f"Invalid property '{property}'. Valid: {sorted(valid_properties)}"}
 
-    _sync(armature_obj)
-    data_bone = armature_obj.data.bones.get(bone_name)
+    bones = _bones(armature_obj)
+    data_bone = bones.get(bone_name)
     if data_bone is None:
         return {"status": "error", "message": f"Bone '{bone_name}' not found"}
 
@@ -206,21 +236,37 @@ def set_bone_property(armature_name, bone_name, property, value):
 
     # Connected bones share a joint: what else gets a new end, and does every bone keep a length?
     parent = data_bone.parent
+    parent_name = parent.name if parent else None
+    old_head, old_tail = _ends(data_bone)
     ends = []       # (bone, its one end, its other end)
     if property == "use_connect" and value:
         if parent is None:
             raise ValueError(f"Bone '{bone_name}' has no parent to connect to.")
-        ends.append((bone_name, parent.tail_local, data_bone.tail_local))
+        ends.append((bone_name, _ends(parent)[1], old_tail))
     elif property == "tail":
-        ends.append((bone_name, value, data_bone.head_local))
-        ends += [(c.name, value, c.tail_local) for c in data_bone.children if c.use_connect]
+        ends.append((bone_name, value, old_head))
+        ends += [(c.name, value, _ends(c)[1]) for c in data_bone.children if c.use_connect]
     elif property == "head":
-        ends.append((bone_name, value, data_bone.tail_local))
+        ends.append((bone_name, value, old_tail))
         if data_bone.use_connect and parent:
-            ends.append((parent.name, value, parent.head_local))
+            ends.append((parent.name, value, _ends(parent)[0]))
+    # X-Axis Mirror gives the bone of the other side the mirrored ends, whatever was changed
+    partner = None
+    if armature_obj.data.use_mirror_x and property not in ("use_connect", "use_deform"):
+        partner = bones.get(bpy.utils.flip_name(bone_name))
+    if partner and partner != data_bone:
+        head, tail = (mathutils.Vector((-x, y, z)) for x, y, z in (value if property == "head" else old_head,
+                                                                  value if property == "tail" else old_tail))
+        ends += [(c.name, tail, _ends(c)[1]) for c in partner.children if c.use_connect]
+        if partner.use_connect and partner.parent:
+            ends.append((partner.parent.name, head, _ends(partner.parent)[0]))
+        partner_name = partner.name
+    else:
+        partner_name = None
     for name, a, b in ends:
         if (mathutils.Vector(a) - mathutils.Vector(b)).length <= 1e-6:
-            raise ValueError(f"Bone '{name}' would have no length: its head and tail would both be at {list(a)}.")
+            raise ValueError(f"Bone '{name}' would have no length: its head and tail would both be at {list(a)}."
+                             + (" X-Axis Mirror of the armature is on." if partner_name else ""))
 
     warnings = []
     with _edit_bones(armature_obj) as edit_bones:
@@ -228,11 +274,12 @@ def set_bone_property(armature_name, bone_name, property, value):
         bone = edit_bones[bone_name]
         actual = checks.assign(bone, property, value, warnings=warnings)
         if property == "use_connect" and (bone.head - before[bone_name][0]).length > 1e-6:
-            warnings.append(f"The head moved to the tail of '{parent.name}': {[round(c, 5) for c in bone.head]}.")
-        moved = _moved(before, edit_bones, bone_name)
+            warnings.append(f"The head moved to the tail of '{parent_name}': {[round(c, 5) for c in bone.head]}.")
+        moved = [name for name in _moved(before, edit_bones, bone_name) if name != partner_name]
+    if partner_name:
+        warnings.append(f"X-Axis Mirror of the armature is on: '{partner_name}' was made the mirror image of '{bone_name}'.")
     if moved:
-        warnings.append(f"{'Other' if armature_obj.data.use_mirror_x else 'Connected'} bones moved along"
-                        f"{' (X-Axis Mirror is on)' if armature_obj.data.use_mirror_x else ''}: {', '.join(moved)}.")
+        warnings.append(f"Connected bones moved along: {', '.join(moved)}.")
     if property == "roll" and abs(value) > 2 * math.pi:
         warnings.append(f"roll is in radians: {value:g} is {math.degrees(value) % 360:.4g} degrees.")
     warnings.append(checks.shared_note(armature_obj))
@@ -252,8 +299,7 @@ def delete_bone(armature_name, bone_name):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
-    _sync(armature_obj)
-    bone = armature_obj.data.bones.get(bone_name)
+    bone = _bones(armature_obj).get(bone_name)
     if bone is None:
         return {"status": "error", "message": f"Bone '{bone_name}' not found"}
     children = [c.name for c in bone.children]
@@ -292,13 +338,13 @@ def list_bones(armature_name):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
-    _sync(armature_obj)
     bones_info = []
-    for bone in armature_obj.data.bones:
+    for bone in _bones(armature_obj):
+        head, tail = _ends(bone)
         bone_data = {
             "name": bone.name,
-            "head": list(bone.head_local),
-            "tail": list(bone.tail_local),
+            "head": list(head),
+            "tail": list(tail),
             "parent": bone.parent.name if bone.parent else None,
             "children": [child.name for child in bone.children],
             "use_connect": bone.use_connect,
@@ -306,12 +352,12 @@ def list_bones(armature_name):
         }
         bones_info.append(bone_data)
 
-    return {
+    return checks.with_warnings({
         "status": "success",
         "armature": armature_name,
         "bone_count": len(bones_info),
         "bones": bones_info,
-    }
+    }, [_flat_note(armature_obj)])
 
 
 def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
@@ -329,10 +375,15 @@ def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
 
     method = checks.choice("method", method, ("AUTOMATIC", "EMPTY", "ENVELOPE"))
     parent_type = {"AUTOMATIC": 'ARMATURE_AUTO', "EMPTY": 'ARMATURE_NAME', "ENVELOPE": 'ARMATURE_ENVELOPE'}[method]
-    _sync(armature_obj)
-    if not any(b.use_deform for b in armature_obj.data.bones):
-        reason = "has no deform bones (use_deform is off on all)" if armature_obj.data.bones else "has no bones yet"
-        return {"status": "error", "message": f"Armature '{armature_name}' {reason}, so it cannot move '{mesh_name}'."}
+    warnings = []
+    bones = _bones(armature_obj)
+    flat = _flat(armature_obj)
+    if not any(b.use_deform for b in bones):
+        reason = (f"Armature '{armature_name}' " + ("has no deform bones (use_deform is off on all)" if len(bones) else "has no bones yet")
+                  + f", so it cannot move '{mesh_name}'")
+        if method != "EMPTY":
+            return {"status": "error", "message": reason + "."}
+        warnings.append(reason + " and no vertex groups were made. New deform bones need groups with their names.")
     above = armature_obj
     while above:
         if above == mesh_obj:
@@ -350,7 +401,9 @@ def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
     if mesh_obj.parent != armature_obj:
         return {"status": "error", "message": f"Blender did not parent '{mesh_name}' to '{armature_name}'."}
 
-    warnings = []
+    lost = [name for name in flat if name not in armature_obj.data.bones]
+    if lost:
+        warnings.append(f"Leaving Edit Mode deleted bones without length: {', '.join(lost)}.")
     if method != "EMPTY":
         bones = {b.name for b in armature_obj.data.bones if b.use_deform}
         groups = {g.index for g in mesh_obj.vertex_groups if g.name in bones}
@@ -479,28 +532,36 @@ def _coerce_constraint_value(c, name, value, degrees):
     raise ValueError(f"{name}: properties of type {t} are not supported")
 
 
-def _check_subtargets(c, values):
-    """A bone or vertex group that does not exist would be accepted by Blender and do nothing."""
+def _check_subtargets(c, values, warnings):
+    """A bone or vertex group that does not exist would be accepted by Blender and do nothing.
+
+    A new target without the bone that the constraint already names is only a warning: the bone may follow in a later call.
+    """
     owner = c.id_data
     bone = next((pb.name for pb in (owner.pose.bones if owner.pose else ())
                  if any(x.as_pointer() == c.as_pointer() for x in pb.constraints)), None)
     for pointer, sub in (("target", "subtarget"), ("pole_target", "pole_subtarget")):
-        name = values.get(sub)
+        kept = sub not in values and pointer in values
+        name = getattr(c, sub, "") if kept else values.get(sub)
         if not name:
             continue
         target = values[pointer] if pointer in values else getattr(c, pointer, None)
         if target is None:
             continue    # the target may follow in a later call
         if target.type == 'ARMATURE':
-            _sync(target)
-            names, what = target.data.bones, "bone"
+            names, what = _bones(target), "bone"
             if target == owner and name == bone:
                 raise ValueError(f"{sub}: bone '{name}' cannot be its own target (the constraint is on the bone itself)")
         elif target.type in ('MESH', 'LATTICE'):
             names, what = target.vertex_groups, "vertex group"
+        elif kept:
+            continue    # Blender ignores the name
         else:
             raise ValueError(f"{sub}: '{target.name}' is a {target.type} and has no bones or vertex groups")
-        if name not in names:
+        if name not in names and kept:
+            warnings.append(f"{sub} is still {what} '{name}', which '{target.name}' does not have, so the constraint does not work. "
+                            f"Set {sub} too.")
+        elif name not in names:
             raise ValueError(f"{sub}: {what} '{name}' not found in '{target.name}'")
 
 
@@ -515,7 +576,7 @@ def _apply_constraint_props(c, props, degrees=False, warnings=None):
             errors.append(str(e))
     if not errors:
         try:
-            _check_subtargets(c, dict(prepared))
+            _check_subtargets(c, dict(prepared), [] if warnings is None else warnings)
         except ValueError as e:
             errors.append(str(e))
     if errors:
@@ -604,7 +665,8 @@ def _get_pose_bone(armature_name, bone_name):
         return armature_obj, None, {
             "status": "error",
             "message": f"Bone '{bone_name}' not found in armature '{armature_name}'. "
-                       f"Bones: {[b.name for b in armature_obj.data.bones]}",
+                       f"Bones: {[b.name for b in armature_obj.data.bones]}"
+                       + (f". These are from before Edit Mode: {_flat_note(armature_obj)}" if _flat(armature_obj) else ""),
         }
     return armature_obj, pose_bone, None
 
@@ -664,6 +726,7 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
         target = existing
 
     created = False
+    active = pose_bone.constraints.active
     if target is None:
         try:
             target = pose_bone.constraints.new(type=ctype)
@@ -680,12 +743,18 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
         settable = _settable(target)
         if created:
             pose_bone.constraints.remove(target)
+            pose_bone.constraints.active = active
         return {
             "status": "error",
             "message": ("No constraint added: " if created else "Constraint not changed: ") + "; ".join(errors),
             "settable_properties": settable,
         }
 
+    if action == "replaced" and getattr(target, "target", None) and not target.is_valid:
+        pose_bone.constraints.remove(target)
+        pose_bone.constraints.active = active
+        return {"status": "error", "message": f"Not replaced: Blender marks the new {ctype} constraint as invalid, so it would do "
+                                              "nothing. Check the target and the combination of properties (two axes must differ)."}
     if action == "replaced":
         pose_bone.constraints.remove(existing)
         if "name" not in props:

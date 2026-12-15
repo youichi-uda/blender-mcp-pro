@@ -8,7 +8,7 @@ from mathutils import Matrix, Vector
 from mathutils.kdtree import KDTree
 
 from . import checks
-from .rigging import _edit_bones, _meshes_of, _moved, _shape, _sync
+from .rigging import _bones, _edit_bones, _ends, _flat_note, _follows, _meshes_of, _moved, _shape, _sync
 
 
 # Names that say left or right, but not "Bright" or "copyright"
@@ -106,7 +106,7 @@ def diagnose_rig(armature_name):
     skinned_meshes = [
         obj for obj in bpy.data.objects
         if obj.type == 'MESH'
-        and any(m.type == 'ARMATURE' and armature_obj in (m.object, obj.parent) for m in obj.modifiers)
+        and any(m.type == 'ARMATURE' for m in obj.modifiers) and _follows(obj, armature_obj)
     ]
     for mesh_obj in skinned_meshes:
         if mesh_obj.mode == 'EDIT':
@@ -193,8 +193,20 @@ def diagnose_rig(armature_name):
                     "type": con.type,
                     "issue": "missing_target",
                 })
-            for pointer, sub in (("target", "subtarget"), ("pole_target", "pole_subtarget")):
-                target, name = getattr(con, pointer, None), getattr(con, sub, "")
+            pairs = [(getattr(con, pointer, None), getattr(con, sub, ""))
+                     for pointer, sub in (("target", "subtarget"), ("pole_target", "pole_subtarget"))]
+            for entry in getattr(con, 'targets', ()):       # Armature constraint: needs a bone in each entry
+                if entry.target and entry.target.type == 'ARMATURE' and entry.subtarget:
+                    pairs.append((entry.target, entry.subtarget))
+                else:
+                    constraint_issues.append({
+                        "bone": pbone.name,
+                        "constraint": con.name,
+                        "type": con.type,
+                        "issue": "missing_subtarget" if entry.target and entry.target.type == 'ARMATURE' else "missing_target",
+                        "subtarget": entry.subtarget,
+                    })
+            for target, name in pairs:
                 if not target or not name:
                     continue
                 # An armature has bones, a mesh or lattice vertex groups; other targets ignore the subtarget
@@ -247,7 +259,8 @@ def diagnose_rig(armature_name):
     warning_count = sum(1 for i in issues if i["severity"] == "warning")
     info_count = sum(1 for i in issues if i["severity"] == "info")
 
-    return {
+    flat = _flat_note(armature_obj)
+    return checks.with_warnings({
         "status": "success",
         "armature": armature_name,
         "bone_count": len(bone_names),
@@ -260,7 +273,7 @@ def diagnose_rig(armature_name):
             "total_issues": len(issues),
         },
         "issues": issues,
-    }
+    }, [flat and f"This is the rig from before Edit Mode. {flat}"])
 
 
 def fix_bone_names(armature_name, convention="BLENDER"):
@@ -334,6 +347,12 @@ def fix_bone_names(armature_name, convention="BLENDER"):
                         new_name = base + suffix
 
                     if new_name != name:
+                        taken = [o.name for o, before in zip(meshes, groups_before) if name in before and new_name in before]
+                        if taken and new_name not in edit_bones:
+                            warnings.append(f"'{name}' was not renamed: {', '.join(repr(o) for o in taken)} has vertex groups for "
+                                            f"both '{name}' and '{new_name}', and the bone would move the wrong one. Rename or "
+                                            "delete one of them first.")
+                            break
                         ebone.name = new_name
                         renames[name] = ebone.name      # ".001" when the name was taken
                         if ebone.name != new_name:
@@ -392,9 +411,7 @@ def normalize_weights(object_name, armature_name=None, limit_per_vertex=4):
         rigs = [m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object]
         if not rigs and obj.parent and obj.parent.type == 'ARMATURE':
             rigs = [obj.parent]
-    for rig in rigs:
-        _sync(rig)
-    deform_groups = {b.name for rig in rigs for b in rig.data.bones if b.use_deform}
+    deform_groups = {b.name for rig in rigs for b in _bones(rig) if b.use_deform}
 
     warnings = []
     deform_indices = {vg.index for vg in obj.vertex_groups if vg.name in deform_groups}
@@ -485,7 +502,7 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
     mirrored twin keep their weights. Returns {"mesh", "skipped": reason} and
     changes nothing when it is not clear which half to copy.
     """
-    bones = armature_obj.data.bones
+    bones = _bones(armature_obj)
     groups = mesh_obj.vertex_groups
 
     def flip(name):
@@ -496,7 +513,7 @@ def _mirror_weights(mesh_obj, armature_obj, src_suffix, dst_suffix, limit=4):
 
     # Usually .L is on +X, but imported rigs can face the other way: look where the source bones are.
     source = [b for b in bones if b.name.endswith(src_suffix)]
-    lean = sum(b.head_local.x + b.tail_local.x for b in source)
+    lean = sum(_ends(b)[0].x + _ends(b)[1].x for b in source)
     if abs(lean) <= 1e-6 * sum(b.length for b in source):
         return {"mesh": mesh_obj.name, "skipped": f"the {src_suffix} bones are not on one side of the armature's X = 0"}
     sign = 1 if lean > 0 else -1
@@ -632,13 +649,13 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
         return name[:-len(src_suffix)] + dst_suffix
 
     # A bone connected to an overwritten one, and not mirrored itself, gets a new head
-    _sync(armature_obj)
-    bones = armature_obj.data.bones
+    bones = _bones(armature_obj)
     mirrored = {flip(b.name): b for b in bones if b.name.endswith(src_suffix)}
     for name, src in mirrored.items():
-        tail = Vector((-src.tail_local.x, src.tail_local.y, src.tail_local.z))
+        tail = _ends(src)[1]
+        tail = Vector((-tail.x, tail.y, tail.z))
         for child in bones[name].children if name in bones else ():
-            if child.use_connect and child.name not in mirrored and (child.tail_local - tail).length <= 1e-6:
+            if child.use_connect and child.name not in mirrored and (_ends(child)[1] - tail).length <= 1e-6:
                 return {"status": "error", "message": f"Bone '{child.name}' is connected to '{name}' and would have no length: "
                                                       "its tail is where the mirrored bone ends. Disconnect it (use_connect) "
                                                       "or move its tail first. Nothing was changed."}
@@ -663,8 +680,12 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
             else:
                 dst.parent = src.parent
 
+        loose = []
         for src, dst in pairs:
-            dst.use_connect = src.use_connect
+            # Connecting moves the head to the tail of the parent, which can be off the mirror plane
+            dst.use_connect = src.use_connect and (dst.parent.tail - dst.head).length < 1e-4
+            if src.use_connect and not dst.use_connect:
+                loose.append(dst.name)
         created = [dst.name for _src, dst in pairs]
         moved = [name for name in _moved(before, edit_bones, None) if name not in created]
 
@@ -672,11 +693,14 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
     weights, warnings = [], []
     if moved:
         warnings.append(f"Connected bones moved along: {', '.join(moved)}.")
+    if loose:
+        warnings.append(f"{', '.join(loose)}: not connected to the parent (use_connect), because its tail is not at the mirrored place.")
     if not created:
         warnings.append(f"No bone name ends in {src_suffix}, so nothing was mirrored. fix_bone_names changes names like "
                         "Arm_L or l_Arm to Arm.L.")
-    constrained = [pb.name for pb in armature_obj.pose.bones if pb.name.endswith(src_suffix) and len(pb.constraints)
-                   and not len(armature_obj.pose.bones[flip(pb.name)].constraints)]
+    pose = armature_obj.pose.bones
+    constrained = [pb.name for pb in pose if pb.name.endswith(src_suffix) and len(pb.constraints)
+                   and not (flip(pb.name) in pose and len(pose[flip(pb.name)].constraints))]
     if constrained:
         warnings.append(f"The constraints of {', '.join(constrained)} were not mirrored (constraints never are).")
     if mirror_weights and created:
@@ -689,7 +713,8 @@ def mirror_bones(armature_name, direction="LEFT_TO_RIGHT", mirror_weights=False)
                 warnings.append(f"Mesh '{w['mesh']}' is not symmetrical: {w['vertices_without_twin']} vertex(es) on the "
                                 f"{dst_suffix} side have no mirrored twin and kept their old weights.")
 
-    deform = [name for name in created if armature_obj.data.bones[name].use_deform]
+    bones = _bones(armature_obj)
+    deform = [name for name in created if bones[name].use_deform]
     for mesh_obj in meshes:
         idle = _bones_without_weights(mesh_obj, deform)
         source_idle = _bones_without_weights(

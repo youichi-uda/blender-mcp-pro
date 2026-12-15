@@ -170,8 +170,16 @@ def _unkeyable(fc):
     if len(fc.sampled_points):
         return "holds baked samples, which take no keyframes."
     for m in fc.modifiers:
-        if m.type in ("GENERATOR", "FNGENERATOR") and not m.use_additive and not m.mute:
-            return f"has a {m.type} modifier that replaces its keyframes. Remove or mute it first."
+        if (m.type in ("GENERATOR", "FNGENERATOR", "ENVELOPE", "LIMITS", "SMOOTH") and m.is_valid and not m.mute
+                and not getattr(m, "use_additive", False)):
+            return f"has a {m.type} modifier, with which Blender takes no keyframes. Remove or mute it first."
+    return None
+
+
+def _locked(keys, data_path, obj):
+    """The error when one of these keys is on a locked channel."""
+    if any(fc.lock or (fc.group and fc.group.lock) for fc, _kp in keys):
+        return {"status": "error", "message": f"The animation channel '{data_path}' of '{obj.name}' is locked. Unlock it first."}
     return None
 
 
@@ -208,17 +216,25 @@ def set_frame_range(start, end, fps=None):
     }, warnings)
 
 
+def _is_array(struct, name):
+    rna = None if name.startswith("[") else struct.bl_rna.properties[name]
+    if hasattr(rna, "is_array"):
+        return rna.is_array
+    current = struct[name[2:-2]] if rna is None else getattr(struct, name)
+    return hasattr(current, "__len__") and not isinstance(current, str)
+
+
 def _key_value(struct, name, data_path, index, value):
     """The value for the whole property, checked against its type."""
     rna = None if name.startswith("[") else struct.bl_rna.properties[name]
     if rna and not rna.is_animatable:
         raise ValueError(f"'{data_path}' cannot be animated.")
     current = struct[name[2:-2]] if rna is None else getattr(struct, name)
-    is_array = rna.is_array if rna and hasattr(rna, "is_array") else hasattr(current, "__len__") and not isinstance(current, str)
+    is_array = _is_array(struct, name)
     if is_array:
         size = len(current)
         checks.number("index", index, low=-1, high=size - 1, integer=True)
-    elif index != -1:
+    elif index not in (-1, 0):      # get_keyframes lists the only channel as 0
         raise ValueError(f"'{data_path}' has no channels, leave out the index (got {index}).")
     if value is None:
         return None
@@ -295,7 +311,7 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
     try:
         if value is not None:
             assign(value)
-        if not struct.keyframe_insert(data_path=name, frame=frame, index=index):
+        if not struct.keyframe_insert(data_path=name, frame=frame, index=index if _is_array(struct, name) else -1):
             raise ValueError(f"Blender did not insert a keyframe for '{data_path}' of '{object_name}'.")
     except Exception:
         if value is not None:
@@ -333,10 +349,11 @@ def delete_keyframe(object_name, frame, data_path, index=-1):
     keys = [(fc, kp) for fc in curves for kp in fc.keyframe_points if abs(kp.co[0] - at) < 0.01]
     if not keys:
         return _no_keys(obj, data_path, index, frame)
-    if any(fc.lock or (fc.group and fc.group.lock) for fc, _kp in keys):
-        return {"status": "error", "message": f"The animation channel '{data_path}' of '{object_name}' is locked. Unlock it first."}
-    _struct, _name, owner, path = _resolve(obj, data_path)
-    if not owner.keyframe_delete(data_path=path, frame=frame, index=index):
+    locked = _locked(keys, data_path, obj)
+    if locked:
+        return locked
+    struct, name, owner, path = _resolve(obj, data_path)
+    if not owner.keyframe_delete(data_path=path, frame=frame, index=index if _is_array(struct, name) else -1):
         return {"status": "error", "message": f"Blender did not delete the keyframe at frame {frame} for '{data_path}'."}
 
     return {
@@ -360,6 +377,9 @@ def set_keyframe_interpolation(object_name, data_path, mode, frame=None):
     keys = _keys_at(curves, frame, warnings)
     if not keys:
         return _no_keys(obj, data_path, index, frame)
+    locked = _locked(keys, data_path, obj)
+    if locked:
+        return locked
     for _fc, kp in keys:
         kp.interpolation = mode
     for fc in curves:
@@ -581,9 +601,13 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
         warnings.append(f"Action '{action.name}' has no keyframes.")
     if track.mute or not ad.use_nla:
         warnings.append(f"{'Track ' + repr(track.name) if track.mute else 'The NLA of this object'} is muted, so the strip has no effect.")
-    if ad.action:
-        warnings.append(f"'{ad.action.name}' is still the active action of '{object_name}' and plays over the NLA tracks, so the "
-                        "strip is not seen. To see it, clear the active action (animation_data.action = None).")
+    if ad.action and ad.action_blend_type == "REPLACE" and ad.action_extrapolation == "HOLD" and checks.same(ad.action_influence, 1.0):
+        over = {(fc.data_path, fc.array_index) for fc in _own_curves(obj) if not fc.mute and not fc.is_empty}
+        hidden = [fc for fc in curves if (fc.data_path, fc.array_index) in over]
+        if hidden:
+            part = "" if len(hidden) == len(curves) else " on " + ", ".join(dict.fromkeys(fc.data_path for fc in hidden))
+            warnings.append(f"'{ad.action.name}' is still the active action of '{object_name}' and plays over the NLA tracks, so the "
+                            f"strip is not seen{part}. To see it, clear the active action (animation_data.action = None).")
 
     return checks.with_warnings({
         "status": "ok",
@@ -609,6 +633,9 @@ def set_keyframe_handle_type(object_name, data_path, frame, handle_type, index=-
     keys = _keys_at(curves, frame, warnings)
     if not keys:
         return _no_keys(obj, data_path, index, frame)
+    locked = _locked(keys, data_path, obj)
+    if locked:
+        return locked
     for _fc, kp in keys:
         kp.handle_left_type = handle_type
         kp.handle_right_type = handle_type
