@@ -404,8 +404,8 @@ class AppliedTransforms:
                             "the scale of an object. If the new shape is wrong, undo, then apply these modifiers first "
                             "(apply_modifier) or leave the transforms as they are")
         if self.reshaded:
-            messages.append(f"The shading of {_names(self.reshaded)} can look different now: Blender keeps custom normals relative to "
-                            "the faces, and a mirrored or uneven scale changes the angles. Look at it, and undo if it is wrong")
+            messages.append(f"The shading of {_names(self.reshaded)} can look different now: a mirrored or uneven scale changes "
+                            "custom normals when Blender applies it. Look at it, and undo if it is wrong")
         return messages
 
     def commit(self):
@@ -453,7 +453,8 @@ def _winding(mesh):
 
 def _bends_normals(obj, before, after):
     """True if taking the mesh from one matrix to the other changes the look of its custom normals."""
-    if obj.type != 'MESH' or not len(obj.data.loops) or not obj.data.has_custom_normals:
+    if (obj.type != 'MESH' or not len(obj.data.loops) or not obj.data.has_custom_normals
+            or before.to_3x3() == after.to_3x3()):          # only moved
         return False
     if abs(before.to_3x3().normalized().determinant()) < 1e-6:     # flattened
         return True
