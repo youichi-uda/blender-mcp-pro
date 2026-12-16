@@ -442,6 +442,11 @@ class AppliedTransforms:
         bpy.context.view_layer.update()
 
 
+def _winding(mesh):
+    """The order of the corners of the first face."""
+    return tuple(mesh.polygons[0].vertices) if len(mesh.polygons) else ()
+
+
 def apply_transforms(objects, location=True, rotation=True, scale=True):
     """Apply transforms to every object, or to none of them.
 
@@ -503,11 +508,14 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             on_bones = [(child, child.matrix_world.copy()) for obj in todo if obj.type == 'ARMATURE'
                         for child in obj.children if child.parent_type == 'BONE']
             for obj in todo:
+                mirrored = scale and obj.type == 'MESH' and obj.matrix_basis.determinant() < 0 and _winding(obj.data)
                 with bpy.context.temp_override(object=obj, active_object=obj,
                                                selected_objects=[obj], selected_editable_objects=[obj]):
                     result = bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
                 if 'FINISHED' not in result:
                     raise RuntimeError("Blender cancelled the operation")
+                if mirrored and mirrored == _winding(obj.data):     # newer versions of Blender turn the faces themselves
+                    obj.data.flip_normals()
                 state.applied.append(obj.name)
             if on_bones:        # Blender keeps these in place with the bones as they were before
                 bpy.context.view_layer.update()
