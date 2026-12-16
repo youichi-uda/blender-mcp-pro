@@ -361,7 +361,7 @@ class AppliedTransforms:
         self.skipped = []       # names of lights, cameras, collection instances, ...: nothing to apply their transform to
         self.kept = {}          # object name -> (transforms that were left, reason, how to apply them by hand)
         self.reshaped = {}      # object name -> modifiers that give another shape now
-        self.reshaded = []      # names of objects whose custom normals Blender bends
+        self.reshaded = {}      # names of objects whose custom normals Blender bends
         self._transforms = []   # (object, {prop: value})
         self._data = []         # (object, holder of the original data, backup or None)
         self._saved = set()
@@ -451,12 +451,19 @@ def _winding(mesh):
     return tuple(mesh.polygons[0].vertices) if len(mesh.polygons) else ()
 
 
-def _normals_on_faces(obj):
-    """True for custom normals that are stored relative to the faces. Free ones (Blender 4.5 and newer) stay right."""
+def _bends_normals(obj, before, after):
+    """True if taking the mesh from one matrix to the other changes the look of its custom normals."""
     if obj.type != 'MESH' or not len(obj.data.loops) or not obj.data.has_custom_normals:
         return False
+    if abs(before.to_3x3().normalized().determinant()) < 1e-6:     # flattened
+        return True
     stored = obj.data.attributes.get("custom_normal")
-    return stored is None or stored.data_type != 'FLOAT_VECTOR'
+    if stored is not None and stored.data_type == 'FLOAT_VECTOR':   # free normals turn with the mesh
+        return False
+    change = after.to_3x3().inverted_safe() @ before.to_3x3()
+    square = change.transposed() @ change           # a multiple of the identity if all angles stay
+    size = max(square[i][i] for i in range(3))
+    return change.determinant() < 0 or any(abs(square[i][k] - (size if i == k else 0)) > 1e-5 * size for i in range(3) for k in range(3))
 
 
 def apply_transforms(objects, location=True, rotation=True, scale=True):
@@ -520,10 +527,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             on_bones = [(child, child.matrix_world.copy()) for obj in todo if obj.type == 'ARMATURE'
                         for child in obj.children if child.parent_type == 'BONE']
             for obj in todo:
-                if (rotation or scale) and _normals_on_faces(obj):
-                    size = obj.matrix_basis.to_scale()
-                    if min(size) < 0 or max(size) - min(size) > 1e-6 * max(size):
-                        state.reshaded.append(obj.name)
+                before = obj.matrix_basis.copy()
                 mirrored = scale and obj.type == 'MESH' and obj.matrix_basis.determinant() < 0 and _winding(obj.data)
                 with bpy.context.temp_override(object=obj, active_object=obj,
                                                selected_objects=[obj], selected_editable_objects=[obj]):
@@ -532,6 +536,8 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                     raise RuntimeError("Blender cancelled the operation")
                 if mirrored and mirrored == _winding(obj.data):     # newer versions of Blender turn the faces themselves
                     obj.data.flip_normals()
+                if _bends_normals(obj, before, obj.matrix_basis):
+                    state.reshaded[obj.name] = True
                 state.applied.append(obj.name)
             if on_bones:        # Blender keeps these in place with the bones as they were before
                 bpy.context.view_layer.update()
@@ -557,8 +563,8 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 for obj, world in kept:
                     if obj.type == 'MESH':
                         obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
-                        if _normals_on_faces(obj) and obj.name not in state.reshaded:
-                            state.reshaded.append(obj.name)
+                        if _bends_normals(obj, world, obj.matrix_world):
+                            state.reshaded[obj.name] = True
         if state.applied and shapes:
             bpy.context.view_layer.update()
             while shapes:       # one at a time: a scene can have many large meshes
