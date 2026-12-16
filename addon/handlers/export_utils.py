@@ -447,23 +447,37 @@ def _winding(mesh):
     return tuple(mesh.polygons[0].vertices) if len(mesh.polygons) else ()
 
 
+def _corner_data(mesh):
+    """(order, normals): the normals of all corners, and the order that sorts them by face and vertex."""
+    vertices = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", vertices)
+    sizes = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    normals = np.empty(len(vertices) * 3, dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", normals)
+    return np.lexsort((vertices, np.repeat(np.arange(len(sizes)), sizes))), normals.reshape(-1, 3)
+
+
 def _custom_normals(obj):
-    """{(face, vertex): normal} of a mesh with custom normals, else None."""
-    if obj.type != 'MESH' or not obj.data.has_custom_normals or not hasattr(obj.data, "corner_normals"):
+    """The custom normals of a mesh by face and vertex, else None.
+
+    Shape keys share one set of custom normals, so nothing here could be right for all of them."""
+    if obj.type != 'MESH' or has_shape_keys(obj) or not obj.data.has_custom_normals or not hasattr(obj.data, "corner_normals"):
         return None
-    mesh = obj.data
-    return {(face.index, mesh.loops[i].vertex_index): mesh.corner_normals[i].vector.copy()
-            for face in mesh.polygons for i in face.loop_indices}
+    order, normals = _corner_data(obj.data)
+    return normals[order]
 
 
 def _keep_custom_normals(mesh, normals, change):
     """Blender stores custom normals relative to the faces, so a mirrored or uneven scale bends them."""
-    turn = change.to_3x3().inverted_safe().transposed()
-    wanted = [None] * len(mesh.loops)
-    for face in mesh.polygons:
-        for i in face.loop_indices:
-            wanted[i] = (turn @ normals[face.index, mesh.loops[i].vertex_index]).normalized()
-    if any((normal - corner.vector).length > 1e-3 for normal, corner in zip(wanted, mesh.corner_normals)):
+    change = change.to_3x3()
+    if abs(change.normalized().determinant()) < 1e-6:       # flattened: no way back to the old normals
+        return
+    order, now = _corner_data(mesh)
+    wanted = np.empty_like(now)
+    wanted[order] = normals @ np.array(change.inverted(), dtype=np.float32)     # = inverse transposed @ normal
+    wanted /= np.maximum(np.linalg.norm(wanted, axis=1, keepdims=True), 1e-20)
+    if np.abs(wanted - now).max() > 1e-3:
         mesh.normals_split_custom_set(wanted)
 
 
@@ -531,8 +545,9 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 mirrored = scale and obj.type == 'MESH' and obj.matrix_basis.determinant() < 0 and _winding(obj.data)
                 before = obj.matrix_basis.copy()
                 size = before.to_scale()
-                uneven = scale and (min(size) < 0 or max(size) - min(size) > 1e-6 * max(size))
-                normals = _custom_normals(obj) if uneven else None
+                uneven = (scale or rotation) and (min(size) < 0 or max(size) - min(size) > 1e-6 * max(size))
+                flat = min(abs(v) for v in size) < 1e-6 * max(abs(v) for v in size)
+                normals = _custom_normals(obj) if uneven and not flat else None
                 with bpy.context.temp_override(object=obj, active_object=obj,
                                                selected_objects=[obj], selected_editable_objects=[obj]):
                     result = bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
@@ -540,7 +555,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                     raise RuntimeError("Blender cancelled the operation")
                 if mirrored and mirrored == _winding(obj.data):     # newer versions of Blender turn the faces themselves
                     obj.data.flip_normals()
-                if normals:
+                if normals is not None:
                     _keep_custom_normals(obj.data, normals, obj.matrix_basis.inverted_safe() @ before)
                 state.applied.append(obj.name)
             if on_bones:        # Blender keeps these in place with the bones as they were before
@@ -568,7 +583,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                     if obj.type == 'MESH':
                         change, normals = obj.matrix_world.inverted() @ world, _custom_normals(obj)
                         obj.data.transform(change, shape_keys=True)
-                        if normals:
+                        if normals is not None:
                             _keep_custom_normals(obj.data, normals, change)
         if state.applied and shapes:
             bpy.context.view_layer.update()
