@@ -386,6 +386,8 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         raise ValueError(_no_operator(format, "export"))
     if os.path.isdir(path):
         raise ValueError(f"{path} is a folder. Add a file name.")
+    if os.path.islink(path) and not os.path.exists(path):
+        raise ValueError(f"{path} is a link to a file that does not exist.")
     real = os.path.realpath(path) if os.path.islink(path) else path
     if os.path.isfile(real) and not all(_writable_kind(os.path.splitext(p)[1].lower()) for p in (path, real)):
         raise ValueError(f"{path} exists and is no file of an export format. Choose another name.")
@@ -446,8 +448,10 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                             f"Nothing to export: {export_utils._names([o.name for o in objects])} would give a {format} file "
                             f"without {'triangles' if format == 'STL' else 'vertices'}.", *_left_out_warnings(left_out)]))
                     if os.path.exists(real):
-                        if not os.access(real, os.W_OK):
-                            raise ValueError(f"{path} is read-only.")
+                        if not os.path.isfile(real):
+                            raise ValueError(f"{path} is not a file.")
+                        with open(real, "r+b"):     # refuses what may not be written; moving a file over it would not
+                            pass
                         shutil.copymode(real, target)
                     os.replace(target, real)
             if nothing:
