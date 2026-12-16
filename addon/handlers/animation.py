@@ -161,7 +161,8 @@ def _shared_note(owner):
         others = sorted(user.name for user in bpy.data.user_map(subset=[action])[action]
                         if user != owner and getattr(user, "node_tree", None) != owner)
         if others:
-            return f"The action '{action.name}' is also used by {', '.join(others[:10])}: a change of its keyframes shows there too."
+            more = f" and {len(others) - 10} more" if len(others) > 10 else ""
+            return f"The action '{action.name}' is also used by {', '.join(others[:10])}{more}: a change of its keyframes can show there too."
     return None
 
 
