@@ -138,19 +138,36 @@ def _tweak_note(action, obj):
     return None
 
 
-def _shared_note(obj, action):
-    """Who else is moved by the keyframes of this action: before Blender 4.4 an action has no slots, its curves move every user."""
-    owner = next((b for _prefix, b in _animated_blocks(obj) if getattr(b, "animation_data", None) and b.animation_data.action == action), None)
-    if owner is None:
+def _owner(obj, data_path):
+    """The data-block that has the keys of this path (see _curves_of)."""
+    try:
+        return _resolve(obj, data_path)[2]
+    except ValueError:
+        return obj
+
+
+def _plays(block, action):
+    """This data-block or its node tree is animated by the action, itself or in a strip."""
+    for b in (block, getattr(block, "node_tree", None)):
+        ad = getattr(b, "animation_data", None)
+        if ad and (ad.action == action or any(strip.action == action for track in ad.nla_tracks for strip in track.strips)):
+            return True
+    return False
+
+
+def _shared_note(owner):
+    """Who else is moved by the keyframes of this data-block: before Blender 4.4 an action has no slots, its curves move every user."""
+    ad = getattr(owner, "animation_data", None)
+    action = ad and ad.action
+    if not action:
         return None
-    ad = owner.animation_data
     if hasattr(ad, "action_slot"):
         others = [user.name for user in ad.action_slot.users() if user != owner] if ad.action_slot else []
     elif action.users - action.use_fake_user < 2:
         return None     # the map of all users takes time in a large file
     else:
         others = sorted(user.name for user in bpy.data.user_map(subset=[action])[action]
-                        if user != owner and getattr(user, "node_tree", None) != owner)
+                        if user != owner and getattr(user, "node_tree", None) != owner and _plays(user, action))
     if others:
         return f"These keyframes also move {', '.join(others[:10])}: a change on one object changes the others."
     return None
@@ -342,8 +359,7 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
         shared = [o.name for o in bpy.data.objects if o != obj and (o.data == owner or owner in [s.material for s in o.material_slots])]
         if shared:
             warnings.append(f"'{owner.name}' is also used by {', '.join(shared[:10])}: it is animated there too.")
-    if owner.animation_data:
-        warnings.append(_shared_note(obj, owner.animation_data.action))
+    warnings.append(_shared_note(owner))
     return checks.with_warnings({
         "status": "ok",
         "object": object_name,
@@ -373,7 +389,7 @@ def delete_keyframe(object_name, frame, data_path, index=-1):
     if locked:
         return locked
     struct, name, owner, path = _resolve(obj, data_path)
-    shared = _shared_note(obj, curves[0].id_data)       # with its last key the object loses the action
+    shared = _shared_note(owner)       # with its last key the object loses the action
     if not owner.keyframe_delete(data_path=path, frame=frame, index=index if _is_array(struct, name) else -1):
         return {"status": "error", "message": f"Blender did not delete the keyframe at frame {frame} for '{data_path}'."}
 
@@ -401,7 +417,7 @@ def set_keyframe_interpolation(object_name, data_path, mode, frame=None):
     locked = _locked(keys, data_path, obj)
     if locked:
         return locked
-    warnings.append(_shared_note(obj, curves[0].id_data))
+    warnings.append(_shared_note(_owner(obj, _path)))
     for _fc, kp in keys:
         kp.interpolation = mode
     for fc in curves:
@@ -511,7 +527,7 @@ def assign_action(object_name, action_name):
                 warnings.append(f"The action has several slots ({', '.join(s.name_display for s in suitable)}); "
                                 f"'{suitable[0].name_display}' is used.")
         reply["slot"] = ad.action_slot.name_display
-    warnings.append(_shared_note(obj, action))
+    warnings.append(_shared_note(obj))
     return checks.with_warnings(reply, warnings)
 
 
@@ -661,7 +677,7 @@ def set_keyframe_handle_type(object_name, data_path, frame, handle_type, index=-
     locked = _locked(keys, data_path, obj)
     if locked:
         return locked
-    warnings.append(_shared_note(obj, curves[0].id_data))
+    warnings.append(_shared_note(_owner(obj, _path)))
     for _fc, kp in keys:
         kp.handle_left_type = handle_type
         kp.handle_right_type = handle_type
