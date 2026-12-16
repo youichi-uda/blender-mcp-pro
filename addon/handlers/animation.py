@@ -146,30 +146,22 @@ def _owner(obj, data_path):
         return obj
 
 
-def _plays(block, action):
-    """This data-block or its node tree is animated by the action, itself or in a strip."""
-    for b in (block, getattr(block, "node_tree", None)):
-        ad = getattr(b, "animation_data", None)
-        if ad and (ad.action == action or any(strip.action == action for track in ad.nla_tracks for strip in track.strips)):
-            return True
-    return False
-
-
 def _shared_note(owner):
-    """Who else is moved by the keyframes of this data-block: before Blender 4.4 an action has no slots, its curves move every user."""
+    """Who else the keyframes of this data-block reach."""
     ad = getattr(owner, "animation_data", None)
     action = ad and ad.action
     if not action:
         return None
     if hasattr(ad, "action_slot"):
         others = [user.name for user in ad.action_slot.users() if user != owner] if ad.action_slot else []
-    elif action.users - action.use_fake_user < 2:
-        return None     # the map of all users takes time in a large file
-    else:
+        if others:
+            return f"These keyframes also move {', '.join(others[:10])}: a change on one object changes the others."
+    elif action.users - action.use_fake_user > 1:       # the map of all users takes time in a large file
+        # Before Blender 4.4 an action has no slots, so its curves reach everything that uses it: as action, strip or constraint.
         others = sorted(user.name for user in bpy.data.user_map(subset=[action])[action]
-                        if user != owner and getattr(user, "node_tree", None) != owner and _plays(user, action))
-    if others:
-        return f"These keyframes also move {', '.join(others[:10])}: a change on one object changes the others."
+                        if user != owner and getattr(user, "node_tree", None) != owner)
+        if others:
+            return f"The action '{action.name}' is also used by {', '.join(others[:10])}: a change of its keyframes shows there too."
     return None
 
 
