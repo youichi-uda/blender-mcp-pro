@@ -896,9 +896,13 @@ def _array_nodes(ng, obj, count, scale, align_to_curve):
     curve = _sock(group_in.outputs, 'Geometry')
     if bpy.app.version < (4, 5):
         # Curve to Points of older versions also hands on the vertices of a mesh, which then get copies.
+        # Instances first become real: a curve can come as one.
+        real = ng.nodes.new('GeometryNodeRealizeInstances')
+        real.location = (-500, 100)
         only_curve = ng.nodes.new('GeometryNodeSeparateComponents')
-        only_curve.location = (-400, 0)
-        ng.links.new(curve, only_curve.inputs[0])
+        only_curve.location = (-350, 100)
+        ng.links.new(curve, real.inputs[0])
+        ng.links.new(real.outputs[0], only_curve.inputs[0])
         curve = only_curve.outputs['Curve']
     ng.links.new(curve, _sock(curve_to_points.inputs, 'Curve'))
     ng.links.new(_sock(group_in.outputs, 'Count'), _sock(curve_to_points.inputs, 'Count'))
