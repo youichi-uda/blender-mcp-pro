@@ -451,6 +451,14 @@ def _winding(mesh):
     return tuple(mesh.polygons[0].vertices) if len(mesh.polygons) else ()
 
 
+def _normals_on_faces(obj):
+    """True for custom normals that are stored relative to the faces. Free ones (Blender 4.5 and newer) stay right."""
+    if obj.type != 'MESH' or not len(obj.data.loops) or not obj.data.has_custom_normals:
+        return False
+    stored = obj.data.attributes.get("custom_normal")
+    return stored is None or stored.data_type != 'FLOAT_VECTOR'
+
+
 def apply_transforms(objects, location=True, rotation=True, scale=True):
     """Apply transforms to every object, or to none of them.
 
@@ -512,7 +520,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             on_bones = [(child, child.matrix_world.copy()) for obj in todo if obj.type == 'ARMATURE'
                         for child in obj.children if child.parent_type == 'BONE']
             for obj in todo:
-                if scale and obj.type == 'MESH' and len(obj.data.loops) and obj.data.has_custom_normals:
+                if (rotation or scale) and _normals_on_faces(obj):
                     size = obj.matrix_basis.to_scale()
                     if min(size) < 0 or max(size) - min(size) > 1e-6 * max(size):
                         state.reshaded.append(obj.name)
@@ -549,6 +557,8 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 for obj, world in kept:
                     if obj.type == 'MESH':
                         obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
+                        if _normals_on_faces(obj) and obj.name not in state.reshaded:
+                            state.reshaded.append(obj.name)
         if state.applied and shapes:
             bpy.context.view_layer.update()
             while shapes:       # one at a time: a scene can have many large meshes
