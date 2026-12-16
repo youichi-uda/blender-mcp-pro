@@ -195,7 +195,8 @@ _STL_BY_VIEW = bpy.app.version < (5, 2, 0)        # STL and PLY: what the viewpo
 
 def _no_faces(format, obj, graph, modifiers=None):
     """True if the exporter writes nothing of this object because it has no faces, e.g. a curve without thickness."""
-    if obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"} or format not in ("STL", "PLY", "GLTF", "GLB"):
+    other = obj.type in {"CURVES", "POINTCLOUD", "VOLUME"} and format in ("STL", "PLY", "OBJ")    # only what nodes make of it is written
+    if not other and (obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"} or format not in ("STL", "PLY", "GLTF", "GLB")):
         return False
     if obj.type == "MESH" and format == "PLY":
         return False        # edges and points of a mesh are written
@@ -209,6 +210,8 @@ def _no_faces(format, obj, graph, modifiers=None):
             return not len(obj.data.polygons)       # its modifiers are left out
     if format in ("STL", "PLY") and not _STL_BY_VIEW and any(m.show_viewport != m.show_render for m in obj.modifiers):
         return False        # not known before the export
+    if other:
+        return True
     evaluated = obj.evaluated_get(graph)
     if obj.type == "MESH":
         return not len(evaluated.data.polygons)
@@ -271,7 +274,7 @@ def _crashes_without_modifiers(objects):
         o = inst.object.original
         owner = inst.parent.original if inst.is_instance and inst.parent else o
         if owner in objects and owner.name not in found and (
-                o.type in {"FONT", "SURFACE", "META"} or o.type == "CURVES" and o.modifiers and owner == o or o.type == "CURVE" and (
+                o.type in {"FONT", "SURFACE", "META"} or o.type != "MESH" and inst.object.type == "MESH" or o.type == "CURVE" and (
                     o.modifiers or o.data.bevel_depth or o.data.extrude or o.data.bevel_object or o.data.dimensions == '2D')):
             found.append(owner.name)
     return found
