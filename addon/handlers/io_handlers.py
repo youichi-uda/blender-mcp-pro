@@ -190,6 +190,7 @@ _NOT_WRITTEN = {
     "FBX": {"LATTICE", "SPEAKER", "LIGHT_PROBE"}, "USD": {"LATTICE", "SPEAKER", "LIGHT_PROBE"},
     "ABC": {"FONT", "LIGHT", "SPEAKER", "LIGHT_PROBE"},
 }
+_NOT_WRITTEN["USD"] |= {kind for kind, since in (("POINTCLOUD", (4, 3)), ("FONT", (4, 5)), ("SURFACE", (5, 2))) if bpy.app.version < since}
 
 
 _STL_BY_VIEW = bpy.app.version < (5, 2, 0)        # STL and PLY: what the viewport shows; later what a render shows
@@ -352,6 +353,11 @@ def _modifier_option(format, objects, apply_modifiers):
         if dropped:
             warnings.append(f"Shape keys of {export_utils._names(dropped)} were not exported: FBX export drops them "
                             "from meshes with modifiers. Use apply_modifiers=False to keep them.")
+    if format == "ABC":
+        surfaces = [o.name for o in objects if o.type == "SURFACE"]
+        if surfaces:
+            warnings.append(f"{export_utils._names(surfaces)}: Alembic holds NURBS surfaces as patches, which Blender itself does not read "
+                            "back. Convert them to meshes first if that matters.")
     reply = {"modifiers_applied": applied, "warnings": warnings}
     if key is None or apply_modifiers is None:
         return {}, {}, reply

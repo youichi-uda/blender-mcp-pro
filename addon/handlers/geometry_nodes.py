@@ -552,7 +552,8 @@ def _realize_at_output(node_group):
 def _besides_own(obj, modifier_name, realized=False):
     """Types of everything but its own mesh (or curves, or points) that this modifier alone makes: one entry per instance, and one per
     curves, points or volume part; realized: what is left after the instances became real geometry.
-    Looked up on a copy, so that a hidden object counts too and nothing is changed."""
+    Looked up on a copy, so that a hidden object counts too and nothing is changed.
+    Refuses what would crash Blender."""
     trial = obj.copy()
     ng = None
     try:
@@ -569,8 +570,13 @@ def _besides_own(obj, modifier_name, realized=False):
             _realize_at_output(ng)
         trial.update_tag()
         bpy.context.view_layer.update()
-        return [inst.object.type for inst in bpy.context.evaluated_depsgraph_get().object_instances
-                if inst.is_instance and inst.parent and inst.parent.original == trial]
+        graph = bpy.context.evaluated_depsgraph_get()
+        found = [inst.object.type for inst in graph.object_instances
+                 if inst.is_instance and inst.parent and inst.parent.original == trial]
+        if obj.type == 'POINTCLOUD' and not found and bpy.app.version < (4, 5) and not len(trial.evaluated_get(graph).data.points):
+            raise ValueError(f"Modifier '{modifier_name}' leaves no points on '{obj.name}', and this Blender version crashes when such a "
+                             "modifier is applied")
+        return found
     finally:
         bpy.data.objects.remove(trial)
         if ng:
@@ -887,7 +893,14 @@ def _array_nodes(ng, obj, count, scale, align_to_curve):
     # from Group Input. (v1.3.5 read the curve through an Object Info node
     # that pointed at the curve itself: a dependency cycle that evaluated to
     # zero instances.)
-    ng.links.new(_sock(group_in.outputs, 'Geometry'), _sock(curve_to_points.inputs, 'Curve'))
+    curve = _sock(group_in.outputs, 'Geometry')
+    if bpy.app.version < (4, 5):
+        # Curve to Points of older versions also hands on the vertices of a mesh, which then get copies.
+        only_curve = ng.nodes.new('GeometryNodeSeparateComponents')
+        only_curve.location = (-400, 0)
+        ng.links.new(curve, only_curve.inputs[0])
+        curve = only_curve.outputs['Curve']
+    ng.links.new(curve, _sock(curve_to_points.inputs, 'Curve'))
     ng.links.new(_sock(group_in.outputs, 'Count'), _sock(curve_to_points.inputs, 'Count'))
 
     ng.links.new(_sock(curve_to_points.outputs, 'Points'), _sock(instance_on.inputs, 'Points'))

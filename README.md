@@ -20,7 +20,7 @@ Control Blender entirely from AI assistants (Claude Code, Claude Desktop, Cursor
 
 ## Requirements
 
-- **Blender 4.0+** (5.0 recommended)
+- **Blender 4.2 LTS or newer** (5.2 LTS recommended). 4.0 and 4.1 may work, but are not tested
 - **Python 3.10+** (for the MCP server)
 - MCP-compatible client (Claude Code / Claude Desktop / Cursor / Windsurf / OpenAI Codex CLI)
 
@@ -73,7 +73,7 @@ pip install -r requirements.txt
 4. Enable **"Blender MCP Pro"** in the add-ons list
 5. Open the 3D Viewport sidebar (N key) → **BM Pro** tab → **Start Server**
 
-> Tested on Blender 4.0–5.0. If "Blender MCP Pro" does not appear after installing,
+> Tested on Blender 4.2 LTS, 4.5 LTS and 5.2 LTS. If "Blender MCP Pro" does not appear after installing,
 > make sure you selected the inner `blender_mcp_pro.zip` and not the outer
 > `blender-mcp-pro-vX.Y.Z.zip` you downloaded.
 

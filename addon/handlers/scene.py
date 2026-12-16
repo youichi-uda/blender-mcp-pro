@@ -295,6 +295,8 @@ def save_blend_copy(path, overwrite=False):
     path = _absolute(path)
     if not path.lower().endswith(".blend"):
         raise ValueError(f"path must end with .blend: {path}")
+    if os.path.isdir(path):     # Blender 4.2 would put the file in the place of an empty folder
+        raise ValueError(f"path is a folder: {path}")
     if os.path.exists(path) and not overwrite:
         raise ValueError(f"File already exists (pass overwrite=True to replace it): {path}")
     own = os.path.exists(path) and os.path.exists(bpy.data.filepath) and os.path.samefile(path, bpy.data.filepath)
