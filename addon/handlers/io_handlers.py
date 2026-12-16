@@ -209,9 +209,13 @@ class _Shown:
                 made.setdefault(inst.parent.original.as_pointer(), set()).add(inst.object.type)
         return made
 
+    @functools.cached_property
+    def any_differ(self):
+        return any(n.bl_idname == "GeometryNodeIsViewport" for g in bpy.data.node_groups for n in g.nodes)
+
 
 def _differs_in_renders(obj):
-    """The nodes of this object can make something else in a render."""
+    """The nodes of this object can make something else in a render, themselves or through another object."""
     todo, seen = [m.node_group for m in obj.modifiers if m.type == 'NODES' and m.node_group], set()
     while todo:
         group = todo.pop()
@@ -219,7 +223,7 @@ def _differs_in_renders(obj):
             continue
         seen.add(group)
         for n in group.nodes:
-            if n.bl_idname == "GeometryNodeIsViewport":
+            if n.bl_idname in {"GeometryNodeIsViewport", "GeometryNodeObjectInfo", "GeometryNodeCollectionInfo"}:
                 return True
             if getattr(n, "node_tree", None):
                 todo.append(n.node_tree)
@@ -245,7 +249,7 @@ def _no_faces(format, obj, shown, modifiers=None):
         if format != "STL" and modifiers is None and export_utils.has_shape_keys(obj):
             return not len(obj.data.polygons)       # its modifiers are left out
     if format in ("STL", "PLY") and not _STL_BY_VIEW and (
-            any(m.show_viewport != m.show_render for m in obj.modifiers) or _differs_in_renders(obj)):
+            any(m.show_viewport != m.show_render for m in obj.modifiers) or shown.any_differ and _differs_in_renders(obj)):
         return False        # not known before the export
     if other:
         return True
@@ -382,7 +386,8 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         raise ValueError(_no_operator(format, "export"))
     if os.path.isdir(path):
         raise ValueError(f"{path} is a folder. Add a file name.")
-    if os.path.isfile(path) and not _writable_kind(os.path.splitext(path)[1].lower()):
+    real = os.path.realpath(path) if os.path.islink(path) else path
+    if os.path.isfile(real) and not all(_writable_kind(os.path.splitext(p)[1].lower()) for p in (path, real)):
         raise ValueError(f"{path} exists and is no file of an export format. Choose another name.")
 
     bpy.context.view_layer.update()     # objects linked a moment ago are missing without this
@@ -430,7 +435,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                                              "viewport. Show them, then export again.")
             selected_only = dict(_EXPORTERS[format])[operator]
             options = old_options if operator in _OLD_EXPORTERS else options
-            with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) if by_file else contextlib.nullcontext() as folder:
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(real)) if by_file else contextlib.nullcontext() as folder:
                 target = os.path.join(folder, f"file.{format.lower()}") if by_file else path
                 result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
                 if 'FINISHED' not in result:
@@ -440,7 +445,11 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                         raise ValueError(nothing or " ".join([
                             f"Nothing to export: {export_utils._names([o.name for o in objects])} would give a {format} file "
                             f"without {'triangles' if format == 'STL' else 'vertices'}.", *_left_out_warnings(left_out)]))
-                    shutil.copyfile(target, path)       # not a move: a link stays a link, a read-only file is refused
+                    if os.path.exists(real):
+                        if not os.access(real, os.W_OK):
+                            raise ValueError(f"{path} is read-only.")
+                        shutil.copymode(real, target)
+                    os.replace(target, real)
             if nothing:
                 left_out = {name: why for name, why in left_out.items() if why != _FACELESS}
     after = _stamp(path)
