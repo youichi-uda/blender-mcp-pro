@@ -3,6 +3,7 @@ Blender addon handler for import/export operations.
 """
 
 import contextlib
+import functools
 import os
 import tempfile
 import time
@@ -193,26 +194,50 @@ _NOT_WRITTEN = {
 _STL_BY_VIEW = bpy.app.version < (5, 2, 0)        # STL and PLY: what the viewport shows; later what a render shows
 
 
-def _no_faces(format, obj, graph, modifiers=None):
+class _Shown:
+    """What the viewport shows now. The scene is gone through once for an export, and only when needed."""
+    def __init__(self):
+        self.graph = bpy.context.evaluated_depsgraph_get()
+
+    @functools.cached_property
+    def makes(self):
+        """{object: types of what its instances and nodes make}."""
+        made = {}
+        for inst in self.graph.object_instances:
+            if inst.is_instance and inst.parent:
+                made.setdefault(inst.parent.original.as_pointer(), set()).add(inst.object.type)
+        return made
+
+    @functools.cached_property
+    def differs_in_renders(self):
+        """Node groups of this file can make something else in a render."""
+        return any(n.bl_idname == "GeometryNodeIsViewport" for g in bpy.data.node_groups for n in g.nodes)
+
+
+_HAIR_AND_POINTS = {"CURVES", "POINTCLOUD", "VOLUME"}
+
+
+def _no_faces(format, obj, shown, modifiers=None):
     """True if the exporter writes nothing of this object because it has no faces, e.g. a curve without thickness."""
-    other = obj.type in {"CURVES", "POINTCLOUD", "VOLUME"} and format in ("STL", "PLY", "OBJ")    # only what nodes make of it is written
+    other = obj.type in _HAIR_AND_POINTS and format in ("STL", "PLY", "OBJ")      # only what nodes make of it is written
     if not other and (obj.type not in {"MESH", "CURVE", "FONT", "SURFACE", "META"} or format not in ("STL", "PLY", "GLTF", "GLB")):
         return False
     if obj.type == "MESH" and format == "PLY":
         return False        # edges and points of a mesh are written
-    if any(m.type == 'NODES' for m in obj.modifiers) and any(
-            inst.is_instance and inst.parent and inst.parent.original == obj for inst in graph.object_instances):
+    nodes = any(m.type == 'NODES' for m in obj.modifiers)
+    if nodes and shown.makes.get(obj.as_pointer(), set()) - (set() if format in ("GLTF", "GLB") else _HAIR_AND_POINTS):
         return False
     if obj.type == "MESH":
         if modifiers is False:
             return not len(obj.data.polygons)
         if format != "STL" and modifiers is None and export_utils.has_shape_keys(obj):
             return not len(obj.data.polygons)       # its modifiers are left out
-    if format in ("STL", "PLY") and not _STL_BY_VIEW and any(m.show_viewport != m.show_render for m in obj.modifiers):
+    if format in ("STL", "PLY") and not _STL_BY_VIEW and (
+            any(m.show_viewport != m.show_render for m in obj.modifiers) or nodes and shown.differs_in_renders):
         return False        # not known before the export
     if other:
         return True
-    evaluated = obj.evaluated_get(graph)
+    evaluated = obj.evaluated_get(shown.graph)
     if obj.type == "MESH":
         return not len(evaluated.data.polygons)
     mesh = evaluated.to_mesh()
@@ -243,7 +268,7 @@ def _left_out(format, objects, by_name, old=False, modifiers=None):
     by_view = {"OBJ", "STL", "PLY"} if _STL_BY_VIEW else {"OBJ"}
     by_render = {"USD", "ABC", "STL", "PLY"} - by_view
     rendered = _rendered_objects(layer.layer_collection) if format in by_render and not old else None
-    graph = bpy.context.evaluated_depsgraph_get()
+    shown = _Shown()
     found = {}
     for obj in objects:
         in_layer = obj.name in layer.objects and layer.objects[obj.name] == obj
@@ -257,9 +282,9 @@ def _left_out(format, objects, by_name, old=False, modifiers=None):
             found[obj.name] = f"it is disabled in renders, and {format} export skips that"
         elif by_name and not obj.select_get() or format == "FBX" and by_name and not obj.visible_get():
             found[obj.name] = "it is hidden in the viewport"
-        elif _no_faces(format, obj, graph, modifiers):
+        elif _no_faces(format, obj, shown, modifiers):
             found[obj.name] = _FACELESS
-        elif (format in by_view or old) and (obj.hide_get() or not obj.evaluated_get(graph).is_evaluated):
+        elif (format in by_view or old) and (obj.hide_get() or not obj.evaluated_get(shown.graph).is_evaluated):
             found[obj.name] = "it is hidden in the viewport"
     return found
 
@@ -367,9 +392,9 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         with export_utils._at_frame_0() if gltf else contextlib.nullcontext():
             left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers)
         nothing = "Nothing to export. " + " ".join(_left_out_warnings(left_out)) if by_name and len(left_out) == len(objects) else None
-        # Faces can also come at render time, so for STL and PLY the file tells. Until then an older file stays.
-        doubtful = nothing and format in ("STL", "PLY") and _FACELESS in left_out.values()
-        if nothing and not doubtful:
+        # Whether STL and PLY have anything in them is only certain in the file. Until then an older file stays.
+        by_file = by_name and format in ("STL", "PLY")
+        if nothing and not (by_file and _FACELESS in left_out.values()):
             raise ValueError(nothing)
         if format in ("STL", "PLY") and apply_modifiers is False and _STL_BY_VIEW and operator not in _OLD_EXPORTERS:
             # Blender itself crashes on these (fixed in 5.2)
@@ -393,16 +418,17 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                                              "viewport. Show them, then export again.")
             selected_only = dict(_EXPORTERS[format])[operator]
             options = old_options if operator in _OLD_EXPORTERS else options
-            with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) if doubtful else contextlib.nullcontext() as folder:
-                target = os.path.join(folder, f"file.{format.lower()}") if doubtful else path
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) if by_file else contextlib.nullcontext() as folder:
+                target = os.path.join(folder, f"file.{format.lower()}") if by_file else path
                 result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
                 if 'FINISHED' not in result:
                     raise RuntimeError("Blender cancelled the export.")
-                if doubtful:
+                if by_file:
                     if _is_empty(format, target):
-                        raise ValueError(nothing)
+                        raise ValueError(nothing or f"Nothing to export: {export_utils._names([o.name for o in objects])} "
+                                         f"would give an empty {format} file (no faces).")
                     os.replace(target, path)
-            if doubtful:
+            if nothing:
                 left_out = {name: why for name, why in left_out.items() if why != _FACELESS}
     after = _stamp(path)
     if after is None or after == before and time.time() - after[0] / 1e9 > 3:    # some drives count time in steps of 2 s
