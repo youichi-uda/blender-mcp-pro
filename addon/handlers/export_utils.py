@@ -447,6 +447,26 @@ def _winding(mesh):
     return tuple(mesh.polygons[0].vertices) if len(mesh.polygons) else ()
 
 
+def _custom_normals(obj):
+    """{(face, vertex): normal} of a mesh with custom normals, else None."""
+    if obj.type != 'MESH' or not obj.data.has_custom_normals or not hasattr(obj.data, "corner_normals"):
+        return None
+    mesh = obj.data
+    return {(face.index, mesh.loops[i].vertex_index): mesh.corner_normals[i].vector.copy()
+            for face in mesh.polygons for i in face.loop_indices}
+
+
+def _keep_custom_normals(mesh, normals, change):
+    """Blender stores custom normals relative to the faces, so a mirrored or uneven scale bends them."""
+    turn = change.to_3x3().inverted_safe().transposed()
+    wanted = [None] * len(mesh.loops)
+    for face in mesh.polygons:
+        for i in face.loop_indices:
+            wanted[i] = (turn @ normals[face.index, mesh.loops[i].vertex_index]).normalized()
+    if any((normal - corner.vector).length > 1e-3 for normal, corner in zip(wanted, mesh.corner_normals)):
+        mesh.normals_split_custom_set(wanted)
+
+
 def apply_transforms(objects, location=True, rotation=True, scale=True):
     """Apply transforms to every object, or to none of them.
 
@@ -509,6 +529,10 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                         for child in obj.children if child.parent_type == 'BONE']
             for obj in todo:
                 mirrored = scale and obj.type == 'MESH' and obj.matrix_basis.determinant() < 0 and _winding(obj.data)
+                before = obj.matrix_basis.copy()
+                size = before.to_scale()
+                uneven = scale and (min(size) < 0 or max(size) - min(size) > 1e-6 * max(size))
+                normals = _custom_normals(obj) if uneven else None
                 with bpy.context.temp_override(object=obj, active_object=obj,
                                                selected_objects=[obj], selected_editable_objects=[obj]):
                     result = bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
@@ -516,6 +540,8 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                     raise RuntimeError("Blender cancelled the operation")
                 if mirrored and mirrored == _winding(obj.data):     # newer versions of Blender turn the faces themselves
                     obj.data.flip_normals()
+                if normals:
+                    _keep_custom_normals(obj.data, normals, obj.matrix_basis.inverted_safe() @ before)
                 state.applied.append(obj.name)
             if on_bones:        # Blender keeps these in place with the bones as they were before
                 bpy.context.view_layer.update()
@@ -540,7 +566,10 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 bpy.context.view_layer.update()
                 for obj, world in kept:
                     if obj.type == 'MESH':
-                        obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
+                        change, normals = obj.matrix_world.inverted() @ world, _custom_normals(obj)
+                        obj.data.transform(change, shape_keys=True)
+                        if normals:
+                            _keep_custom_normals(obj.data, normals, change)
         if state.applied and shapes:
             bpy.context.view_layer.update()
             while shapes:       # one at a time: a scene can have many large meshes
