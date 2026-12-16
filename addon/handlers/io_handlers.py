@@ -5,6 +5,7 @@ Blender addon handler for import/export operations.
 import contextlib
 import functools
 import os
+import shutil
 import tempfile
 import time
 
@@ -208,10 +209,21 @@ class _Shown:
                 made.setdefault(inst.parent.original.as_pointer(), set()).add(inst.object.type)
         return made
 
-    @functools.cached_property
-    def differs_in_renders(self):
-        """Node groups of this file can make something else in a render."""
-        return any(n.bl_idname == "GeometryNodeIsViewport" for g in bpy.data.node_groups for n in g.nodes)
+
+def _differs_in_renders(obj):
+    """The nodes of this object can make something else in a render."""
+    todo, seen = [m.node_group for m in obj.modifiers if m.type == 'NODES' and m.node_group], set()
+    while todo:
+        group = todo.pop()
+        if group in seen:
+            continue
+        seen.add(group)
+        for n in group.nodes:
+            if n.bl_idname == "GeometryNodeIsViewport":
+                return True
+            if getattr(n, "node_tree", None):
+                todo.append(n.node_tree)
+    return False
 
 
 _HAIR_AND_POINTS = {"CURVES", "POINTCLOUD", "VOLUME"}
@@ -233,7 +245,7 @@ def _no_faces(format, obj, shown, modifiers=None):
         if format != "STL" and modifiers is None and export_utils.has_shape_keys(obj):
             return not len(obj.data.polygons)       # its modifiers are left out
     if format in ("STL", "PLY") and not _STL_BY_VIEW and (
-            any(m.show_viewport != m.show_render for m in obj.modifiers) or nodes and shown.differs_in_renders):
+            any(m.show_viewport != m.show_render for m in obj.modifiers) or _differs_in_renders(obj)):
         return False        # not known before the export
     if other:
         return True
@@ -425,9 +437,10 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                     raise RuntimeError("Blender cancelled the export.")
                 if by_file:
                     if _is_empty(format, target):
-                        raise ValueError(nothing or f"Nothing to export: {export_utils._names([o.name for o in objects])} "
-                                         f"would give an empty {format} file (no faces).")
-                    os.replace(target, path)
+                        raise ValueError(nothing or " ".join([
+                            f"Nothing to export: {export_utils._names([o.name for o in objects])} would give a {format} file "
+                            f"without {'triangles' if format == 'STL' else 'vertices'}.", *_left_out_warnings(left_out)]))
+                    shutil.copyfile(target, path)       # not a move: a link stays a link, a read-only file is refused
             if nothing:
                 left_out = {name: why for name, why in left_out.items() if why != _FACELESS}
     after = _stamp(path)
