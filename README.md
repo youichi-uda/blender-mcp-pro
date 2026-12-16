@@ -20,11 +20,11 @@ Control Blender entirely from AI assistants (Claude Code, Claude Desktop, Cursor
 
 ## Requirements
 
-- **Blender 4.2 LTS or newer** (5.2 LTS recommended). 4.0 and 4.1 may work, but are not tested
+- **Blender 4.2 LTS or newer** (5.2 LTS recommended). Blender 4.0 and 4.1 are not supported
 - **Python 3.10+** (for the MCP server)
 - MCP-compatible client (Claude Code / Claude Desktop / Cursor / Windsurf / OpenAI Codex CLI)
 
-**Platforms:** Windows, macOS and Linux. Verified on Linux (Ubuntu 26.04, official Blender 5.3.1 linux-x64 tarball, X11): add-on installed from `blender_mcp_pro.zip`, 57 tools called live through the MCP server (scene, materials, shader nodes, lights, modifiers, animation, geometry nodes, camera, Cycles and EEVEE renders, viewport screenshot, GLB/FBX/OBJ export and import, rigging, .blend save and open), and the test suite passes. Snap, Flatpak and Steam builds of Blender and Wayland sessions are untested.
+**Platforms:** Windows, macOS and Linux. Version 1.4.3 was tested with Blender 5.2.3, 4.5.18 LTS and 4.2.23 LTS (the official builds from blender.org) on Windows 11, macOS 27 (Apple Silicon) and Ubuntu 26.04 (x86-64). Not tested: Intel Macs, other Linux distributions, Wayland sessions, and the Snap, Flatpak and Steam builds of Blender.
 
 ## Installation
 
@@ -40,30 +40,37 @@ README.md
 
 ### 1. Install MCP server dependencies
 
+**Windows**
+
 ```bash
 cd server
 pip install -r requirements.txt
 ```
 
+**macOS and Linux**
+
+```bash
+cd server
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+This makes a virtual environment in `server/.venv`. Without one, Homebrew's Python on macOS and
+the Python of recent Linux distributions refuse the install with `externally-managed-environment`.
+They often have no `python` command either, only `python3`.
+
+> **On macOS and Linux, use the full path of `<path>/server/.venv/bin/python` wherever this README
+> says `python`**: in the client configs of step 3 and in the commands further down.
+
+- **macOS:** the `python3` that comes with Apple's developer tools can be older than 3.10 (check with
+  `python3 --version`). If it is, install a newer Python first, for example from Homebrew or python.org.
+- **Linux:** if `python3 -m venv` says `ensurepip is not available`, install your distribution's
+  venv package first (`python3-venv` on Ubuntu and Debian).
+  Blender keeps add-ons installed from disk in `~/.config/blender/<version>/scripts/addons/`.
+
 > Requires the MCP Python SDK **1.x** (`mcp[cli]>=1.2.0,<2`, pinned in
 > `requirements.txt`). MCP SDK 2.x is not compatible. If the server fails to
-> start with `No module named 'mcp.server.fastmcp'`, run:
-> `pip install "mcp[cli]>=1.2.0,<2"`
-
-> **Linux:** recent distributions (Ubuntu 23.04 and later, Debian 12, Fedora) refuse a
-> system-wide `pip install` (`externally-managed-environment`) and have no `python`
-> command, only `python3`. Use a virtual environment and point your client at its Python:
->
-> ```bash
-> cd server
-> python3 -m venv .venv
-> .venv/bin/pip install -r requirements.txt
-> ```
->
-> If `python3 -m venv` says `ensurepip is not available`, install it first
-> (`sudo apt install python3-venv` on Ubuntu/Debian).
-> Then use `"command": "<path>/server/.venv/bin/python"` in the configs below.
-> Blender keeps add-ons installed from disk in `~/.config/blender/<version>/scripts/addons/`.
+> start with `No module named 'mcp.server.fastmcp'`, run the install command above again.
 
 ### 2. Install the Blender addon
 
@@ -80,6 +87,12 @@ pip install -r requirements.txt
 ### 3. Configure your MCP client
 
 Add the following to your MCP client config. Replace `<path>` with the actual path where you extracted the ZIP.
+
+On macOS and Linux also replace `"python"` with the Python of the virtual environment from step 1. Write the full path, because `~` does not work in these files:
+
+```json
+"command": "<path>/server/.venv/bin/python"
+```
 
 > **License key**
 > - **itch.io** ($15 one-time): no license key. Omit the `env` block entirely.
@@ -153,7 +166,7 @@ Known limitations with Codex CLI:
 When a new version is released:
 
 1. Download the latest ZIP from your Gumroad library or itch.io
-2. Extract and overwrite the existing `server/` folder, then re-run `pip install -r server/requirements.txt`
+2. Extract and overwrite the existing `server/` folder, then repeat the install commands of [step 1](#1-install-mcp-server-dependencies)
 3. In Blender: **Edit > Preferences > Add-ons** → remove the old "Blender MCP Pro"
 4. Install the new `blender_mcp_pro.zip` and enable it
 5. Restart Blender
@@ -240,7 +253,7 @@ Some MCP clients — notably **VS Code GitHub Copilot Chat** and **OpenAI Codex 
   "mcpServers": {
     "blender-mcp-pro": {
       "command": "python",
-      "args": ["<path>/server.py"],
+      "args": ["<path>/server/server.py"],
       "env": {
         "BLENDER_MCP_PRO_EAGER": "1"
       }
