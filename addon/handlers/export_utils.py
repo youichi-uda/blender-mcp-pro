@@ -361,6 +361,7 @@ class AppliedTransforms:
         self.skipped = []       # names of lights, cameras, collection instances, ...: nothing to apply their transform to
         self.kept = {}          # object name -> (transforms that were left, reason, how to apply them by hand)
         self.reshaped = {}      # object name -> modifiers that give another shape now
+        self.reshaded = []      # names of objects whose custom normals Blender bends
         self._transforms = []   # (object, {prop: value})
         self._data = []         # (object, holder of the original data, backup or None)
         self._saved = set()
@@ -402,6 +403,9 @@ class AppliedTransforms:
             messages.append(f"Applying changed the shape of {', '.join(names[:10])}{more}: these modifiers work from the origin or "
                             "the scale of an object. If the new shape is wrong, undo, then apply these modifiers first "
                             "(apply_modifier) or leave the transforms as they are")
+        if self.reshaded:
+            messages.append(f"The shading of {_names(self.reshaded)} can look different now: Blender keeps custom normals relative to "
+                            "the faces, and a mirrored or uneven scale changes the angles. Look at it, and undo if it is wrong")
         return messages
 
     def commit(self):
@@ -445,40 +449,6 @@ class AppliedTransforms:
 def _winding(mesh):
     """The order of the corners of the first face."""
     return tuple(mesh.polygons[0].vertices) if len(mesh.polygons) else ()
-
-
-def _corner_data(mesh):
-    """(order, normals): the normals of all corners, and the order that sorts them by face and vertex."""
-    vertices = np.empty(len(mesh.loops), dtype=np.int32)
-    mesh.loops.foreach_get("vertex_index", vertices)
-    sizes = np.empty(len(mesh.polygons), dtype=np.int32)
-    mesh.polygons.foreach_get("loop_total", sizes)
-    normals = np.empty(len(vertices) * 3, dtype=np.float32)
-    mesh.corner_normals.foreach_get("vector", normals)
-    return np.lexsort((vertices, np.repeat(np.arange(len(sizes)), sizes))), normals.reshape(-1, 3)
-
-
-def _custom_normals(obj):
-    """The custom normals of a mesh by face and vertex, else None.
-
-    Shape keys share one set of custom normals, so nothing here could be right for all of them."""
-    if obj.type != 'MESH' or has_shape_keys(obj) or not obj.data.has_custom_normals or not hasattr(obj.data, "corner_normals"):
-        return None
-    order, normals = _corner_data(obj.data)
-    return normals[order]
-
-
-def _keep_custom_normals(mesh, normals, change):
-    """Blender stores custom normals relative to the faces, so a mirrored or uneven scale bends them."""
-    change = change.to_3x3()
-    if abs(change.normalized().determinant()) < 1e-6:       # flattened: no way back to the old normals
-        return
-    order, now = _corner_data(mesh)
-    wanted = np.empty_like(now)
-    wanted[order] = normals @ np.array(change.inverted(), dtype=np.float32)     # = inverse transposed @ normal
-    wanted /= np.maximum(np.linalg.norm(wanted, axis=1, keepdims=True), 1e-20)
-    if np.abs(wanted - now).max() > 1e-3:
-        mesh.normals_split_custom_set(wanted)
 
 
 def apply_transforms(objects, location=True, rotation=True, scale=True):
@@ -542,12 +512,11 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             on_bones = [(child, child.matrix_world.copy()) for obj in todo if obj.type == 'ARMATURE'
                         for child in obj.children if child.parent_type == 'BONE']
             for obj in todo:
+                if scale and obj.type == 'MESH' and len(obj.data.loops) and obj.data.has_custom_normals:
+                    size = obj.matrix_basis.to_scale()
+                    if min(size) < 0 or max(size) - min(size) > 1e-6 * max(size):
+                        state.reshaded.append(obj.name)
                 mirrored = scale and obj.type == 'MESH' and obj.matrix_basis.determinant() < 0 and _winding(obj.data)
-                before = obj.matrix_basis.copy()
-                size = before.to_scale()
-                uneven = (scale or rotation) and (min(size) < 0 or max(size) - min(size) > 1e-6 * max(size))
-                flat = min(abs(v) for v in size) < 1e-6 * max(abs(v) for v in size)
-                normals = _custom_normals(obj) if uneven and not flat else None
                 with bpy.context.temp_override(object=obj, active_object=obj,
                                                selected_objects=[obj], selected_editable_objects=[obj]):
                     result = bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
@@ -555,8 +524,6 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                     raise RuntimeError("Blender cancelled the operation")
                 if mirrored and mirrored == _winding(obj.data):     # newer versions of Blender turn the faces themselves
                     obj.data.flip_normals()
-                if normals is not None:
-                    _keep_custom_normals(obj.data, normals, obj.matrix_basis.inverted_safe() @ before)
                 state.applied.append(obj.name)
             if on_bones:        # Blender keeps these in place with the bones as they were before
                 bpy.context.view_layer.update()
@@ -581,10 +548,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 bpy.context.view_layer.update()
                 for obj, world in kept:
                     if obj.type == 'MESH':
-                        change, normals = obj.matrix_world.inverted() @ world, _custom_normals(obj)
-                        obj.data.transform(change, shape_keys=True)
-                        if normals is not None:
-                            _keep_custom_normals(obj.data, normals, change)
+                        obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
         if state.applied and shapes:
             bpy.context.view_layer.update()
             while shapes:       # one at a time: a scene can have many large meshes
