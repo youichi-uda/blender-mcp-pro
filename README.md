@@ -341,7 +341,7 @@ Meshy, Tripo, Hunyuan3D, TRELLIS and others give you a file that still needs wor
 
 It cleans a copy (the original stays), sets size, ground and origin, reduces the triangles, names object, mesh, material and textures, exports for Unity, Unreal, Godot, a 3D print (STL in mm) or a still picture, and lists what it could not repair.
 
-What it does not do: it does not repair the design (a sixth finger, melted text), make a quad mesh, build LODs, collision shapes or a skeleton. Models with a skeleton, shape keys, animation, instances or hair are left as they are, and the reply says why. Hollow spaces inside are made solid unless you ask to keep them. Surfaces that are thin sheets cannot be made printable; the reply says so. We imported the results into Godot 4.7.2. The import into Unity, Unreal and a slicer was not part of our tests.
+What it does not do: it does not repair the design (a sixth finger, melted text), make a quad mesh, build LODs, collision shapes or a skeleton. Models with a skeleton, shape keys, animation, instances or hair are left as they are, and the reply says why. Hollow spaces inside are made solid unless you ask to keep them. Surfaces that are thin sheets cannot be made printable; the reply says so. We imported the results into Godot 4.7.2 and 4.8. The import into Unity, Unreal and a slicer was not part of our tests.
 
 ## License
 
