@@ -24,7 +24,7 @@ Control Blender entirely from AI assistants (Claude Code, Claude Desktop, Cursor
 - **Python 3.10+** (for the MCP server)
 - MCP-compatible client (Claude Code / Claude Desktop / Cursor / Windsurf / OpenAI Codex CLI)
 
-**Platforms:** Windows, macOS and Linux. Version 1.4.3 was tested with Blender 5.2.3, 4.5.18 LTS and 4.2.23 LTS (the official builds from blender.org) on Windows 11, macOS 27 (Apple Silicon) and Ubuntu 26.04 (x86-64). Not tested: Intel Macs, other Linux distributions, Wayland sessions, and the Snap, Flatpak and Steam builds of Blender.
+**Platforms:** Windows, macOS and Linux. Version 1.4.3 was tested with Blender 5.2.3, 4.5.18 LTS and 4.2.23 LTS (the official builds from blender.org) on Windows 11, macOS 27 (Apple Silicon) and Ubuntu 26.04 (x86-64). Version 1.5.0 changes one tool (`analyze_mesh`) and adds a skill; it was tested with the same three Blender versions on Linux only. Not tested: Intel Macs, other Linux distributions, Wayland sessions, and the Snap, Flatpak and Steam builds of Blender.
 
 ## Installation
 
@@ -315,9 +315,9 @@ Check a script without Blender: `python <path>/server/mcp_pro_gate.py check my_s
 
 ## Agent Skills (included in the download)
 
-The download has a `skills/` folder with 13 Agent Skills (SKILL.md files). Skills-aware agents such as Claude Code load only each skill's one-line description (about 40 tokens), and read the full steps only when a task needs them. Each skill names the Pro tools to enable for the job, and includes a tested bpy recipe for when the MCP server is not connected.
+The download has a `skills/` folder with 14 Agent Skills (SKILL.md files). Skills-aware agents such as Claude Code load only each skill's one-line description (about 40 tokens), and read the full steps only when a task needs them. Each skill names the Pro tools to enable for the job, and includes a tested bpy recipe for when the MCP server is not connected.
 
-Skills: modifier stack, shader nodes, Geometry Nodes scatter, array along a curve, rig doctor, armature skinning and IK, UV and baking, glTF export, low-poly game assets, camera framing, three-point lighting, keyframes and NLA, and exact-size modeling.
+Skills: modifier stack, shader nodes, Geometry Nodes scatter, array along a curve, rig doctor, armature skinning and IK, UV and baking, glTF export, low-poly game assets, camera framing, three-point lighting, keyframes and NLA, exact-size modeling, and models from AI generators.
 
 **Claude Code: as a plugin (recommended).** `skills/` is a plugin folder:
 
@@ -333,10 +333,20 @@ claude --plugin-dir "<download>/skills"
 
 **Claude Desktop / claude.ai.** Zip one skill folder (the zip's top level must be the `blender-...` folder) and upload it under Skills. Code execution must be on. The recipes run inside Blender, so the agent sends the recipe's code through `execute_python`.
 
+### Models from AI generators
+
+Meshy, Tripo, Hunyuan3D, TRELLIS and others give you a file that still needs work: about 1 m high whatever it shows, up to two million triangles, names like `geometry_0`. With the skill `blender-ai-model-intake` you ask for the result:
+
+> "D:/in/chair.glb is from an AI generator. Make it ready for Unity: 0.9 m high, below 20,000 triangles, name Chair, save as D:/out/Chair.fbx."
+
+It cleans a copy (the original stays), sets size, ground and origin, reduces the triangles, names object, mesh, material and textures, exports for Unity, Unreal, Godot, a 3D print (STL in mm) or a still picture, and lists what it could not repair.
+
+What it does not do: it does not repair the design (a sixth finger, melted text), make a quad mesh, build LODs, collision shapes or a skeleton. Models with a skeleton, shape keys or animation are left as they are. Surfaces that are thin sheets cannot be made printable; the reply says so. The import into the engines and the slicer was not part of our tests.
+
 ## License
 
 - **Blender Addon** (`addon/`) — MIT License
-- **Agent Skills** (`skills/`) — all 13 skills are MIT. They are also published free as the Claude plugin [bpy-recipes](https://github.com/abyo-software/bpy-recipes).
+- **Agent Skills** (`skills/`) — all 14 skills are MIT. The first 13 are also published free as the Claude plugin [bpy-recipes](https://github.com/abyo-software/bpy-recipes).
 - **MCP Server** — Proprietary. Distributed via [Gumroad](https://y1uda.gumroad.com/l/bmp) and [itch.io](https://y1uda.itch.io/blender-mcp-pro).
 
 ## Author
