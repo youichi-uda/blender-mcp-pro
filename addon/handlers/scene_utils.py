@@ -186,6 +186,15 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
     }
 
 
+def _size(mesh, points):
+    """The longest side of what the faces show. A loose point far away does not count."""
+    if len(mesh.loops):
+        used = np.empty(len(mesh.loops), np.int32)
+        mesh.loops.foreach_get("vertex_index", used)
+        points = points[np.unique(used)]
+    return float(np.ptp(points, axis=0).max())
+
+
 def _joined(mesh):
     """The mesh as it would be with points at the same place joined: (points twice, {...} or None).
 
@@ -197,8 +206,8 @@ def _joined(mesh):
     points = points.reshape(-1, 3)
     if not len(points):
         return 0, None
-    step = max(float(np.ptp(points, axis=0).max()) * 1e-6, 1e-12)       # what counts as the same place
-    grid = np.round((points - points.min(0)) / step).astype(np.int64)
+    step = max(_size(mesh, points) * 1e-6, 1e-12)       # what counts as the same place
+    grid = np.round((points.astype(float) - points.min(0)) / step).astype(np.int64)
     places, place = np.unique(grid, axis=0, return_inverse=True)
     twice = len(points) - len(places)
     if not twice or not len(mesh.polygons):
@@ -218,6 +227,15 @@ def _joined(mesh):
     owner = np.repeat(order, count[order])
     real = ends[:, 0] != ends[:, 1]
     real &= np.bincount(owner[real], minlength=len(count))[owner] > 2       # joining removes a face with fewer than three corners
+    # and of two faces with the same points it keeps one
+    corners = np.where(real, place[vert], -1)
+    size = np.bincount(owner[real], minlength=len(count))
+    keep = np.zeros(len(count), bool)
+    for n in np.unique(size[size > 0]):
+        its = real & (size[owner] == n)
+        table = np.sort(corners[its].reshape(-1, n), 1)
+        keep[owner[its][::n][np.unique(table, axis=0, return_index=True)[1]]] = True
+    real &= keep[owner]
     ends, vert = ends[real], vert[real]
     _, used = np.unique(ends[:, 0] * len(places) + ends[:, 1], return_counts=True)
     parts = len(np.unique(export_utils._components(len(places), ends)[place[vert]])) if len(ends) else 0
@@ -240,7 +258,7 @@ def _without_area(mesh):
     longest = np.empty(len(start), np.float32)
     order = np.argsort(start)
     longest[order] = np.maximum.reduceat(length, start[order])
-    return int((area <= 0.5e-6 * float(np.ptp(points, axis=0).max()) * longest).sum())
+    return int((area <= 0.5e-6 * _size(mesh, points) * longest).sum())
 
 
 def analyze_mesh(object_name):
