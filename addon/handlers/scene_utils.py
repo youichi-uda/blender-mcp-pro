@@ -4,6 +4,7 @@ import re
 import math
 
 import bpy
+import numpy as np
 
 from . import checks, export_utils
 from .objects import dimensions_of
@@ -185,6 +186,63 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
     }
 
 
+def _joined(mesh):
+    """The mesh as it would be with points at the same place joined: (points twice, {...} or None).
+
+    A glTF file has a point once for every UV island and sharp edge that meets there,
+    so a closed surface comes in with thousands of open edges.
+    """
+    points = np.empty(len(mesh.vertices) * 3, np.float32)
+    mesh.vertices.foreach_get("co", points)
+    points = points.reshape(-1, 3)
+    if not len(points):
+        return 0, None
+    step = max(float(np.ptp(points, axis=0).max()) * 1e-6, 1e-12)       # what counts as the same place
+    grid = np.round((points - points.min(0)) / step).astype(np.int64)
+    places, place = np.unique(grid, axis=0, return_inverse=True)
+    twice = len(points) - len(places)
+    if not twice or not len(mesh.polygons):
+        return twice, None
+    place = place.ravel()
+    vert, edge = np.empty(len(mesh.loops), np.int32), np.empty(len(mesh.loops), np.int32)
+    ends = np.empty(len(mesh.edges) * 2, np.int32)
+    mesh.loops.foreach_get("vertex_index", vert)
+    mesh.loops.foreach_get("edge_index", edge)
+    mesh.edges.foreach_get("vertices", ends)
+    ends = np.sort(place[ends.reshape(-1, 2)], 1)[edge]     # of every face corner, the edge that starts there
+    count = np.empty(len(mesh.polygons), np.int32)
+    start = np.empty(len(mesh.polygons), np.int32)
+    mesh.polygons.foreach_get("loop_total", count)
+    mesh.polygons.foreach_get("loop_start", start)
+    order = np.argsort(start)
+    owner = np.repeat(order, count[order])
+    real = ends[:, 0] != ends[:, 1]
+    real &= np.bincount(owner[real], minlength=len(count))[owner] > 2       # joining removes a face with fewer than three corners
+    ends, vert = ends[real], vert[real]
+    _, used = np.unique(ends[:, 0] * len(places) + ends[:, 1], return_counts=True)
+    parts = len(np.unique(export_utils._components(len(places), ends)[place[vert]])) if len(ends) else 0
+    return twice, {"vertices": len(places), "non_manifold_edges": int((used != 2).sum()), "parts": parts}
+
+
+def _without_area(mesh):
+    """How many faces are thinner than a millionth of the mesh. A fixed area would count every small face of a dense or tiny model."""
+    if not len(mesh.polygons):
+        return 0
+    points, ends = np.empty(len(mesh.vertices) * 3, np.float32), np.empty(len(mesh.edges) * 2, np.int32)
+    edge, start, area = np.empty(len(mesh.loops), np.int32), np.empty(len(mesh.polygons), np.int32), np.empty(len(mesh.polygons), np.float32)
+    mesh.vertices.foreach_get("co", points)
+    mesh.edges.foreach_get("vertices", ends)
+    mesh.loops.foreach_get("edge_index", edge)
+    mesh.polygons.foreach_get("loop_start", start)
+    mesh.polygons.foreach_get("area", area)
+    points, ends = points.reshape(-1, 3), ends.reshape(-1, 2)
+    length = np.linalg.norm(points[ends[:, 0]] - points[ends[:, 1]], axis=1)[edge]
+    longest = np.empty(len(start), np.float32)
+    order = np.argsort(start)
+    longest[order] = np.maximum.reduceat(length, start[order])
+    return int((area <= 0.5e-6 * float(np.ptp(points, axis=0).max()) * longest).sum())
+
+
 def analyze_mesh(object_name):
     """Analyze a mesh for common issues.
 
@@ -193,10 +251,11 @@ def analyze_mesh(object_name):
     - Loose vertices (not connected to any edge)
     - Loose edges (not connected to any face)
     - Duplicate vertices (within merge threshold)
-    - Degenerate faces (zero area)
+    - Degenerate faces (zero area, measured against the size of the mesh)
     - Ngons (faces with >4 vertices)
     - Flipped normals (closed parts that are inside out, neighbours that disagree)
     - Mesh statistics (verts, edges, faces, tris)
+    When points lie at the same place, "after_merge" says what is left once they are joined.
     It looks at the mesh itself, without modifiers; only "dimensions" includes them.
     """
     obj = bpy.data.objects.get(object_name)
@@ -234,8 +293,7 @@ def analyze_mesh(object_name):
     # Non-manifold edges (not exactly 2 adjacent faces, excluding loose edges)
     non_manifold_edges = sum(1 for fc in edge_face_count if fc != 2 and fc != 0)
 
-    # Degenerate faces (zero or near-zero area)
-    degenerate_faces = sum(1 for poly in mesh.polygons if poly.area < 1e-8)
+    degenerate_faces = _without_area(mesh)
 
     # Ngons
     ngon_count = sum(1 for poly in mesh.polygons if len(poly.vertices) > 4)
@@ -244,6 +302,7 @@ def analyze_mesh(object_name):
 
     # Duplicate vertices (simple proximity check - sample based for performance)
     # Use bpy.ops approach for accuracy
+    twice, after_merge = _joined(mesh)
     duplicate_verts = 0
     threshold = 0.0001
     if vert_count <= 50000:  # Skip for very large meshes
@@ -264,7 +323,13 @@ def analyze_mesh(object_name):
                         duplicate_verts += 1
 
     else:
-        warnings.append(f"Duplicate vertices were not checked: the mesh has more than 50000 vertices ({vert_count}).")
+        duplicate_verts, threshold = twice, 0.0
+        warnings.append(f"Only vertices at the same place were counted as duplicates, not near ones: the mesh has more than 50000 vertices ({vert_count}).")
+    if after_merge and after_merge["non_manifold_edges"] < non_manifold_edges:
+        rest = after_merge["non_manifold_edges"]
+        warnings.append(f"{twice} vertices lie at the same place as another one, as in every glTF file at UV seams and sharp edges. Merge by Distance "
+                        f"joins them (the UV map stays); then " + (f"{rest} of the {non_manifold_edges} non-manifold edges are left." if rest else
+                                                                    f"none of the {non_manifold_edges} non-manifold edges is left: the surface is closed."))
 
     inward_faces, _faces, mixed_edges = export_utils.flipped_normals(mesh)
 
@@ -291,6 +356,7 @@ def analyze_mesh(object_name):
     return checks.with_warnings({
         "status": "success",
         "object": object_name,
+        **({"after_merge": after_merge} if after_merge else {}),
         "statistics": {
             "vertices": vert_count,
             "edges": edge_count,
