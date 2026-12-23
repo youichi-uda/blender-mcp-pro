@@ -295,7 +295,8 @@ def _remove(paths):
 def _tell_renamed(renamed, folder, warnings):
     if renamed:
         warnings.append(f"{folder} already has other pictures with these names, which stay as they are. The file uses "
-                        + ", ".join(f"'{new}' instead of '{old}'" for old, new in renamed[:10]) + ".")
+                        + ", ".join(f"'{new}' instead of '{old}'" for old, new in renamed[:10])
+                        + ". A picture from an earlier export of this file stays too.")
 
 
 def _pictures_of(gltf):
