@@ -86,6 +86,17 @@ def find_object(name, *types):
     return obj
 
 
+def editable(*blocks):
+    """Refuse data-blocks that are linked from another file: what is changed there is gone when the file is opened again.
+
+    Give what really changes: the object, or its data, material or action. A library override is not linked itself.
+    """
+    for block in blocks:
+        if block is not None and block.library:
+            raise ValueError(f"{block.bl_rna.name} '{block.name}' is linked from {block.library.filepath}, so a change would be lost "
+                             "when this file is opened again. Make it local or a library override first.")
+
+
 def unique(label, names):
     """A non-empty list of names without repeats."""
     if isinstance(names, (str, dict)) or not hasattr(names, "__iter__"):
@@ -130,10 +141,28 @@ def assign(struct, prop, value, label=None, warnings=None):
     """Set an RNA property and return what it became; a difference goes into *warnings*."""
     setattr(struct, prop, value)
     actual = plain(getattr(struct, prop))
-    note = differs(label or prop, value, actual)
-    if note and warnings is not None:
-        warnings.append(note)
+    if warnings is not None:
+        warnings += [note for note in (differs(label or prop, value, actual), animated_note(struct, prop, label or prop)) if note]
     return actual
+
+
+def animated_note(struct, prop, label):
+    """A sentence when keyframes or a driver decide this property, so that a new value does not stay, or None."""
+    ad = getattr(struct.id_data, "animation_data", None)
+    if ad is None:
+        return None
+    from .animation import _get_fcurves, _own_curves
+    try:
+        path = struct.path_from_id(prop)
+    except ValueError:
+        return None
+    if any(fc.data_path == path and not fc.mute for fc in ad.drivers):
+        return f"{label} has a driver, which sets the value again. Remove or change the driver."
+    curves = [*_own_curves(struct.id_data), *(fc for track in ad.nla_tracks for strip in track.strips if strip.action
+                                              for fc in _get_fcurves(strip.action))]
+    if any(fc.data_path == path and not fc.mute for fc in curves):
+        return f"{label} has keyframes, so this value is gone at the next frame change. Change the keyframes instead."
+    return None
 
 
 def with_warnings(reply, warnings):
@@ -244,7 +273,7 @@ def set_socket(sock, value, label, warnings):
     value = socket_value(kind, label, value, warnings, size)
     sock.default_value = value
     actual = plain(sock.default_value)
-    warnings.append(differs(label, value, actual))
+    warnings += [differs(label, value, actual), animated_note(sock, "default_value", label)]
     if kind in ("VALUE", "INT"):
         prop = sock.bl_rna.properties.get("default_value")
         if prop is not None and not prop.hard_min <= actual <= prop.hard_max:
@@ -270,6 +299,22 @@ def shared_note(obj):
     if others:
         return f"'{obj.name}' shares its data with {', '.join(others[:10])}: this changed there too."
     return None
+
+
+def used_note(block):
+    """A sentence when several objects use this material or node group, or None."""
+    blocks, new = {block}, {block}
+    while new and isinstance(block, bpy.types.NodeTree):     # a group can be in other groups and in materials
+        new = {user for users in bpy.data.user_map(subset=new).values() for user in users
+               if isinstance(user, (bpy.types.NodeTree, bpy.types.Material))} - blocks
+        blocks |= new
+    names = [o.name for o in bpy.data.objects if any(s.material in blocks for s in o.material_slots)
+             or any(getattr(m, "node_group", None) in blocks for m in o.modifiers)]
+    if len(names) < 2:
+        return None
+    some = ", ".join(names[:10]) + (", ..." if len(names) > 10 else "")
+    return (f"'{block.name}' is used by {len(names)} objects ({some}): this changed on all of them. To change only one, give it "
+            f"{'a copy of the node group' if isinstance(block, bpy.types.NodeTree) else 'another material'} first.")
 
 
 def seen_note(obj):

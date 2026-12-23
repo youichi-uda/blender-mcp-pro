@@ -166,6 +166,53 @@ def _shared_note(owner):
     return None
 
 
+def _strip_note(owner):
+    """The active action is a strip too: new keyframes change what was put into the NLA."""
+    ad = owner.animation_data
+    if ad and ad.action and not ad.use_tweak_mode:
+        strip = next((s for track in ad.nla_tracks for s in track.strips if s.action == ad.action), None)
+        if strip:
+            return (f"'{ad.action.name}' is also the action of the NLA strip '{strip.name}', so the strip changed too. For another "
+                    "clip, use create_action and assign_action first.")
+    return None
+
+
+def _editable(owner):
+    checks.editable(owner, owner.animation_data and owner.animation_data.action)
+
+
+_ROTATIONS = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}     # the others are Euler orders
+
+
+def _bone_of(path):
+    """(name of the bone, rest of the path) of the path of an F-curve or driver, or None."""
+    m = re.match(r'pose\.bones\["((?:[^"\\]|\\.)*)"\]\.?(.*)', path)
+    return m and (bpy.utils.unescape_identifier(m.group(1)), m.group(2))
+
+
+def _misfits(curves, obj):
+    """Warnings about the curves of an action that cannot move this object."""
+    bones = obj.pose.bones if obj.pose else {}
+    missing, rotations = {}, {}
+    for fc in curves:
+        name, prop = _bone_of(fc.data_path) or (None, fc.data_path)
+        if name is not None and name not in bones:
+            missing[name] = True
+        elif prop.startswith("rotation_") and prop != "rotation_mode":
+            rotations.setdefault(name, set()).add(prop)
+    if missing:
+        yield (f"{len(missing)} bone(s) of the action are not in '{obj.name}', so their keyframes move nothing: "
+               f"{', '.join(repr(n) for n in list(missing)[:10])}.")
+    wrong = {}
+    for name, props in rotations.items():
+        mode = (obj if name is None else bones[name]).rotation_mode
+        if _ROTATIONS.get(mode, "rotation_euler") not in props:
+            wrong[obj.name if name is None else name] = f"{', '.join(sorted(props))} for mode {mode}"
+    if wrong:
+        yield (f"The rotation keyframes do not fit the rotation_mode and turn nothing: "
+               f"{'; '.join(f'{n!r} has {what}' for n, what in list(wrong.items())[:10])}. Change rotation_mode.")
+
+
 def _keys_at(curves, frame, warnings):
     """[(F-curve, key)] at a frame; without one exactly there, those between it and the next frame."""
     keys = [(fc, kp) for fc in curves for kp in fc.keyframe_points]
@@ -267,6 +314,8 @@ def _key_value(struct, name, data_path, index, value):
     if value is None:
         return None
 
+    fraction = rna is None and (isinstance(current, float) or getattr(current, "typecode", "") in ("f", "d"))
+
     def number(v):
         if isinstance(v, str):
             try:
@@ -275,7 +324,8 @@ def _key_value(struct, name, data_path, index, value):
                 pass
         if rna and rna.type == "BOOLEAN" or rna is None and isinstance(current, bool):
             return checks.flag(data_path, v)
-        return checks.number(data_path, v, integer=bool(rna and rna.type == "INT"))
+        v = checks.number(data_path, v, integer=bool(rna and rna.type == "INT"))
+        return float(v) if fraction else v      # whole numbers would make it a property of whole numbers
 
     if not is_array:
         if rna and rna.type in ("ENUM", "STRING"):
@@ -286,7 +336,8 @@ def _key_value(struct, name, data_path, index, value):
             value = [*value, current[3]]
         if len(value) != size:
             raise ValueError(f"'{data_path}' has {size} channels, so value must be a list of {size} numbers, got {value!r}.")
-        return [number(v) for v in value]
+        value = [number(v) for v in value]
+        return value if index < 0 else [v if i == index else old for i, (v, old) in enumerate(zip(value, current))]
     if index < 0:
         raise ValueError(f"'{data_path}' has {size} channels: give a list of {size} numbers, or the index of one channel "
                          f"with a single number (got {value!r}).")
@@ -295,10 +346,79 @@ def _key_value(struct, name, data_path, index, value):
     return whole
 
 
+# Properties of a material that only Solid view and Workbench show, and the input of the shader that renders
+_VIEWPORT_ONLY = {"diffuse_color": "Base Color", "roughness": "Roughness", "metallic": "Metallic", "specular_intensity": "Specular IOR Level"}
+
+
+def _viewport_note(mat, name, data_path):
+    if bpy.context.scene.render.engine == "BLENDER_WORKBENCH" or not (mat.use_nodes and mat.node_tree):
+        return None
+    note = f"'{name}' of a material is only the viewport display (Solid view): it does not render."
+    node = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED" and _VIEWPORT_ONLY[name] in n.inputs), None)
+    if node:
+        note += (f" Key {data_path.rpartition('.')[0]}.node_tree.nodes[\"{bpy.utils.escape_identifier(node.name)}\"]"
+                 f".inputs[\"{_VIEWPORT_ONLY[name]}\"].default_value")
+    return note
+
+
+def _full(c):
+    """Does this constraint replace the whole value now, and at all frames?"""
+    ad = c.id_data.animation_data
+    path = c.path_from_id("influence")
+    keyed = any(fc.data_path == path for fc in [*_own_curves(c.id_data), *(ad.drivers if ad else ())])
+    return not c.mute and c.influence == 1 and not keyed and c.is_valid
+
+
+def _overriding(struct, name):
+    """The constraint that leaves nothing of the location, rotation or scale of this object or bone, or None."""
+    kind = name.partition("_")[0]
+    types = {"location": ("COPY_LOCATION", "COPY_TRANSFORMS"), "scale": ("COPY_SCALE", "COPY_TRANSFORMS"),
+             "rotation": ("COPY_ROTATION", "COPY_TRANSFORMS", "TRACK_TO")}[kind]
+    for c in struct.constraints:
+        if (c.type in types and c.target and _full(c) and getattr(c, "mix_mode", "REPLACE") == "REPLACE" and not getattr(c, "use_offset", False)
+                and (c.type in ("COPY_TRANSFORMS", "TRACK_TO") or c.use_x and c.use_y and c.use_z)):
+            return c
+    return None
+
+
+def _ik_over(pose_bone):
+    """The IK constraint that turns this bone, or None."""
+    for pb in [pose_bone, *pose_bone.children_recursive]:
+        for c in pb.constraints:
+            if c.type == "IK" and c.target and _full(c):
+                chain = [pb, *pb.parent_recursive][0 if c.use_tail else 1:]
+                if pose_bone in (chain[:c.chain_count] if c.chain_count else chain):
+                    return c
+    return None
+
+
+def _no_effect(struct, name):
+    """Why keyframes on the transform of this object or bone do not show."""
+    bone = isinstance(struct, bpy.types.PoseBone)
+    if not (bone or isinstance(struct, bpy.types.Object)) or name not in ("location", "scale", "rotation_euler", "rotation_quaternion", "rotation_axis_angle"):
+        return
+    if bone and struct.id_data.data.pose_position == "REST":
+        yield f"'{struct.id_data.name}' is in Rest Position, so no bone moves. Set data.pose_position to POSE."
+    if bone and name == "location" and struct.bone.use_connect and struct.parent:
+        yield f"'{struct.name}' is connected to its parent, so keys on location do not move it. Turn use_connect off or key the rotation."
+    c = _overriding(struct, name)
+    if c:
+        yield f"The {c.type} constraint '{c.name}' of '{struct.name}' overrides {name}: these keys do not show."
+    ik = _ik_over(struct) if bone and name.startswith("rotation") else None
+    if ik:
+        yield f"The IK constraint '{ik.name}' turns '{struct.name}', so these keys hardly show. Key the IK target instead."
+
+
 def _key_warnings(struct, name, owner, path, index):
+    yield from _no_effect(struct, name)
+    ad = owner.animation_data
+    groups = not hasattr(ad, "action_slot") or _strips(owner)      # since Blender 4.4 a muted group plays without strips
+    if any(fc.data_path == path and index in (-1, fc.array_index) and (fc.mute or groups and getattr(fc.group, "mute", False))
+           for fc in _own_curves(owner)):
+        yield f"The animation channel '{path}' is muted, so its keyframes have no effect."
     mode = getattr(struct, "rotation_mode", None)
     if mode and name in ("rotation_euler", "rotation_quaternion", "rotation_axis_angle"):
-        used = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(mode, "rotation_euler")
+        used = _ROTATIONS.get(mode, "rotation_euler")
         if name != used:
             yield f"'{struct.name}' has rotation mode {mode}: keys on {name} do not turn it. Use {used}."
     if any(d.data_path == path and (index < 0 or d.array_index == index) and not d.mute for d in owner.animation_data.drivers):
@@ -319,6 +439,9 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
     data_path, index = _split_index(data_path, index)
     struct, name, owner, path = _resolve(obj, data_path)
     value = _key_value(struct, name, data_path, index, value)
+    checks.editable(owner)
+    if getattr(owner, "animation_data", None):
+        _editable(owner)
     for fc in _own_curves(owner):
         reason = _unkeyable(fc) if fc.data_path == path and index in (-1, fc.array_index) else None
         if reason:
@@ -333,6 +456,7 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
     def assign(v):
         if custom:
             struct[name[2:-2]] = v
+            owner.update_tag()      # else the animation does not reach a property that was made a moment ago
             return v
         return checks.assign(struct, name, v, data_path, warnings)
 
@@ -348,11 +472,13 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
             owner.animation_data_clear()
         raise
     warnings += _key_warnings(struct, name, owner, path, index)
+    if isinstance(struct, bpy.types.Material) and name in _VIEWPORT_ONLY:
+        warnings.append(_viewport_note(struct, name, data_path))
     if owner != obj:
         shared = [o.name for o in bpy.data.objects if o != obj and (o.data == owner or owner in [s.material for s in o.material_slots])]
         if shared:
             warnings.append(f"'{owner.name}' is also used by {', '.join(shared[:10])}: it is animated there too.")
-    warnings.append(_shared_note(owner))
+    warnings += [_shared_note(owner), _strip_note(owner)]
     return checks.with_warnings({
         "status": "ok",
         "object": object_name,
@@ -382,7 +508,8 @@ def delete_keyframe(object_name, frame, data_path, index=-1):
     if locked:
         return locked
     struct, name, owner, path = _resolve(obj, data_path)
-    shared = _shared_note(owner)       # with its last key the object loses the action
+    _editable(owner)
+    notes = [_shared_note(owner), _strip_note(owner)]       # with its last key the object loses the action
     if not owner.keyframe_delete(data_path=path, frame=frame, index=index if _is_array(struct, name) else -1):
         return {"status": "error", "message": f"Blender did not delete the keyframe at frame {frame} for '{data_path}'."}
 
@@ -392,7 +519,7 @@ def delete_keyframe(object_name, frame, data_path, index=-1):
         "data_path": data_path,
         "frame": frame,
         "index": index,
-    }, [shared])
+    }, notes)
 
 
 def set_keyframe_interpolation(object_name, data_path, mode, frame=None):
@@ -410,7 +537,9 @@ def set_keyframe_interpolation(object_name, data_path, mode, frame=None):
     locked = _locked(keys, data_path, obj)
     if locked:
         return locked
-    warnings.append(_shared_note(_owner(obj, _path)))
+    owner = _owner(obj, _path)
+    _editable(owner)
+    warnings += [_shared_note(owner), _strip_note(owner)]
     for _fc, kp in keys:
         kp.interpolation = mode
     for fc in curves:
@@ -423,6 +552,11 @@ def set_keyframe_interpolation(object_name, data_path, mode, frame=None):
         "mode": mode,
         "keyframes_modified": len(keys),
     }, warnings)
+
+
+def _strips(owner):
+    ad = getattr(owner, "animation_data", None)
+    return [s.name for track in ad.nla_tracks for s in track.strips] if ad else []
 
 
 def get_keyframes(object_name, data_path=None):
@@ -457,7 +591,7 @@ def get_keyframes(object_name, data_path=None):
 
     warnings = []
     ad = obj.animation_data
-    strips = [s.name for track in ad.nla_tracks for s in track.strips] if ad else []
+    strips = [name for _prefix, block in _animated_blocks(obj) for name in _strips(block)]
     if strips:
         warnings.append(f"'{object_name}' also has NLA strips ({', '.join(strips[:10])}); the keys in them are not listed.")
     if ad and ad.action and getattr(ad, "action_slot", True) is None and len(ad.action.slots):
@@ -473,6 +607,7 @@ def clear_animation(object_name):
     if obj is None:
         return {"status": "error", "message": f"Object '{object_name}' not found"}
 
+    checks.editable(obj)
     warnings = []
     if obj.animation_data is None:
         warnings.append(f"Object '{object_name}' had no animation data.")
@@ -482,6 +617,9 @@ def clear_animation(object_name):
     if others:
         warnings.append(f"The data or materials of '{object_name}' are still animated: {', '.join(others[:10])}. "
                         "Use delete_keyframe for those.")
+    strips = [f"{name} ({prefix})" for prefix, block in _animated_blocks(obj)[1:] for name in _strips(block)]
+    if strips:
+        warnings.append(f"NLA strips on the data or materials of '{object_name}' stay: {', '.join(strips[:10])}.")
     return checks.with_warnings({"status": "ok", "object": object_name, "message": "Animation data cleared"}, warnings)
 
 
@@ -501,9 +639,11 @@ def assign_action(object_name, action_name):
     action = bpy.data.actions.get(action_name)
     if action is None:
         return {"status": "error", "message": f"Action '{action_name}' not found"}
+    checks.editable(obj)
     _check_fits(action, obj)
 
     ad = obj.animation_data or obj.animation_data_create()
+    old = ad.action
     ad.action = action
     reply = {
         "status": "ok",
@@ -511,6 +651,9 @@ def assign_action(object_name, action_name):
         "action": action_name,
     }
     warnings = []
+    if old and old != action and not old.library and old.users == 0 and any(not fc.is_empty for fc in _get_fcurves(old)):
+        old.use_fake_user = True
+        warnings.append(f"Nothing uses '{old.name}' any more; it got a fake user so that it is kept in the file.")
     if getattr(action, "slots", None):
         # Blender picks a slot by the object's name. Without a slot the action moves nothing.
         if ad.action_slot is None:
@@ -520,7 +663,7 @@ def assign_action(object_name, action_name):
                 warnings.append(f"The action has several slots ({', '.join(s.name_display for s in suitable)}); "
                                 f"'{suitable[0].name_display}' is used.")
         reply["slot"] = ad.action_slot.name_display
-    warnings.append(_shared_note(obj))
+    warnings += [*_misfits(_own_curves(obj), obj), _shared_note(obj)]
     return checks.with_warnings(reply, warnings)
 
 
@@ -569,6 +712,28 @@ def _new_strip(track, action, start, slot, span):
     return strip
 
 
+def _order_strip(ad, track, strip, curves):
+    """A strip holds its first pose backwards and its last one forwards, over the tracks below.
+
+    An earlier strip must stay visible; the reply names later ones that the last pose hides.
+    """
+    tracks = list(ad.nla_tracks)
+    below = tracks[:tracks.index(track)]
+    if any(s != strip and s.frame_start < strip.frame_start for tr in [*below, track] for s in tr.strips):
+        strip.extrapolation = "HOLD_FORWARD"
+    own = {(fc.data_path, fc.array_index) for fc in curves}
+    hidden = []
+    for s in (s for tr in below for s in tr.strips if s.action and s.frame_end > strip.frame_end):
+        slot = getattr(s, "action_slot", None)
+        theirs = _slot_curves(s.action, slot) if slot else _get_fcurves(s.action)
+        if own & {(fc.data_path, fc.array_index) for fc in theirs}:
+            hidden.append(repr(s.name))
+    if hidden and strip.blend_type == "REPLACE":
+        return (f"The strip holds its last pose after frame {strip.frame_end:g} and hides {', '.join(hidden[:10])} in a track below. "
+                "Push the clips in the order of time, or set the extrapolation of this strip to NOTHING.")
+    return None
+
+
 def push_action_to_nla(object_name, action_name=None, start_frame=None, track_name=None):
     """Push an action to the NLA editor as a strip.
 
@@ -588,6 +753,7 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
         action = ad.action if ad else None
         if action is None:
             return {"status": "error", "message": "Object has no active action to push"}
+    checks.editable(obj)
     _check_fits(action, obj)
     if track_name is not None:
         checks.text("track_name", track_name)
@@ -626,6 +792,7 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
     if getattr(action, "slots", None) and strip.action_slot is None:
         strip.action_slot = strip.action_suitable_slots[0]
 
+    warnings += [_order_strip(ad, track, strip, curves), *_misfits(curves, obj)]
     if not curves:
         warnings.append(f"Action '{action.name}' has no keyframes.")
     if track.mute or not ad.use_nla:
@@ -670,13 +837,15 @@ def set_keyframe_handle_type(object_name, data_path, frame, handle_type, index=-
     locked = _locked(keys, data_path, obj)
     if locked:
         return locked
-    warnings.append(_shared_note(_owner(obj, _path)))
+    owner = _owner(obj, _path)
+    _editable(owner)
+    warnings += [_shared_note(owner), _strip_note(owner)]
     for _fc, kp in keys:
         kp.handle_left_type = handle_type
         kp.handle_right_type = handle_type
+    other = sorted({kp.interpolation for _fc, kp in keys} - {"BEZIER"})     # update() makes new keys: these are gone then
     for fc in curves:
         fc.update()     # puts the handles where the new type wants them
-    other = sorted({kp.interpolation for _fc, kp in keys} - {"BEZIER"})
     if other:
         warnings.append(f"The interpolation is {', '.join(other)}; handles only shape BEZIER keys.")
 

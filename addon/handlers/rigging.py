@@ -9,6 +9,7 @@ import bpy
 import mathutils
 
 from . import checks
+from .animation import _bone_of, _own_curves
 
 
 # ------------------------------------------------------------
@@ -154,6 +155,47 @@ def _moved(before, edit_bones, skip):
             and ((head - before[name][0]).length > 1e-6 or (tail - before[name][1]).length > 1e-6)]
 
 
+def _drivers():
+    """Every driver in this file with its data-block: (data-block, F-curve)."""
+    for prop in bpy.data.bl_rna.properties:
+        if prop.type == 'COLLECTION':
+            for block in getattr(bpy.data, prop.identifier):
+                for owner in (block, getattr(block, "node_tree", None)):
+                    ad = getattr(owner, "animation_data", None)
+                    for fc in ad.drivers if ad else ():
+                        yield owner, fc
+
+
+def _targets(fc):
+    """(kind of the variable, target) of a driver."""
+    return [(v.type, target) for v in fc.driver.variables for target in v.targets]
+
+
+def _users_of_bone(armature_obj, bone_name):
+    """What else a deleted bone was used for."""
+    held = [o.name for o in bpy.data.objects if o.parent == armature_obj and o.parent_type == 'BONE' and o.parent_bone == bone_name]
+    if held:
+        yield (f"{', '.join(repr(n) for n in held)} was parented to the bone and jumped, because parent_bone is still '{bone_name}'. "
+               "Set another parent and the position.")
+    if any((_bone_of(fc.data_path) or ("",))[0] == bone_name for fc in _own_curves(armature_obj)):
+        yield f"Action '{armature_obj.animation_data.action.name}' still has keyframes for '{bone_name}', which move nothing now."
+    readers = {owner.name for owner, fc in _drivers() for kind, target in _targets(fc) if target.id == armature_obj
+               and (target.bone_target if kind != 'SINGLE_PROP' else (_bone_of(target.data_path) or ("",))[0]) == bone_name}
+    if readers:
+        yield f"Drivers of {', '.join(repr(n) for n in sorted(readers))} still read '{bone_name}'."
+
+
+def _off(modifier):
+    """Why an Armature modifier moves nothing, or None."""
+    if not modifier.show_viewport:
+        return "is switched off in the viewport (show_viewport)"
+    if not modifier.show_render:
+        return "is switched off in renders (show_render)"
+    if not (modifier.use_vertex_groups or modifier.use_bone_envelopes):
+        return "uses neither vertex groups nor envelopes (use_vertex_groups)"
+    return None
+
+
 def create_armature(name="Armature", location=(0, 0, 0)):
     """Create an armature data block and object, link to the active scene."""
     checks.text("name", name)
@@ -180,6 +222,7 @@ def add_bone(armature_name, bone_name, head=(0, 0, 0), tail=(0, 0, 1), parent_bo
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
+    checks.editable(armature_obj.data)
     checks.text("bone_name", bone_name)
     head = checks.vector("head", head)
     tail = checks.vector("tail", tail)
@@ -223,6 +266,7 @@ def set_bone_property(armature_name, bone_name, property, value):
     if property not in valid_properties:
         return {"status": "error", "message": f"Invalid property '{property}'. Valid: {sorted(valid_properties)}"}
 
+    checks.editable(armature_obj.data)
     bones = _bones(armature_obj)
     data_bone = bones.get(bone_name)
     if data_bone is None:
@@ -302,6 +346,7 @@ def delete_bone(armature_name, bone_name):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
+    checks.editable(armature_obj.data)
     bone = _bones(armature_obj).get(bone_name)
     if bone is None:
         return {"status": "error", "message": f"Bone '{bone_name}' not found"}
@@ -324,6 +369,7 @@ def delete_bone(armature_name, bone_name):
                 if any(getattr(c, t, None) == armature_obj and getattr(c, s, "") == bone_name
                        for t, s in (("target", "subtarget"), ("pole_target", "pole_subtarget"))):
                     warnings.append(f"Constraint '{c.name}' of '{label}' still points to '{bone_name}'.")
+    warnings += _users_of_bone(armature_obj, bone_name)
 
     with _edit_bones(armature_obj) as edit_bones:
         edit_bones.remove(edit_bones[bone_name])
@@ -376,6 +422,7 @@ def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
     if armature_obj is None or armature_obj.type != 'ARMATURE':
         return {"status": "error", "message": f"Armature '{armature_name}' not found"}
 
+    checks.editable(mesh_obj, mesh_obj.data)
     method = checks.choice("method", method, ("AUTOMATIC", "EMPTY", "ENVELOPE"))
     parent_type = {"AUTOMATIC": 'ARMATURE_AUTO', "EMPTY": 'ARMATURE_NAME', "ENVELOPE": 'ARMATURE_ENVELOPE'}[method]
     warnings = []
@@ -417,6 +464,16 @@ def parent_mesh_to_armature(mesh_name, armature_name, method="AUTOMATIC"):
     others = [m.object.name for m in mesh_obj.modifiers if m.type == 'ARMATURE' and m.object and m.object != armature_obj]
     if others:
         warnings.append(f"'{mesh_name}' also has an Armature modifier for {', '.join(repr(o) for o in others)}: both move it.")
+    for m in mesh_obj.modifiers:
+        why = _off(m) if m.type == 'ARMATURE' and m.object == armature_obj else None
+        if why:
+            warnings.append(f"The Armature modifier '{m.name}' was there already and {why}, so the mesh does not follow the bones there.")
+    posed = armature_obj.data.pose_position == 'POSE' and any(
+        abs(a - b) > 1e-4 for pb in armature_obj.pose.bones for ra, rb in zip(pb.matrix, pb.bone.matrix_local) for a, b in zip(ra, rb))
+    if posed and method != "EMPTY":
+        warnings.append(f"'{armature_name}' is posed. The mesh was bound to its rest position, so the pose moves it at once. If it was "
+                        "modelled for the pose, bind it with data.pose_position = 'REST'.")
+    warnings.append(checks.shared_note(mesh_obj))
 
     return checks.with_warnings({
         "status": "success",
@@ -623,6 +680,39 @@ def _idle_notes(c, props):
     return notes
 
 
+def _pole_note(armature_obj, pose_bone, c):
+    """The pole_angle with which the chain bends towards its pole target, when it bends elsewhere now."""
+    pole = getattr(c, "pole_target", None)
+    if (c.type != 'IK' or not pole or not c.target or c.mute or not c.influence or armature_obj.data.pose_position != 'POSE'
+            or armature_obj.name not in bpy.context.view_layer.objects):
+        return None
+    bpy.context.view_layer.update()
+    chain = [pose_bone, *pose_bone.parent_recursive][0 if c.use_tail else 1:]
+    chain = chain[:c.chain_count] if c.chain_count else chain
+    if len(chain) < 2 or not c.is_valid:
+        return None
+    root, end = chain[-1].head, chain[0].tail
+    place = pole.matrix_world.translation
+    if pole.type == 'ARMATURE' and c.pole_subtarget in pole.pose.bones:
+        place = pole.matrix_world @ pole.pose.bones[c.pole_subtarget].head
+    axis = end - root
+    if axis.length < 1e-6:
+        return None
+    axis.normalize()
+
+    def across(point):
+        return (point - root) - (point - root).dot(axis) * axis
+    joint = max((across(pb.head) for pb in chain[:-1]), key=lambda v: v.length)
+    wanted = across(armature_obj.matrix_world.inverted() @ place)
+    if min(joint.length, wanted.length) < 1e-3 * (end - root).length:
+        return None     # straight, or the pole is on the line: no direction
+    off = math.atan2(joint.cross(wanted).dot(axis), joint.dot(wanted))
+    if abs(off) < math.radians(5):
+        return None
+    return (f"The chain bends {math.degrees(abs(off)):.0f} degrees away from the pole target '{pole.name}'. Set pole_angle to "
+            f"{math.remainder(c.pole_angle + off, 2 * math.pi):.4f} radians to make it point there.")
+
+
 def _rna_value(v):
     if isinstance(v, bpy.types.ID):
         return v.name
@@ -705,6 +795,7 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
     armature_obj, pose_bone, err = _get_pose_bone(armature_name, bone_name)
     if err:
         return err
+    checks.editable(armature_obj)
 
     ctype = str(constraint_type).upper()
     existing = None
@@ -768,7 +859,7 @@ def add_bone_constraint(armature_name, bone_name, constraint_type, name=None, pr
             target.name = name or re.sub(r"\.\d{3}$", "", target.name)
     elif created and name and "name" not in props:
         warnings.append(checks.differs("name", name, target.name))
-    warnings += _idle_notes(target, props)
+    warnings += [*_idle_notes(target, props), _pole_note(armature_obj, pose_bone, target)]
 
     same_type = [c.name for c in pose_bone.constraints if c.type == ctype]
     result = {
@@ -797,6 +888,7 @@ def set_bone_constraint_properties(armature_name, bone_name, constraint_name, pr
     armature_obj, pose_bone, err = _get_pose_bone(armature_name, bone_name)
     if err:
         return err
+    checks.editable(armature_obj)
     c = pose_bone.constraints.get(constraint_name)
     if c is None:
         return {"status": "error", "message": f"Constraint '{constraint_name}' not found on '{bone_name}'. "
@@ -805,7 +897,7 @@ def set_bone_constraint_properties(armature_name, bone_name, constraint_name, pr
     errors = _apply_constraint_props(c, props, bool(degrees), warnings)
     if errors:
         return {"status": "error", "message": "; ".join(errors), "settable_properties": _settable(c)}
-    warnings += _idle_notes(c, props)
+    warnings += [*_idle_notes(c, props), _pole_note(armature_obj, pose_bone, c)]
     return checks.with_warnings({"status": "success", "armature": armature_name, "bone_name": bone_name,
                                  "constraint": _constraint_info(c)}, warnings)
 
@@ -817,6 +909,7 @@ def remove_bone_constraint(armature_name, bone_name, constraint_name=None, const
     armature_obj, pose_bone, err = _get_pose_bone(armature_name, bone_name)
     if err:
         return err
+    checks.editable(armature_obj)
     doomed = [c for c in pose_bone.constraints if constraint_name in (None, "", c.name)
               and (not constraint_type or c.type == str(constraint_type).upper())]
     if not doomed:
@@ -855,6 +948,7 @@ def create_vertex_group(object_name, group_name, vertex_indices=None, weight=1.0
     if obj is None or obj.type != 'MESH':
         return {"status": "error", "message": f"Mesh object '{object_name}' not found"}
 
+    checks.editable(obj.data)
     checks.text("group_name", group_name)
     checks.number("weight", weight, low=0)
     if obj.data.is_editmode:
@@ -873,7 +967,8 @@ def create_vertex_group(object_name, group_name, vertex_indices=None, weight=1.0
         "group_name": vgroup.name,
         "vertex_count": len(vertices),
         "weight": actual,
-    }, [checks.differs("group_name", group_name, vgroup.name), checks.differs("weight", weight, actual)])
+    }, [checks.differs("group_name", group_name, vgroup.name), checks.differs("weight", weight, actual),
+        checks.shared_note(obj)])
 
 
 HANDLERS = {
