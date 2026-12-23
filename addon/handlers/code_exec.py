@@ -1,5 +1,6 @@
 """Blender addon handler for Python code execution."""
 
+import ast
 import io
 import json
 import sys
@@ -9,6 +10,26 @@ import os
 
 import bpy
 import mathutils
+
+
+class _MainName(ast.NodeTransformer):
+    def visit_Name(self, node):
+        if node.id == "__name__" and isinstance(node.ctx, ast.Load):
+            return ast.copy_location(ast.Constant("__main__"), node)
+        return node
+
+
+def _as_main(code):
+    """The code, with __name__ as "__main__", so that what is under if __name__ == "__main__" runs.
+
+    Only in the code itself: a file that it loads with exec(open(...).read()) shares the namespace, and its main part must not run.
+    """
+    if "__name__" not in code:
+        return code
+    tree = ast.parse(code)
+    if not any(isinstance(n, ast.Name) and n.id == "__name__" and not isinstance(n.ctx, ast.Load) for n in ast.walk(tree)):
+        tree = _MainName().visit(tree)
+    return compile(tree, "<string>", "exec")
 
 
 def execute_python(code: str) -> dict:
@@ -24,7 +45,6 @@ def execute_python(code: str) -> dict:
     stderr_capture = io.StringIO()
 
     namespace = {
-        "__name__": "__main__",     # scripts often start with if __name__ == "__main__"
         "bpy": bpy,
         "mathutils": mathutils,
         "math": math,
@@ -40,7 +60,7 @@ def execute_python(code: str) -> dict:
         sys.stderr = stderr_capture
 
         try:
-            exec(code, namespace)
+            exec(_as_main(code), namespace)
         finally:
             sys.stdout = old_stdout
             sys.stderr = old_stderr
