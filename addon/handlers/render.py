@@ -149,11 +149,22 @@ def _glass_node(node, groups=()):
 
 
 def input_value(socket, groups=()):
-    """The value of a socket, also when it is an input of the node group. None: something else makes it."""
-    while socket.is_linked and groups and socket.links and socket.links[0].from_node.type == 'GROUP_INPUT':
-        wanted = socket.links[0].from_socket.identifier
-        socket, groups = next(s for s in groups[-1].inputs if s.identifier == wanted), groups[:-1]
-    return None if socket.is_linked else socket.default_value
+    """The value of a socket, also when it is an input of the node group or a Value node. None: something else makes it."""
+    for _ in range(100):        # reroutes can go in a circle
+        if not socket.is_linked:
+            return socket.default_value
+        link = socket.links[0] if socket.links else None
+        if not link or link.is_muted:
+            return None
+        if link.from_node.type == 'VALUE':
+            return link.from_socket.default_value
+        if link.from_node.type == 'REROUTE':
+            socket = link.from_node.inputs[0]
+        elif link.from_node.type == 'GROUP_INPUT' and groups:
+            socket, groups = next(s for s in groups[-1].inputs if s.identifier == link.from_socket.identifier), groups[:-1]
+        else:
+            return None
+    return None
 
 
 def show_behind(mat):

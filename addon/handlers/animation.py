@@ -186,8 +186,12 @@ def _own_strip(owner):
     ad = getattr(owner, "animation_data", None)
     if not ad or not ad.action or ad.use_tweak_mode:
         return None
-    slot = getattr(ad, "action_slot", None)
-    return next((s for track in ad.nla_tracks for s in track.strips if s.action == ad.action and getattr(s, "action_slot", None) == slot), None)
+    return next((s for track in ad.nla_tracks for s in track.strips if _plays_active(s, ad)), None)
+
+
+def _plays_active(strip, ad):
+    """True if the strip plays the same keys as the active action: its action, and the same slot of it."""
+    return strip.action == ad.action and getattr(strip, "action_slot", None) == getattr(ad, "action_slot", None)
 
 
 def _fills_strip(owner):
@@ -537,7 +541,7 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
     if new:
         ad = owner.animation_data
         over = _over_nla(ad)
-        both = [(s, over & {_channel(fc) for fc in own}) for s, own in _nla_curves(ad) if s.action != ad.action]
+        both = [(s, over & {_channel(fc) for fc in own}) for s, own in _nla_curves(ad) if not _plays_active(s, ad)]
         hidden = [s.name for s, channels in both if channels and channels <= new]       # else it was hidden before this key
         if hidden:
             warnings.append((f"The action '{ad.action.name}' plays" if had_action else f"This made a new action '{ad.action.name}', which plays")

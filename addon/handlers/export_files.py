@@ -207,8 +207,8 @@ def _free_name(path, folder, taken, own=()):
     stem, ext = os.path.splitext(os.path.basename(path))
     number, name = 1, stem + ext
     while True:
-        there = [p for p in (taken.get(name.casefold()), None if name in own else os.path.join(folder, name)) if p and os.path.exists(p)]
-        if all(_same_file(p, path) for p in there):
+        there = [p for p in (taken.get(name.casefold()), None if name in own else os.path.join(folder, name)) if p and os.path.lexists(p)]
+        if all(os.path.exists(p) and _same_file(p, path) for p in there):       # not a link to nothing: a copy would make its target
             taken[name.casefold()] = path
             return name
         number += 1
@@ -296,8 +296,8 @@ def pictures(format, objects, path, warnings):
 _MTL_OPTION = re.compile(r"-(?:[ost](?:\s+[-+.\deE]+){1,3}|mm\s+\S+\s+\S+|[a-z]+\s+\S+)\s+", re.IGNORECASE)
 
 
-def _mtl_pictures(path):
-    """Names of the pictures next to a .mtl file that it uses. Not of those in other folders."""
+def _mtl_pictures(path, there):
+    """Names of the pictures next to a .mtl file that it uses. Not of those in other folders. there: {name in small letters: names}"""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             lines = [line.split(None, 1) for line in f]
@@ -310,20 +310,27 @@ def _mtl_pictures(path):
             file = file[option.end():]
         file = os.path.join(folder, file)
         place, name = os.path.split(file)
-        if os.path.isfile(file) and os.path.samefile(place, folder):       # a disk may tell a.png from A.png, or not
-            names.update(n for n in os.listdir(folder) if n.casefold() == name.casefold() and os.path.samefile(os.path.join(folder, n), file))
+        if name.casefold() in there and os.path.isfile(file) and os.path.samefile(place, folder):
+            # a disk may tell a.png from A.png, or not
+            names.update(n for n in there[name.casefold()] if os.path.exists(p := os.path.join(folder, n)) and os.path.samefile(p, file))
     return names
 
 
 def _own_pictures(path):
     """Pictures that only the .obj file at path uses, from the last time it was written."""
-    mtl = os.path.splitext(path)[0] + ".mtl"
-    own = _mtl_pictures(mtl)
-    for name in os.listdir(os.path.dirname(path)) if own else ():
-        if name.lower().endswith(".mtl") and name.casefold() != os.path.basename(mtl).casefold():
-            own -= _mtl_pictures(os.path.join(os.path.dirname(path), name))
+    mtl, folder, there = os.path.splitext(path)[0] + ".mtl", os.path.dirname(path), {}
+    if not os.path.isfile(mtl):
+        return set()
+    for name in os.listdir(folder):
+        there.setdefault(name.casefold(), []).append(name)
+    # What is written to a link, or to a file with a second name, changes a file somewhere else
+    own = {n for n in _mtl_pictures(mtl, there) if not os.path.islink(p := os.path.join(folder, n)) and os.stat(p).st_nlink == 1}
+    for name in [n for names in there.values() for n in names if n.lower().endswith(".mtl")]:
+        other = os.path.join(folder, name)
+        if own and os.path.exists(other) and not os.path.samefile(other, mtl):
+            own -= _mtl_pictures(other, there)
     shown = {os.path.normcase(os.path.realpath(_on_disk(i))) for i in bpy.data.images if i.filepath and not i.packed_file}
-    return {n for n in own if os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(path), n))) not in shown}
+    return {n for n in own if os.path.normcase(os.path.realpath(os.path.join(folder, n))) not in shown}
 
 
 def _remove(paths):
@@ -954,10 +961,19 @@ class Motion:
         parent = obj.parent
         if not parent:
             return False
-        if obj.parent_type in {'BONE', 'ARMATURE'}:
+        bone = parent.pose.bones.get(obj.parent_bone) if obj.parent_type == 'BONE' and parent.pose else None
+        if bone and not any(b.constraints for b in parent.pose.bones):         # with them, any bone can move this one
+            chain = tuple(f'pose.bones["{bpy.utils.escape_identifier(b.name)}"]' for b in (bone, *bone.parent_recursive))
+            if any(c.data_path.startswith(chain) for c in _changing(parent)) or self._driven(parent, re.compile("(" + "|".join(map(re.escape, chain)) + ").*")):
+                return True
+        elif obj.parent_type in {'BONE', 'ARMATURE'}:
             return self.moves(parent)
-        path = parent.type == 'CURVE' and parent.data.use_path and any(c.data_path == "eval_time" for c in _changing(parent.data))
+        path = parent.type == 'CURVE' and parent.data.use_path and self.runs(parent.data)
         return bool(path or any(_OWN_PLACE.fullmatch(c.data_path) for c in _changing(parent)) or self.why(parent, bones=False) or self.carries(parent))
+
+    def runs(self, curve):
+        """True if what follows the path of this curve moves along it."""
+        return any(c.data_path == "eval_time" for c in _changing(curve)) or self._driven(curve, re.compile("eval_time"))
 
     def why(self, obj, bones=True):
         """What moves the object itself besides keyframes, or None."""
@@ -968,7 +984,7 @@ class Motion:
                 if con.mute or not con.influence:
                     continue
                 targets = [getattr(con, n, None) for n in ("target", "pole_target")] + [t.target for t in getattr(con, "targets", ())]
-                follows = con.type == 'FOLLOW_PATH' and con.target and _changing(con.target.data)
+                follows = con.type == 'FOLLOW_PATH' and con.target and con.target.data and (_changing(con.target.data) or self.runs(con.target.data))
                 if con.type == 'TRANSFORM_CACHE' or follows or any(self.moves(t) for t in targets if t and t != obj):
                     return f"constraint '{con.name}'"
         if self._rigid and obj.rigid_body and obj.rigid_body.type == 'ACTIVE' and obj.rigid_body.enabled and not obj.rigid_body.kinematic:
