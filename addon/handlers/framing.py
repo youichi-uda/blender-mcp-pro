@@ -134,6 +134,7 @@ def view_note(camera, subject, corners):
                 break
             if maker.visible_camera and not maker.is_shadow_catcher and not _see_through(obj, face):
                 found.append(maker.name)
+                break       # each further surface costs as much as the first: leaves of a tree
         blocked += bool(found)
         names.update(dict.fromkeys(found))
     if blocked < 0.9 * len(points):
