@@ -355,9 +355,10 @@ def _left_out(format, objects, by_name, old=False, modifiers=None):
     by_render = {"USD", "ABC", "STL", "PLY"} - by_view
     rendered = _rendered_objects(layer.layer_collection) if format in by_render and not old else None
     shown = _Shown()
+    in_view = set(layer.objects)        # not by name: a linked object can have the name of a local one
     found = {}
     for obj in objects:
-        in_layer = obj.name in layer.objects and layer.objects[obj.name] == obj
+        in_layer = obj in in_view
         if obj.type in _NOT_WRITTEN.get(format, ()) and obj.instance_type == 'NONE':
             found[obj.name] = "glTF export writes only an empty node for metaballs (convert it to a mesh first)" if gltf and obj.type == "META" else \
                 "this export does not write lights, cameras and probes" if gltf else (
@@ -548,7 +549,7 @@ def _export(filepath, format, apply_modifiers, object_names=None, together=()):
                 if 'FINISHED' not in result:
                     raise RuntimeError("Blender cancelled the export.")
                 if usd and os.path.exists(target):
-                    export_files.tell_copies(target, usd["copies"], unicode, reply["warnings"])
+                    export_files.tell_copies(target, usd["copies"], reply["warnings"])
                 if by_file:
                     if _is_empty(format, target):
                         raise ValueError(nothing or " ".join([

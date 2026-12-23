@@ -443,29 +443,29 @@ def _tell_written(texts, warnings):
         warnings.append(f"Geometry Nodes instances were written as part of their object: {', '.join(list(texts)[:10])}.")
 
 
-def tell_copies(path, copies, unicode, warnings):
+def tell_copies(path, copies, warnings):
     """After a USD export: tell which instances are in the file. copies: {object: (text, faces of its data, faces with the instances)}
 
     USD export drops the modifiers of some meshes (shape keys, armatures). Then the file has the faces of the data only.
     """
-    lost, look = [], {_file_name(o.name, unicode): o for o, (_text, own, made) in copies.items() if made != own}
+    look, found = {o.name: o for o, (_text, own, made) in copies.items() if made != own}, {}
     try:
-        from pxr import Tf, Usd, UsdGeom
+        from pxr import Usd, UsdGeom
         # A large text file takes longer to read than to write
         stage = look and not (path.lower().endswith(".usda") and os.path.getsize(path) > 2_000_000) and Usd.Stage.Open(path)
-    except ImportError:     # a Blender without it
-        stage = None
-    except Tf.ErrorException:
-        stage = None
-    for prim in stage.TraverseAll() if stage else ():
-        obj = prim.IsA(UsdGeom.Mesh) and look.get(prim.GetParent().GetName())
-        if obj:
-            counts = UsdGeom.Mesh(prim).GetFaceVertexCountsAttr()
-            if len(counts.Get(bpy.context.scene.frame_current) or ()) == copies[obj][1]:
-                lost.append(obj)
+        for prim in stage.TraverseAll() if stage else ():
+            # Blender numbers the prims of similar names itself, so only this has the name of the object
+            obj = prim.IsA(UsdGeom.Mesh) and look.get(prim.GetParent().GetAttribute("userProperties:blender:object_name").Get())
+            if obj:
+                counts = UsdGeom.Mesh(prim).GetFaceVertexCountsAttr().Get(bpy.context.scene.frame_current)
+                found.setdefault(obj, []).append(len(counts or ()))
+    except Exception:       # the file is written: a check that fails must not make that an error (or a Blender without pxr)
+        found = {}
+    # A linked object can have the same name
+    lost = [o for o, faces in found.items() if all(n == copies[o][1] for n in faces)]
     _tell_written([text for o, (text, *_faces) in copies.items() if o not in lost], warnings)
     if lost:
-        warnings.append(f"The Geometry Nodes instances of {_names(o.name for o in dict.fromkeys(lost))} are NOT in the file: USD export left them out. "
+        warnings.append(f"The Geometry Nodes instances of {_names(o.name for o in lost)} are NOT in the file: USD export left them out. "
                         "Use GLB or FBX, or apply the modifiers first.")
 
 
