@@ -1,3 +1,4 @@
+import math
 import re
 
 import bpy
@@ -180,14 +181,29 @@ def _shared_note(owner):
     return None
 
 
+def _own_strip(owner):
+    """The first NLA strip that plays the active action, or None."""
+    ad = getattr(owner, "animation_data", None)
+    if not ad or not ad.action or ad.use_tweak_mode:
+        return None
+    return next((s for track in ad.nla_tracks for s in track.strips if s.action == ad.action), None)
+
+
+def _fills_strip(owner):
+    """True while the strip of the active action plays all of its keys."""
+    strip = _own_strip(owner)
+    if not strip:
+        return False
+    first, last = strip.action.frame_range
+    return strip.action_frame_start - 0.01 <= first and last <= strip.action_frame_end + 0.01
+
+
 def _strip_note(owner):
     """The active action is a strip too: new keyframes change what was put into the NLA."""
-    ad = owner.animation_data
-    if ad and ad.action and not ad.use_tweak_mode:
-        strip = next((s for track in ad.nla_tracks for s in track.strips if s.action == ad.action), None)
-        if strip:
-            return (f"'{ad.action.name}' is also the action of the NLA strip '{strip.name}', so the strip changed too. For another "
-                    "clip, use create_action and assign_action first.")
+    strip = _own_strip(owner)
+    if strip:
+        return (f"'{strip.action.name}' is also the action of the NLA strip '{strip.name}', so the strip changed too. For another "
+                "clip, use create_action and assign_action first.")
     return None
 
 
@@ -472,6 +488,8 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
     old = checks.plain(struct[name[2:-2]] if custom else getattr(struct, name))
     had_animation = getattr(owner, "animation_data", None) is not None
     had_action = had_animation and owner.animation_data.action
+    before = {_channel(fc) for fc in _own_curves(owner)}
+    fills = _fills_strip(owner)
     warnings = []
 
     def assign(v):
@@ -502,14 +520,20 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
         shared = [o.name for o in bpy.data.objects if o != obj and (o.data == owner or owner in [s.material for s in o.material_slots])]
         if shared:
             warnings.append(f"'{owner.name}' is also used by {', '.join(shared[:10])}: it is animated there too.")
-    warnings += [_shared_note(owner), _strip_note(owner)]
-    if not had_action:
+    # said once: not again at every key of the same channel
+    new = {_channel(fc) for fc in _own_curves(owner)} - before
+    if new:
         ad = owner.animation_data
         over = _over_nla(ad)
-        hidden = [s.name for s, own in _nla_curves(ad) if over & {_channel(fc) for fc in own}]
+        both = [(s, over & {_channel(fc) for fc in own}) for s, own in _nla_curves(ad) if s.action != ad.action]
+        hidden = [s.name for s, channels in both if channels and channels <= new]       # else it was hidden before this key
+        warnings.append(_shared_note(owner))
         if hidden:
-            warnings.append(f"This made a new action '{ad.action.name}', which plays over the NLA tracks and hides {', '.join(map(repr, hidden[:10]))}. "
+            warnings.append((f"The action '{ad.action.name}' plays" if had_action else f"This made a new action '{ad.action.name}', which plays")
+                            + f" over the NLA tracks and hides {', '.join(map(repr, hidden[:10]))}. "
                             "When all its keyframes are in, call push_action_to_nla and clear the active action (animation_data.action = None).")
+    if new or fills and not _fills_strip(owner):
+        warnings.append(_strip_note(owner))
     return checks.with_warnings({
         "status": "ok",
         "object": object_name,
@@ -771,11 +795,43 @@ def _over_nla(ad):
     return {_channel(fc) for fc in _own_curves(ad.id_data) if not fc.mute and not getattr(fc.group, "mute", False) and not fc.is_empty}
 
 
+def _spans_above(ad, track):
+    """{channel: [(first frame, last frame, strip)]} where the tracks above decide alone what the channel shows."""
+    spans, tracks = {}, list(ad.nla_tracks)
+    if any(tr.is_solo for tr in tracks):
+        return spans
+    for tr in tracks[tracks.index(track) + 1:]:
+        strips = list(tr.strips) if not tr.mute else []
+        for i, s in enumerate(strips):      # a track plays one strip at a time
+            if s.mute or s.blend_type != "REPLACE" or s.use_animated_influence or s.use_auto_blend or s.blend_in or s.blend_out:
+                continue
+            first = -math.inf if s.extrapolation == "HOLD" and i == 0 else s.frame_start
+            last = s.frame_end if s.extrapolation == "NOTHING" else strips[i + 1].frame_start if i + 1 < len(strips) else math.inf
+            for fc in _strip_curves(s):
+                if not fc.mute and not fc.is_empty and not getattr(fc.group, "mute", False):
+                    spans.setdefault(_channel(fc), []).append((first, last, s))
+    return spans
+
+
+def _covering(spans, first, last):
+    """The strips that together hide all frames from first to last; [] when a frame stays free."""
+    used = []
+    for start, end, strip in sorted(spans, key=lambda span: span[:2]):
+        if start > first + 0.01:
+            break
+        if end > first or end >= last:
+            used.append(strip)
+            first = max(first, end)
+        if first >= last:
+            return used
+    return []
+
+
 def _order_strip(ad, track, strip, curves):
     """A strip holds its first pose backwards and its last one forwards, over the tracks below.
 
     An earlier strip that moves the same must stay visible; the reply names later ones that the last pose hides,
-    and what falls back to its default value where no strip plays it.
+    what falls back to its default value where no strip plays it, and strips above that hide this one.
     """
     def channels(strips):
         return {_channel(fc) for s in strips for fc in _strip_curves(s)}
@@ -785,20 +841,27 @@ def _order_strip(ad, track, strip, curves):
     beside = [s for s in track.strips if s != strip and not s.mute]
     own = {_channel(fc): fc for fc in curves}
     start = strip.frame_start
+    above = _spans_above(ad, track)
+    begin, end = min([start, *(s.frame_start for s in below + beside)]), max(s.frame_end for s in track.strips)
+
+    def seen(ch, first, last):
+        return not _covering(above.get(ch, ()), first, last)
+
     before = channels(s for s in below + beside if s.frame_start < start)
     lost = []
     if before & own.keys():
         strip.extrapolation = "HOLD_FORWARD"
-        lost = [fc for ch, fc in own.items() if ch not in before and not _starts_at_default(ad.id_data, fc)]
+        lost = [fc for ch, fc in own.items() if ch not in before and not _starts_at_default(ad.id_data, fc) and seen(ch, begin, start)]
         if lost:
             yield (f"Before frame {start:g}, {_paths(lost)} has its default value: this strip leaves those frames to the clips before it, "
                    "which do not move that. Key it in an earlier clip too, or push it as an action of its own.")
     others = {_channel(fc): fc for s in beside for fc in _strip_curves(s)}
     if any(s.frame_start < start for s in beside):
-        lost = [fc for ch, fc in own.items() if ch not in before and fc not in lost and not _starts_at_default(ad.id_data, fc)]
+        lost = [fc for ch, fc in own.items() if ch not in before and fc not in lost and not _starts_at_default(ad.id_data, fc)
+                and seen(ch, begin, end)]
     else:
         lost = []
-    lost += [fc for ch, fc in others.items() if ch not in own and ch not in channels(below)]
+    lost += [fc for ch, fc in others.items() if ch not in own and ch not in channels(below) and seen(ch, start, end)]
     if lost:
         yield (f"A track plays one strip at a time: {_paths(lost)} has its default value while the other strips of '{track.name}' play. "
                "Push clips that move different things with another track_name.")
@@ -806,6 +869,13 @@ def _order_strip(ad, track, strip, curves):
     if hidden and strip.blend_type == "REPLACE":
         yield (f"The strip holds its last pose after frame {strip.frame_end:g} and hides {', '.join(hidden[:10])} in a track below. "
                "Push the clips in the order of time, or set the extrapolation of this strip to NOTHING.")
+    covers = {ch: _covering(above.get(ch, ()), start, strip.frame_end) for ch in own}
+    over = [fc for ch, fc in own.items() if covers[ch]]
+    if over and not strip.mute and not track.mute:
+        names = dict.fromkeys(repr(s.name) for used in covers.values() for s in used)
+        yield (f"{', '.join(list(names)[:10])} in a track above plays or holds its pose over this strip, so it is not seen"
+               + ("" if len(over) == len(own) else f" on {_paths(over)}")
+               + ". Undo and push it with a new track_name, which goes on top, or set the extrapolation of the strip above to NOTHING.")
 
 
 def push_action_to_nla(object_name, action_name=None, start_frame=None, track_name=None):

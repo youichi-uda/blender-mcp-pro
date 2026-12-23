@@ -12,8 +12,9 @@ import tempfile
 import time
 
 import bpy
+import numpy as np
 
-from . import checks
+from . import checks, io_handlers
 
 
 # Max dimension (px) for base64-encoded images returned to the LLM.
@@ -407,6 +408,58 @@ def set_render_engine(engine):
     return {"engine": scene.render.engine}
 
 
+def _cut_off(scene, camera, old_x, old_y):
+    """Names of objects with faces that a picture of the old size showed whole, and one of the size of now does not."""
+    render = scene.render
+    if abs(old_x / old_y - render.resolution_x / render.resolution_y) <= 0.01 or not camera or camera.type != 'CAMERA' or camera.data.type == 'PANO':
+        return []
+    graph = bpy.context.evaluated_depsgraph_get()
+    lens, flat = camera.evaluated_get(graph).data, camera.data.type == 'ORTHO'
+    to_camera = np.array(camera.evaluated_get(graph).matrix_world.normalized().inverted())
+
+    def sides():
+        frame = np.array(lens.view_frame(scene=scene))
+        frame = frame[:, :2] / (1 if flat else -frame[0, 2])
+        return frame.min(0), frame.max(0)
+    now, size = sides(), (render.resolution_x, render.resolution_y)
+    try:
+        render.resolution_x, render.resolution_y = old_x, old_y
+        before = sides()
+    finally:
+        render.resolution_x, render.resolution_y = size
+
+    def inside(points, picture):
+        depth = -points[:, 2:]
+        place, slack = points[:, :2] / (1 if flat else np.maximum(depth, 1e-9)), 1e-3 * (picture[1] - picture[0])
+        return bool((depth > 0).all() and (place >= picture[0] - slack).all() and (place <= picture[1] + slack).all())
+
+    rendered = io_handlers._rendered_objects(bpy.context.view_layer.layer_collection)
+    whole, cut = {}, {}
+    if len(graph.object_instances) > 20000:     # would take longer than many a render
+        return []
+    for inst in graph.object_instances:
+        obj, maker = inst.object, (inst.parent or inst.object).original
+        if obj.type != 'MESH' or not whole.get(maker, True) or maker.hide_render or maker not in rendered or not obj.data.polygons:
+            continue
+        matrix = to_camera @ np.array(inst.matrix_world)
+        points = np.array(obj.bound_box)
+        for exact in (False, True):         # the box is enough when all of it is in both pictures
+            if exact:
+                points = np.empty(len(obj.data.vertices) * 3, np.float32)
+                obj.data.vertices.foreach_get("co", points)
+                points = points.reshape(-1, 3)
+            seen = points @ matrix[:3, :3].T + matrix[:3, 3]
+            if not exact and not inside(seen.mean(0, keepdims=True), before):
+                whole[maker] = False
+                break
+            whole[maker] = inside(seen, before)
+            if whole[maker] and inside(seen, now):
+                break
+        else:
+            cut[maker] = whole[maker]
+    return [o.name for o in cut if whole[o]]
+
+
 def render_image(output_path, resolution_x=1920, resolution_y=1080,
                  samples=128, engine=None):
     """Render the current scene to an image file.
@@ -457,7 +510,7 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
         frame.warnings.append(f"The picture is from camera '{used.name}', not from the active camera '{camera.name if camera else None}': "
                               "a timeline marker switches to it at this frame.")
     if scene.render.film_transparent and "EEVEE" in scene.render.engine:
-        catchers = [obj.name for obj in scene.objects if obj.is_shadow_catcher and not obj.hide_render]
+        catchers = [obj.name for obj in scene.objects if obj.is_shadow_catcher and obj.type not in checks._NO_SIZE and not obj.hide_render]     # True for every light
         if catchers:
             frame.warnings.append(f"EEVEE shows {', '.join(catchers[:5])} as an ordinary object: only Cycles knows a shadow catcher.")
     worn = {(obj, slot.material) for obj in scene.objects if not obj.hide_render for slot in obj.material_slots if slot.material}
@@ -475,9 +528,11 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
     if frame.note(scene):
         reply["note"] = frame.note(scene)
         _engine, old_x, old_y, _percent = frame._old
-        if abs(old_x / old_y - scene.render.resolution_x / scene.render.resolution_y) > 0.01:
-            reply["note"] += (" The picture has another shape than before, so objects that were framed can be cut off: "
-                              "call frame_selected_objects again and render again.")
+        cut = [] if strips_render(scene) else _cut_off(scene, used, old_x, old_y)
+        if cut:
+            more = f" and {len(cut) - 5} more" if len(cut) > 5 else ""
+            reply["note"] += (f" The picture has another shape than before and cuts off {', '.join(map(repr, cut[:5]))}{more}, which it showed "
+                              "whole before: call frame_selected_objects again and render again.")
     if not glass and "EEVEE" in scene.render.engine and hasattr(scene.eevee, "use_raytracing"):
         clear = {mat for _obj, mat in worn if _glass(mat)}
         if sum(mat in clear for _obj, mat in worn) > 1:

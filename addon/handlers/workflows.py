@@ -404,18 +404,26 @@ def setup_studio_render(
 
     scene.camera = cam_obj
     created_objects.append(cam_obj.name)
+    if subject_name is not None:
+        warnings.append(framing.view_note(cam_obj, subject, corners))
 
     # --- Ground plane (PRODUCT style only) ---
     if style == "PRODUCT" and floor is None:
         half = max_dim * 5
+        # A hair lower than the subject: two faces at the same height render black in Cycles
+        height = center.z - dims.z / 2 - max_dim * 1e-4 * (1 + len(left))
+        hidden = [] if transparent_background else framing.under_ground(
+            center, half, height, max_dim, {*left, *([subject, *subject.children_recursive] if subject else [])})
         mesh = bpy.data.meshes.new("Studio_Ground")
         mesh.from_pydata([(-half, -half, 0), (half, -half, 0), (half, half, 0), (-half, half, 0)], [], [(0, 1, 2, 3)])
         for loop, uv in zip(mesh.uv_layers.new(name="UVMap").data, ((0, 0), (1, 0), (1, 1), (0, 1))):
             loop.uv = uv
         ground = bpy.data.objects.new("Studio_Ground", mesh)
         scene.collection.objects.link(ground)
-        # A hair lower than the subject: two faces at the same height render black in Cycles
-        ground.location = (center.x, center.y, center.z - dims.z / 2 - max_dim * 1e-4 * (1 + len(left)))
+        ground.location = (center.x, center.y, height)
+        if hidden:
+            warnings.append(f"The new ground '{ground.name}' lies over {export_utils._names(hidden)}, which the picture shows in part or not at all. If the scene has a ground "
+                            f"of its own, delete '{ground.name}' or hide it in renders.")
         ground.is_shadow_catcher = bool(transparent_background)
         # White matte material
         ground_mat = bpy.data.materials.new("Studio_Ground_Mat")
@@ -595,7 +603,7 @@ def prepare_for_export(
     # 3. Check issues (read-only)
     if check_issues:
         try:
-            warnings += _export_warnings(targets, format)
+            warnings += _export_warnings(targets, format, whole_scene=object_names is None)
         except Exception as e:      # the objects are ready; a failed check must not hide that
             warnings.append(f"The export checks stopped early: {type(e).__name__}: {e}")
 
@@ -610,8 +618,8 @@ def prepare_for_export(
     }
 
 
-def _export_warnings(targets, format):
-    """Read-only pre-export checks. Returns a list of messages."""
+def _export_warnings(targets, format, whole_scene=False):
+    """Read-only pre-export checks. Returns a list of messages. whole_scene: the rigs and parents of the targets go into the file too."""
     warnings = []
     gltf = format in ("GLTF", "GLB")
     bpy.context.view_layer.update()
@@ -693,7 +701,12 @@ def _export_warnings(targets, format):
                         "which stays in the file. Apply it with apply_all_transforms() if the engine should see scale 1")
 
     warnings += export_files.material_losses([o for o in targets if o.type == 'MESH'], format)
-    still = export_files.still_objects(targets, format)
+    written = targets
+    if whole_scene:     # the same objects as in export_scene()
+        written = list(bpy.context.scene.objects)
+        left_out = io_handlers._left_out(format, written, False)
+        written = [o for o in written if o.name not in left_out]
+    still = export_files.still_objects(written, format)
     if still:
         warnings.append(still)
 
