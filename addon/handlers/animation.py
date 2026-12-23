@@ -186,7 +186,8 @@ def _own_strip(owner):
     ad = getattr(owner, "animation_data", None)
     if not ad or not ad.action or ad.use_tweak_mode:
         return None
-    return next((s for track in ad.nla_tracks for s in track.strips if s.action == ad.action), None)
+    slot = getattr(ad, "action_slot", None)
+    return next((s for track in ad.nla_tracks for s in track.strips if s.action == ad.action and getattr(s, "action_slot", None) == slot), None)
 
 
 def _fills_strip(owner):

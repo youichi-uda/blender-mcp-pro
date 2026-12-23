@@ -142,9 +142,18 @@ def _glass(mat):
     return any(_glass_node(node) for node in mat.node_tree.nodes) if mat.node_tree else False
 
 
-def _glass_node(node):
+def _glass_node(node, groups=()):
+    """groups: the group nodes that the node is in, the outer one first."""
     weight = node.inputs.get("Transmission Weight") or node.inputs.get("Transmission") if node.type == 'BSDF_PRINCIPLED' else None
-    return node.type in ('BSDF_GLASS', 'BSDF_REFRACTION') or bool(weight and (weight.is_linked or weight.default_value > 0))
+    return node.type in ('BSDF_GLASS', 'BSDF_REFRACTION') or bool(weight and input_value(weight, groups) != 0)
+
+
+def input_value(socket, groups=()):
+    """The value of a socket, also when it is an input of the node group. None: something else makes it."""
+    while socket.is_linked and groups and socket.links and socket.links[0].from_node.type == 'GROUP_INPUT':
+        wanted = socket.links[0].from_socket.identifier
+        socket, groups = next(s for s in groups[-1].inputs if s.identifier == wanted), groups[:-1]
+    return None if socket.is_linked else socket.default_value
 
 
 def show_behind(mat):

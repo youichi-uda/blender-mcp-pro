@@ -645,7 +645,7 @@ def clear_parent(name, keep_transform=True):
     before = world_matrix(obj)
     basis = obj.matrix_basis.copy()
     space = _parent_space(obj)
-    own, carried = space @ basis, export_files.Motion().moves(obj.parent)
+    own, carried = space @ basis, export_files.Motion().carries(obj)
     obj.parent = None
     obj.parent_type = 'OBJECT'
     if keep_transform:

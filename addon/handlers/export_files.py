@@ -207,7 +207,7 @@ def _free_name(path, folder, taken, own=()):
     stem, ext = os.path.splitext(os.path.basename(path))
     number, name = 1, stem + ext
     while True:
-        there = [p for p in (taken.get(name.casefold()), None if name.casefold() in own else os.path.join(folder, name)) if p and os.path.exists(p)]
+        there = [p for p in (taken.get(name.casefold()), None if name in own else os.path.join(folder, name)) if p and os.path.exists(p)]
         if all(_same_file(p, path) for p in there):
             taken[name.casefold()] = path
             return name
@@ -297,19 +297,21 @@ _MTL_OPTION = re.compile(r"-(?:[ost](?:\s+[-+.\deE]+){1,3}|mm\s+\S+\s+\S+|[a-z]+
 
 
 def _mtl_pictures(path):
-    """Names (small letters) of the pictures next to a .mtl file that it uses. Not of those in other folders."""
+    """Names of the pictures next to a .mtl file that it uses. Not of those in other folders."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            lines = [line.split(None, 1) for line in f if line.lstrip().lower().startswith(("map_", "norm ", "bump ", "refl "))]
+            lines = [line.split(None, 1) for line in f]
     except OSError:
         return set()
     folder, names = os.path.dirname(path), set()
-    for file in (line[1].strip() for line in lines if len(line) > 1):
+    kinds = {"norm", "bump", "disp", "decal", "refl"}
+    for file in (line[1].strip() for line in lines if len(line) > 1 and (line[0].lower() in kinds or line[0].lower().startswith("map_"))):
         while option := _MTL_OPTION.match(file):
             file = file[option.end():]
-        place, name = os.path.split(os.path.join(folder, file))
-        if os.path.normcase(os.path.realpath(place)) == os.path.normcase(os.path.realpath(folder)):
-            names.add(name.casefold())
+        file = os.path.join(folder, file)
+        place, name = os.path.split(file)
+        if os.path.isfile(file) and os.path.samefile(place, folder):       # a disk may tell a.png from A.png, or not
+            names.update(n for n in os.listdir(folder) if n.casefold() == name.casefold() and os.path.samefile(os.path.join(folder, n), file))
     return names
 
 
@@ -909,7 +911,8 @@ def _changing(block):
     return found
 
 
-_PLACE = re.compile(r"(delta_)?(location|rotation_\w+|scale)|constraints\[.*|pose\.bones\[.*")
+_OWN_PLACE = re.compile(r"(delta_)?(location|rotation_\w+|scale)|constraints\[.*")
+_PLACE = re.compile(_OWN_PLACE.pattern + r"|pose\.bones\[.*")
 _SIMULATIONS = {'CLOTH': "cloth", 'SOFT_BODY': "soft body", 'FLUID': "fluid", 'MESH_SEQUENCE_CACHE': "mesh cache", 'WAVE': "Wave modifier"}
 
 
@@ -946,11 +949,21 @@ class Motion:
                     return True
         return False
 
-    def why(self, obj):
+    def carries(self, obj):
+        """True if the object moves with its parent. Bones move only what hangs on them."""
+        parent = obj.parent
+        if not parent:
+            return False
+        if obj.parent_type in {'BONE', 'ARMATURE'}:
+            return self.moves(parent)
+        path = parent.type == 'CURVE' and parent.data.use_path and any(c.data_path == "eval_time" for c in _changing(parent.data))
+        return bool(path or any(_OWN_PLACE.fullmatch(c.data_path) for c in _changing(parent)) or self.why(parent, bones=False) or self.carries(parent))
+
+    def why(self, obj, bones=True):
         """What moves the object itself besides keyframes, or None."""
-        if self._driven(obj, _PLACE):
+        if self._driven(obj, _PLACE if bones else _OWN_PLACE):
             return "a driver"
-        for owner in (obj, *(obj.pose.bones if obj.pose else ())):
+        for owner in (obj, *(obj.pose.bones if bones and obj.pose else ())):
             for con in owner.constraints:
                 if con.mute or not con.influence:
                     continue

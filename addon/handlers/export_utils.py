@@ -1118,7 +1118,9 @@ def _poses_kept(objects):
     The glTF exporter puts bones that have no keys in their rest place, and leaves other scenes at another frame.
     """
     fields = ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale")
-    poses = [(bone, {f: tuple(getattr(bone, f)) for f in fields}) for o in objects for bone in (o, *(o.pose.bones if o.pose else ()))]
+    delta = ("delta_location", "delta_rotation_quaternion", "delta_rotation_euler", "delta_scale")
+    owners = [(o, fields + delta) for o in objects] + [(bone, fields) for o in objects if o.pose for bone in o.pose.bones]
+    poses = [(owner, {f: tuple(getattr(owner, f)) for f in names}) for owner, names in owners]
     keys = [(k, k.value) for o in objects if has_shape_keys(o) for k in o.data.shape_keys.key_blocks]
     frames = [(s, s.frame_current, s.frame_subframe) for s in bpy.data.scenes]
     try:
