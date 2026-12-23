@@ -13,7 +13,7 @@ import time
 import bpy
 import numpy as np
 
-from . import checks, export_files, export_utils
+from . import checks, export_files, export_utils, shader_nodes
 
 
 # Operators that read or write each format, the preferred one first. Blender 3.x has
@@ -218,8 +218,8 @@ def _old_pictures(existing):
 
 def _is_older(image):
     path = bpy.path.abspath(image.filepath, library=image.library)
-    if image.source != 'FILE' or not os.path.isfile(path):
-        return False
+    if image.source != 'FILE' or not os.path.isfile(path) or not image.has_data and not image.packed_file:
+        return False        # without pixels yet, Blender takes them from the file as it is now
     if image.is_dirty:
         return True
     if image.packed_file:
@@ -227,13 +227,8 @@ def _is_older(image):
             return f.read() != image.packed_file.data
     new = bpy.data.images.load(path)
     try:
-        if tuple(new.size) != tuple(image.size) or new.channels != image.channels:
-            return True
-        new.colorspace_settings.name = image.colorspace_settings.name
-        pixels = [np.empty(len(i.pixels), np.float32) for i in (image, new)]
-        for i, values in zip((image, new), pixels):
-            i.pixels.foreach_get(values)
-        return not np.array_equal(*pixels)
+        new.colorspace_settings.name, new.alpha_mode = image.colorspace_settings.name, image.alpha_mode
+        return not shader_nodes._same_pixels(new, image)
     finally:
         bpy.data.images.remove(new)
 

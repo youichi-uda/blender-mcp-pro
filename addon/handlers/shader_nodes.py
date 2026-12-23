@@ -2,6 +2,7 @@ import contextlib
 import json
 import os
 import re
+import time
 
 import bpy
 
@@ -38,6 +39,34 @@ def _pixels(image):
     return pixels
 
 
+def _same_pixels(image, other):
+    """Compares through bytes where the pixels are bytes: the floats of an 8K image take 1 GB."""
+    import numpy
+    if tuple(image.size) != tuple(other.size) or image.is_float != other.is_float:
+        return False
+    first = _pixels(image)
+    if not image.is_float:
+        first *= 255
+        first = numpy.rint(first, out=first).astype(numpy.uint8)
+    second = _pixels(other)
+    if not image.is_float:
+        second *= 255
+        second = numpy.rint(second, out=second).astype(numpy.uint8)
+    return numpy.array_equal(first, second)
+
+
+_read_files = {}        # session_uid of an image -> _stamp() of the file when the image was the same
+
+
+def _stamp(path):
+    """(path, time, size) of the file; None when it was written just now and could change again without a new time."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (path, info.st_mtime_ns, info.st_size) if abs(time.time() - info.st_mtime) > 2 else None
+
+
 def _read_again(image, path, warnings):
     """An image that was loaded before keeps its old picture when the file changes."""
     if image.source != 'FILE':
@@ -48,12 +77,20 @@ def _read_again(image, path, warnings):
     if not image.has_data and not image.packed_file:
         image.reload()
         return
+    if image.packed_file:
+        with open(path, "rb") as file:
+            if file.read() == image.packed_file.data:
+                return
+    stamp, uid = _stamp(path), getattr(image, "session_uid", None)     # no such number before Blender 4.2
+    if stamp and uid and not image.packed_file and _read_files.get(uid) == stamp:
+        return
     new = bpy.data.images.load(path, check_existing=False)
     try:
         if new.size[0] == 0:
             raise ValueError(f"'{path}' is not an image that Blender can read.")
         new.colorspace_settings.name, new.alpha_mode = image.colorspace_settings.name, image.alpha_mode
-        if tuple(new.size) == tuple(image.size) and (_pixels(new) == _pixels(image)).all():
+        if _same_pixels(new, image):
+            _read_files[uid] = stamp
             return
     finally:
         bpy.data.images.remove(new)
@@ -269,10 +306,12 @@ def add_image_texture_node(material_name, image_path=None, image_name=None, widt
     created = False
     if image_path:
         abs_path = os.path.abspath(bpy.path.abspath(image_path))
-        known = set(bpy.data.images)
+        known, stamp = set(bpy.data.images), _stamp(abs_path)
         image = bpy.data.images.load(abs_path, check_existing=True)
         if image in known:
             _read_again(image, abs_path, warnings)
+        else:
+            _read_files[getattr(image, "session_uid", None)] = stamp
         if image.size[0] == 0:
             if image not in known:
                 bpy.data.images.remove(image)

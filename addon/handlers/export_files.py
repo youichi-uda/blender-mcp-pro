@@ -371,21 +371,42 @@ _MAKES_INSTANCES = {"GeometryNodeInstanceOnPoints", "GeometryNodeGeometryToInsta
                     "GeometryNodeStringToCurves"}
 
 
-def _makes_instances(tree, seen=()):
+_MAKES_FACES = {"GeometryNodeCurveToMesh", "GeometryNodeFillCurve", "GeometryNodeConvexHull", "GeometryNodeVolumeToMesh"}
+
+
+def _has_node(tree, kinds, seen=()):
     return tree is not None and tree not in seen and any(
-        n.bl_idname in _MAKES_INSTANCES or _makes_instances(getattr(n, "node_tree", None), (*seen, tree)) for n in tree.nodes if not n.mute)
+        n.bl_idname in kinds or _has_node(getattr(n, "node_tree", None), kinds, (*seen, tree)) for n in tree.nodes if not n.mute)
 
 
-def _in_collections(objects):
-    """Objects inside of collection instances whose nodes make instances."""
+def _nodes_have(obj, kinds):
+    return any(m.type == 'NODES' and _has_node(m.node_group, kinds) for m in export_utils.live_modifiers(obj))
+
+
+def _drawn_as_mesh(objects, format):
+    """Curves that Blender shows as a mesh, which the exporter leaves out (USD, Alembic: what nodes make) or writes two times (OBJ)."""
+    curves = {o for o in objects if o.type in _CURVES}
+    meshes = {i.parent.original for i in bpy.context.evaluated_depsgraph_get().object_instances
+              if i.is_instance and i.parent and i.parent.original in curves and i.object.type == 'MESH' and len(i.object.data.polygons)}
+    if format == "OBJ":
+        return [o for o in objects if o in meshes and o.type != 'FONT']
+
+    def solid(curve):       # these exporters write a bevel as the width of the curve
+        return curve.bevel_depth or curve.extrude or curve.bevel_object or curve.dimensions == '2D' and curve.fill_mode != 'NONE'
+    return [o for o in objects if o in meshes and any(m.type == 'NODES' for m in export_utils.live_modifiers(o))
+            and (o.type == 'CURVE' and not solid(o.data) or _nodes_have(o, _MAKES_FACES))]
+
+
+def _in_collections(objects, format):
+    """Objects inside of collection instances whose nodes make what the exporter cannot write."""
     todo, seen = [o.instance_collection for o in objects if o.instance_type == 'COLLECTION' and o.instance_collection], set()
     while todo:
         collection = todo.pop()
         if collection not in seen:
             seen.add(collection)
             todo += [o.instance_collection for o in collection.all_objects if o.instance_type == 'COLLECTION' and o.instance_collection]
-    return sorted({o for c in seen for o in c.all_objects if (o.type in _CURVES or o.type == 'MESH')
-                   and any(m.type == 'NODES' and _makes_instances(m.node_group) for m in export_utils.live_modifiers(o))}, key=lambda o: o.name)
+    return sorted({o for c in seen for o in c.all_objects if (o.type in _CURVES or o.type == 'MESH') and _nodes_have(o, _MAKES_INSTANCES)
+                   or o.type in _CURVES and format in ("USD", "ABC") and _nodes_have(o, _MAKES_FACES)}, key=lambda o: o.name)
 
 
 @contextlib.contextmanager
@@ -398,92 +419,121 @@ def real_instances(format, objects, apply_modifiers, warnings):
     if format not in ("FBX", "USD", "ABC", "OBJ"):
         yield objects
         return
-    inside = [] if format == "FBX" and apply_modifiers is False else _in_collections(objects)
+    inside = [] if format == "FBX" and apply_modifiers is False else _in_collections(objects, format)
     curves = [o.name for o in inside if o.type != 'MESH']
     if curves and format == "OBJ":
         raise ValueError(f"Blender crashes when it writes a collection instance with {_names(curves)} to OBJ, because Geometry Nodes put instances "
                          "on these curves. Use GLB, or make the collection instance real first (bpy.ops.object.duplicates_make_real).")
     inside = [o for o in inside if o.type == 'MESH' and not o.library and not o.override_library and o not in objects] if format != "OBJ" else []
     if curves:
-        warnings.append(f"Geometry Nodes instances of {_names(curves)}, inside of a collection instance, are not right in the file. Use GLB, or make "
+        warnings.append(f"What Geometry Nodes make of {_names(curves)}, inside of a collection instance, is not right in the file. Use GLB, or make "
                         "the collection instance real first (bpy.ops.object.duplicates_make_real).")
-    nodes = [o for o in objects if (o.type in _CURVES or o.type == 'MESH' and format != "OBJ")
-             and any(m.type == 'NODES' for m in export_utils.live_modifiers(o))]
-    if format == "FBX" and apply_modifiers is False or not nodes and not inside:
+    if format == "FBX" and apply_modifiers is False:
         yield objects
         return
     layer = bpy.context.view_layer
-    scope = {o: [(bpy.context.scene, layer)] for o in nodes}
-    counts = export_utils._instances(nodes, scope)
-    if not counts and not inside:
-        yield objects
-        return
-    if format == "OBJ" and apply_modifiers is False:
-        hidden = [m for o in counts for m in export_utils.live_modifiers(o) if m.type == 'NODES']
-        try:
-            for mod in hidden:
-                mod.show_viewport = False
-            layer.update()
-            yield objects
-        finally:
-            for mod in hidden:
-                mod.show_viewport = True
-        return
-    holders = [o for o in objects if o.instance_type == 'COLLECTION'] if inside else []
-    big = {o: n for o, n in _instance_points([*counts, *holders]).items() if n > _POINT_LIMIT}
-    if big:
-        raise ValueError(f"The Geometry Nodes instances of {_names(o.name for o in big)} would become {sum(big.values()):,} points, because {format} "
-                         "export cannot write instances. Lower their number (density, count).")
-    local = [o for o in counts if not o.library and not o.override_library]
-    linked = [o.name for o in counts if o not in local]
-    if linked and format == "OBJ":
-        raise ValueError(f"Blender crashes when it writes the Geometry Nodes instances of the curve {_names(linked)} to OBJ. It is linked from "
-                         "another file: make it local, or leave it out.")
-    if linked:
-        warnings.append(f"Geometry Nodes instances of {_names(linked)} are not right in the file: the object is linked from another .blend "
-                        "file. Make it local first.")
-    replace = [o for o in local if o.type != 'MESH' and format != "FBX"]        # these exporters write the curve, not what nodes make of it
-    if local or inside:
-        warnings.append("Geometry Nodes instances were written as part of their object: "
-                        + ", ".join([f"'{o.name}' ({counts[o]} instances)" for o in local[:10]] + [f"'{o.name}'" for o in inside[:10]]) + ".")
-    group, stand_ins = export_utils._realize_group(), {}
-    baked = export_utils._bake_meshes(replace, scope)
     with contextlib.ExitStack() as stack:
-        try:
-            for obj in [*local, *inside]:
-                if obj not in replace:
-                    stack.enter_context(export_utils._realized(obj, group))
-            for obj in replace:
-                stand_ins[obj] = _stand_in(obj, baked[obj])
-            layer.update()
-            yield [stand_ins[o][0] if o in stand_ins else o for o in objects]
-        finally:
-            stack.close()
-            for obj, (new, name, view, render, selected) in stand_ins.items():
-                bpy.data.objects.remove(new)
-                obj.name, obj.hide_viewport, obj.hide_render = name, view, render
-                layer.update()
-                obj.select_set(selected)
-            bpy.data.batch_remove(list(baked.values()))
-            bpy.data.node_groups.remove(group)
-            layer.update()
+        if format == "OBJ" and apply_modifiers is False:
+            stack.enter_context(_unmodified([o for o in objects if o.type in _CURVES]))
+        nodes = [o for o in objects if (o.type in _CURVES or o.type == 'MESH' and format != "OBJ")
+                 and any(m.type == 'NODES' for m in export_utils.live_modifiers(o))]
+        scope = {o: [(bpy.context.scene, layer)] for o in objects}
+        counts = export_utils._instances(nodes, scope) if nodes else {}
+        solid = [o for o in _drawn_as_mesh(objects, format) if o not in counts] if format != "FBX" else []
+        if not counts and not inside and not solid:
+            yield objects
+            return
+        holders = [o for o in objects if o.instance_type == 'COLLECTION'] if inside else []
+        big = {o: n for o, n in _instance_points([*counts, *holders]).items() if n > _POINT_LIMIT}
+        if big:
+            raise ValueError(f"The Geometry Nodes instances of {_names(o.name for o in big)} would become {sum(big.values()):,} points, because "
+                             f"{format} export cannot write instances. Lower their number (density, count).")
+        local = [o for o in counts if not o.library and not o.override_library]
+        linked = [o.name for o in counts if o not in local]
+        if linked and format == "OBJ":
+            raise ValueError(f"Blender crashes when it writes the Geometry Nodes instances of the curve {_names(linked)} to OBJ. It is linked from "
+                             "another file: make it local, or leave it out.")
+        if linked:
+            warnings.append(f"Geometry Nodes instances of {_names(linked)} are not right in the file: the object is linked from another .blend "
+                            "file. Make it local first.")
+        kept = [o.name for o in solid if o.library or o.override_library]
+        if kept:
+            warnings.append(f"{_names(kept)} is linked from another .blend file, and " + (
+                "OBJ export writes the faces of such a curve two times." if format == "OBJ" else
+                f"{format} export writes only the curve, not the mesh that Geometry Nodes make of it.") + " Make it local first.")
+            solid = [o for o in solid if o.name not in kept]
+        replace = [o for o in local if o.type != 'MESH' and format != "FBX"] + solid        # these exporters write the curve itself
+        if local or inside:
+            warnings.append("Geometry Nodes instances were written as part of their object: "
+                            + ", ".join([f"'{o.name}' ({counts[o]} instances)" for o in local[:10]] + [f"'{o.name}'" for o in inside[:10]]) + ".")
+        motion = Motion()
+        frozen = [o.name for o in replace if format != "OBJ" and (motion.shape(o) or any(_changes(c) for c in _curves(o.data)))]
+        if frozen:
+            warnings.append(f"The shape of {_names(frozen)} does not move in the file; it is the one of the current frame. Convert to a mesh first, "
+                            "or use a mesh object for the nodes.")
+        stack.callback(layer.update)
+        group = export_utils._realize_group()
+        stack.callback(bpy.data.node_groups.remove, group)
+        baked = export_utils._bake_meshes(replace, scope)
+        stack.callback(bpy.data.batch_remove, list(baked.values()))
+        for obj in [*local, *inside]:
+            if obj not in replace:
+                stack.enter_context(export_utils._realized(obj, group))
+        stand_ins = {obj: stack.enter_context(_stand_in(obj, baked[obj])) for obj in replace if obj in baked}
+        layer.update()
+        yield [stand_ins.get(o, o) for o in objects]
 
 
+@contextlib.contextmanager
+def _unmodified(objects):
+    """Switch the modifiers off."""
+    shown = [m for o in objects for m in export_utils.live_modifiers(o)]
+    try:
+        for mod in shown:
+            mod.show_viewport = False
+        bpy.context.view_layer.update()
+        yield
+    finally:
+        for mod in shown:
+            mod.show_viewport = True
+
+
+@contextlib.contextmanager
 def _stand_in(obj, mesh):
     """A mesh object in the place of a curve, which is hidden meanwhile."""
-    name, world, selected = obj.name, obj.matrix_world.copy(), obj.select_get()
-    kept = (name, obj.hide_viewport, obj.hide_render, selected)
+    layer = bpy.context.view_layer
+    name, view, render, hidden, selected = obj.name, obj.hide_viewport, obj.hide_render, obj.hide_get(), obj.select_get()
+    children = [] if getattr(obj.data, "use_path", False) else [
+        (c, c.matrix_parent_inverse.copy()) for c in obj.children if not c.library and not c.override_library and c.parent_type == 'OBJECT']
     obj.name = "Export_Original"
-    new = bpy.data.objects.new(name, mesh)
-    for collection in obj.users_collection:
-        collection.objects.link(new)
-    new.parent, new.parent_type, new.parent_bone = obj.parent, obj.parent_type, obj.parent_bone
-    new.matrix_parent_inverse = obj.matrix_parent_inverse
-    bpy.context.view_layer.update()
-    new.matrix_world = world
-    new.select_set(selected)
-    obj.hide_viewport = obj.hide_render = True
-    return new, *kept
+    new = None
+    try:
+        new = bpy.data.objects.new(name, mesh)
+        for collection in obj.users_collection:
+            collection.objects.link(new)
+        new.parent, new.parent_type, new.parent_bone = obj.parent, obj.parent_type, obj.parent_bone
+        new.matrix_parent_inverse = obj.matrix_parent_inverse
+        new.matrix_basis = obj.matrix_basis
+        new.constraints.new('COPY_TRANSFORMS').target = obj      # it can move
+        new.hide_viewport, new.hide_render = view, render
+        for child, inverse in children:
+            child.parent = new
+            child.matrix_parent_inverse = inverse
+        layer.update()
+        new.hide_set(hidden)
+        new.select_set(selected)
+        obj.hide_viewport = obj.hide_render = True
+        yield new
+    finally:
+        for child, inverse in children:
+            child.parent = obj
+            child.matrix_parent_inverse = inverse
+        if new:
+            bpy.data.objects.remove(new)
+        obj.name, obj.hide_viewport, obj.hide_render = name, view, render
+        layer.update()
+        obj.hide_set(hidden)
+        obj.select_set(selected)
 
 
 # ============================================================
@@ -690,7 +740,7 @@ def own_actions(objects, warnings):
     them a rig gets a clip for each. Yields options for the exporter.
     """
     animated = [o for o in objects if o.animation_data]
-    guards, props, unsure = [], [], []
+    guards, props, added, unsure = [], [], [], []
     for action in bpy.data.actions:
         paths = [c.data_path for c in _get_fcurves(action)]
         if not paths or any(p.startswith("pose.bones[") for p in paths) or 'OBJECT' not in export_utils._action_kinds(action):
@@ -708,6 +758,7 @@ def own_actions(objects, warnings):
             continue
         guards.append((action, own))
     strips = [s for o in animated for s in _strips(o)]
+    slots = [(o.data, len(o.data.materials)) for o in animated if hasattr(o.data, "materials") and not o.data.library]
     twice = strips and all(_plain(s) for s in strips) and not _still(objects)
     try:
         for i, (action, own) in enumerate(guards):
@@ -716,7 +767,6 @@ def own_actions(objects, warnings):
                 if not obj.library:
                     obj[name] = 0.0
                     props.append((obj, name))
-        added = []
         for i, (action, own) in enumerate(guards):
             for curves in [c for _slot, c in export_utils._curve_groups(action) if len(c)]:
                 added.append((curves, curves.new(f'["export_owner_{i}"]')))
@@ -726,6 +776,9 @@ def own_actions(objects, warnings):
             curves.remove(curve)
         for obj, name in props:
             del obj[name]
+        for data, count in slots:       # the exporter adds an empty slot to what moves and has none
+            while len(data.materials) > count:
+                data.materials.pop(index=len(data.materials) - 1)
     if unsure:
         warnings.append(f"Action {_names(unsure)} is on every animated object in the file, because Blender does not know which one it was made for "
                         "and FBX export plays it on all that it fits. Assign it to its object, or delete it if it is not needed.")
