@@ -423,6 +423,52 @@ def _copies_of_itself(objects, inside):
 _MAKES_FACES = {"GeometryNodeCurveToMesh", "GeometryNodeFillCurve", "GeometryNodeConvexHull", "GeometryNodeVolumeToMesh"}
 
 
+def _no_armatures(real, objects, warnings):
+    """Options for USD export when instances became part of a mesh with an armature: it would write that as a skin, without them."""
+    def rigged(obj):
+        return any(m.type == 'ARMATURE' and m.object and (m.show_viewport or m.show_render) for m in obj.modifiers)
+
+    bent = [o.name for o in real if rigged(o)]
+    if not bent:
+        return {}
+    others = {o for obj in objects for o in (obj, *(obj.instance_collection.all_objects if obj.instance_collection else ()))} - set(real)
+    keys = any(o.type == 'MESH' and o.data.shape_keys and rigged(o) for o in others)      # with them, the armature would do nothing
+    warnings.append(f"Armatures{' and shape keys' if keys else ''} are not in the file; the meshes have their deformed shape, with its motion. USD "
+                    f"export cannot write the Geometry Nodes instances of {_names(bent)} together with an armature.")
+    return {"export_armatures": False, **({"export_shapekeys": False} if keys else {})}
+
+
+def _tell_written(texts, warnings):
+    if texts:
+        warnings.append(f"Geometry Nodes instances were written as part of their object: {', '.join(list(texts)[:10])}.")
+
+
+def tell_copies(path, copies, unicode, warnings):
+    """After a USD export: tell which instances are in the file. copies: {object: (text, faces of its data, faces with the instances)}
+
+    USD export drops the modifiers of some meshes (shape keys, armatures). Then the file has the faces of the data only.
+    """
+    lost, look = [], {_file_name(o.name, unicode): o for o, (_text, own, made) in copies.items() if made != own}
+    try:
+        from pxr import Tf, Usd, UsdGeom
+        # A large text file takes longer to read than to write
+        stage = look and not (path.lower().endswith(".usda") and os.path.getsize(path) > 2_000_000) and Usd.Stage.Open(path)
+    except ImportError:     # a Blender without it
+        stage = None
+    except Tf.ErrorException:
+        stage = None
+    for prim in stage.TraverseAll() if stage else ():
+        obj = prim.IsA(UsdGeom.Mesh) and look.get(prim.GetParent().GetName())
+        if obj:
+            counts = UsdGeom.Mesh(prim).GetFaceVertexCountsAttr()
+            if len(counts.Get(bpy.context.scene.frame_current) or ()) == copies[obj][1]:
+                lost.append(obj)
+    _tell_written([text for o, (text, *_faces) in copies.items() if o not in lost], warnings)
+    if lost:
+        warnings.append(f"The Geometry Nodes instances of {_names(o.name for o in dict.fromkeys(lost))} are NOT in the file: USD export left them out. "
+                        "Use GLB or FBX, or apply the modifiers first.")
+
+
 def _without_material(objects):
     """Those with a material whose instances have none."""
     found = set()
@@ -470,8 +516,10 @@ def _in_collections(objects, format):
 
 
 @contextlib.contextmanager
-def real_instances(format, objects, apply_modifiers, warnings):
+def real_instances(format, objects, apply_modifiers, warnings, usd=None):
     """Geometry Nodes instances as real geometry while the exporter runs. Yields the objects to write.
+
+    usd: a dict that gets the "options" for USD export and the "copies" for tell_copies(), which has to be called after a USD export.
 
     FBX leaves instances out. USD (see _copies_of_itself()) and Alembic write the object itself in the place of each instance; Alembic
     also loses instances of objects at times. OBJ is right for meshes;
@@ -528,8 +576,9 @@ def real_instances(format, objects, apply_modifiers, warnings):
             solid = [o for o in solid if o.name not in kept]
         replace = [o for o in local if o.type != 'MESH' and format != "FBX"] + solid        # these exporters write the curve itself
         if local or inside:
-            warnings.append("Geometry Nodes instances were written as part of their object: "
-                            + ", ".join([f"'{o.name}' ({counts[o]} instances)" for o in local[:10]] + [f"'{o.name}'" for o in inside[:10]]) + ".")
+            told = {**{o: f"'{o.name}' ({counts[o]} instances)" for o in local}, **{o: f"'{o.name}'" for o in inside}}
+            if format != "USD":
+                _tell_written(told.values(), warnings)
         motion = Motion()
         frozen = [o.name for o in replace if format != "OBJ" and (motion.shape(o) or _changing(o.data))]
         if frozen:
@@ -541,18 +590,28 @@ def real_instances(format, objects, apply_modifiers, warnings):
         baked = export_utils._bake_meshes(replace, scope)
         stack.callback(bpy.data.batch_remove, list(baked.values()))
         bare = _without_material([*local, *inside]) if format in ("FBX", "USD") else []
-        for obj in [*local, *inside]:
-            if obj not in replace:
-                stack.enter_context(export_utils._realized(obj, group))
+        real = [o for o in [*local, *inside] if o not in replace]
+        own = {o: (len(o.data.polygons), o.data.shape_keys) for o in real if o.type == 'MESH'}
+        if format in ("FBX", "USD"):
+            for obj in real:        # before the copies are joined: they can have the material that a slot of the object hides
+                shown = [s.material for s in obj.material_slots]
+                if shown != list(obj.data.materials):
+                    stack.enter_context(_slots_as(obj, shown))
+        for obj in real:
+            stack.enter_context(export_utils._realized(obj, group))
         layer.update()
+        if format == "USD":
+            usd["options"] = _no_armatures(real, objects, warnings)
+            usd["copies"] = {o: (text, 0, 0) for o, text in told.items()} if local or inside else {}
         if format != "ABC":
             graph = bpy.context.evaluated_depsgraph_get()
             made = {}
-            for obj in [*local, *inside]:
-                if obj not in replace:
-                    mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
-                    made[obj] = list(mesh.materials)
-                    bpy.data.meshes.remove(mesh)
+            for obj in real:
+                mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
+                made[obj] = list(mesh.materials)
+                if format == "USD":
+                    usd["copies"][obj] = told[obj], own[obj][0], len(mesh.polygons)
+                bpy.data.meshes.remove(mesh)
             bare = [o.name for o in bare if any(made[o] if o in made else baked[o].materials if o in baked else ())]
             if bare:
                 warnings.append(f"The instances on {_names(bare)} have no material, so they get the one of that object in the file. "
@@ -566,7 +625,7 @@ def real_instances(format, objects, apply_modifiers, warnings):
                         for i, material in enumerate(materials):
                             materials[i] = material or empty
             for obj, materials in made.items():
-                keys = format == "USD" and getattr(obj.data, "shape_keys", None)
+                keys = format == "USD" and own[obj][1]
                 if keys and len(keys.key_blocks) > 1:
                     still = "; its shape does not move in the file" if motion.changing_keys(keys) else ""
                     warnings.append(f"The shape keys of '{obj.name}' are not in the file, only its shape of now{still}: USD export cannot write "
@@ -581,15 +640,20 @@ def real_instances(format, objects, apply_modifiers, warnings):
 
 
 @contextlib.contextmanager
-def _unmodified(objects):
-    """Switch the modifiers off."""
-    shown = [m for o in objects for m in export_utils.live_modifiers(o)]
+def _unmodified(objects, armatures=False):
+    """Switch the modifiers off. armatures: also those, and the deforming parents."""
+    shown = [m for o in objects for m in (o.modifiers if armatures else export_utils.live_modifiers(o)) if m.show_viewport]
+    parents = [(o, o.parent_type) for o in objects if armatures and o.parent_type in {'ARMATURE', 'LATTICE', 'CURVE'}]
     try:
+        for obj, _kind in parents:
+            obj.parent_type = 'OBJECT'
         for mod in shown:
             mod.show_viewport = False
         bpy.context.view_layer.update()
         yield
     finally:
+        for obj, kind in parents:
+            obj.parent_type = kind
         for mod in shown:
             mod.show_viewport = True
 
@@ -620,7 +684,7 @@ def _slots_as(obj, materials, bake_keys=False):
     data, name = obj.data, obj.data.name
     kept = getattr(obj, "active_shape_key_index", 0), obj.active_material_index, [(s.link, s.material) for s in obj.material_slots]
     if bake_keys:       # shape_key_clear() on a copy leaves a broken data-block in Blender 4
-        with _unmodified([obj]):
+        with _unmodified([obj], armatures=True):
             graph = bpy.context.evaluated_depsgraph_get()
             copy = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), preserve_all_data_layers=True, depsgraph=graph)
         for key, value in data.items():

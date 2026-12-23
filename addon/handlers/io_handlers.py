@@ -533,20 +533,22 @@ def _export(filepath, format, apply_modifiers, object_names=None, together=()):
             with contextlib.ExitStack() as stack:
                 moves = stack.enter_context(export_files.moving(written)) if format == "USD" else \
                     stack.enter_context(export_files.own_actions(written, reply["warnings"])) if format == "FBX" else {}
-                alone = export_files.hides_curves()
-                there = stack.enter_context(export_files.real_instances(format, written, apply_modifiers, reply["warnings"]))
+                alone, usd = export_files.hides_curves(), {}
+                there = stack.enter_context(export_files.real_instances(format, written, apply_modifiers, reply["warnings"], usd))
                 if format == "ABC" and there != written and alone and "visible_objects_only" in has:
                     options["visible_objects_only"] = True
                 if format in ("USD", "ABC"):
                     stack.enter_context(export_files.unique_names(format, there, unicode, reply["warnings"]))
                 if format == "PLY":
                     stack.enter_context(export_files.flipped_mirrors(written, apply_modifiers, reply["warnings"]))
-                options |= {**moves, **stack.enter_context(export_files.pictures(format, there, path, reply["warnings"]))}
+                options |= {**moves, **usd.get("options", {}), **stack.enter_context(export_files.pictures(format, there, path, reply["warnings"]))}
                 folder = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.dirname(real))) if by_file else None
                 target = os.path.join(folder, f"file.{format.lower()}") if by_file else path
                 result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
                 if 'FINISHED' not in result:
                     raise RuntimeError("Blender cancelled the export.")
+                if usd and os.path.exists(target):
+                    export_files.tell_copies(target, usd["copies"], unicode, reply["warnings"])
                 if by_file:
                     if _is_empty(format, target):
                         raise ValueError(nothing or " ".join([
