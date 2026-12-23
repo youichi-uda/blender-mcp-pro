@@ -1,9 +1,11 @@
 import contextlib
+import re
 
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 from . import checks, export_utils
+from .animation import _own_curves
 
 
 # ------------------------------------------------------------------ shared with the other object tools
@@ -26,9 +28,31 @@ def _parent_space(obj):
     """The matrix that comes before the object's own location, rotation and scale."""
     if not obj.parent:
         return Matrix()
-    if obj.parent_type == 'OBJECT' and not (obj.parent.type == 'CURVE' and obj.parent.data.use_path):
+    if obj.parent_type in {'ARMATURE', 'LATTICE'} or obj.parent_type == 'OBJECT' and not _on_path(obj):
         return world_matrix(obj.parent) @ obj.matrix_parent_inverse
+    bone = _bone_of(obj)
+    if bone and not is_evaluated(obj):
+        return world_matrix(obj.parent) @ bone.matrix @ Matrix.Translation((0, bone.bone.length, 0)) @ obj.matrix_parent_inverse
     return obj.matrix_world @ obj.matrix_basis.inverted_safe()
+
+
+def _on_path(obj):
+    return obj.parent.type == 'CURVE' and obj.parent.data.use_path
+
+
+def _bone_of(obj):
+    """The pose bone that holds the object, or None. Not for "Relative Parenting", which works in another way."""
+    bone = obj.parent.pose.bones.get(obj.parent_bone) if obj.parent_type == 'BONE' and obj.parent.pose else None
+    return None if bone and bone.bone.use_relative_parent else bone
+
+
+def place_is_known(obj):
+    """False where world_matrix() can only give an old place: not calculated, and on a point, a path or an uncalculated rig."""
+    if not obj.parent or is_evaluated(obj):
+        return True
+    if obj.parent_type == 'BONE':
+        return bool(_bone_of(obj)) and is_evaluated(obj.parent)
+    return obj.parent_type not in {'VERTEX', 'VERTEX_3'} and not _on_path(obj) and place_is_known(obj.parent)
 
 
 def world_matrix(obj):
@@ -36,6 +60,14 @@ def world_matrix(obj):
     if is_evaluated(obj):
         return obj.matrix_world.copy()
     return _parent_space(obj) @ obj.matrix_basis
+
+
+def set_world_matrix(obj, world):
+    """Like obj.matrix_world = world, also for an object that Blender does not calculate. Update the view layer first."""
+    if is_evaluated(obj):
+        obj.matrix_world = world
+    else:
+        obj.matrix_basis = _parent_space(obj).inverted_safe() @ world
 
 
 def from_parent(obj):
@@ -174,7 +206,12 @@ def _pointers(struct):
     found = [(p.identifier, getattr(struct, p.identifier)) for p in struct.bl_rna.properties if p.type == 'POINTER' and p.identifier != "rna_type"]
     found += [("targets", target.target) for target in getattr(struct, "targets", ())]
     if getattr(struct, "type", "") == 'NODES':
-        found += [(key, value) for key, value in struct.items() if isinstance(value, bpy.types.ID)]
+        inputs = getattr(getattr(struct, "properties", None), "inputs", None)       # Blender 5.2: no custom properties any more
+        if inputs is None:
+            found += [(key, value) for key, value in struct.items() if isinstance(value, bpy.types.ID)]
+        else:
+            found += [(p.identifier, getattr(getattr(inputs, p.identifier), "value", None)) for p in inputs.bl_rna.properties
+                      if p.type == 'POINTER' and p.identifier != "rna_type"]
     return found
 
 
@@ -223,6 +260,22 @@ def lost_by_users(gone):
 
 
 # ------------------------------------------------------------------ join
+def _curve_note(target, others):
+    """Joined curves all get the settings of the first one. Blender only evens out two different bevel depths."""
+    lost = []
+    for obj in others:
+        a, b = target.data, obj.data
+        names = [key for key in ("dimensions", "extrude", "offset", "bevel_object", "taper_object") if getattr(a, key) != getattr(b, key)]
+        if b.bevel_depth and not a.bevel_depth:
+            names.append("bevel_depth")
+        if names:
+            lost.append(f"'{obj.name}' ({', '.join(names)})")
+    if not lost:
+        return None
+    return (f"These have other curve settings than '{target.name}' and got its settings, so their thickness, height or fill can be gone: "
+            f"{'; '.join(lost)}. Undo and put the curve with the right settings first in object_names, or convert them to meshes before joining.")
+
+
 def _draw_uv(mesh):
     """The UV map that a render uses, or None."""
     return next((layer for layer in mesh.uv_layers if layer.active_render), None)
@@ -367,6 +420,37 @@ def _physics_collections():
     return [col for world in worlds for col in (world.collection, world.constraints) if col]
 
 
+def _own_copy(obj, copy):
+    """The object that is a copy of *obj* and that nothing but *copy* could belong to, or None when that is not clear."""
+    stem = re.sub(r"\.\d{3,}$", "", obj.name)
+    found = [o for o in bpy.data.objects if o not in (obj, copy) and o.type == obj.type and o.name > obj.name
+             and re.fullmatch(re.escape(stem) + r"\.\d{3,}", o.name)
+             and (obj.type != 'ARMATURE' or o.data.bones.keys() == obj.data.bones.keys())]
+    if len(found) > 1:
+        used = {o.parent for o in bpy.data.objects} | {m.object for o in bpy.data.objects for m in o.modifiers if m.type == 'ARMATURE'}
+        found = [o for o in found if o not in used]
+    return found[0] if len(found) == 1 else None
+
+
+def _follows_note(new_obj):
+    """None, or the sentence that says that a copy still belongs to the parent or the rig of the original."""
+    rigs = {m.object: m.name for m in new_obj.modifiers if m.type == 'ARMATURE' and m.object}
+    parent, on = new_obj.parent, new_obj.parent_type
+    leader = next(iter(rigs), parent)
+    if leader is None:
+        return None
+    links = ([f"its Armature modifier '{rigs[leader]}' uses it"] if rigs else []) + (
+        [f"it is on its bone '{new_obj.parent_bone}'" if on == 'BONE' else "it is its parent"] if parent == leader else [])
+    own = _own_copy(leader, new_obj)
+    to = repr(own.name) if own else f"<the copy of '{leader.name}'>"
+    steps = [f"set_modifier_param(object_name='{new_obj.name}', modifier_name='{rigs[leader]}', param='object', value={to})"] if rigs else []
+    if parent == leader:
+        steps.append(f"set_parent(child='{new_obj.name}', parent={to})" if on == 'OBJECT'
+                     else f"set the parent to {to} with execute_python (keep parent_type and parent_bone)")
+    first = "" if own else f"duplicate_object(name='{leader.name}') if it has no copy yet, then "
+    return f"'{new_obj.name}' still follows '{leader.name}': {' and '.join(links)}. To make it follow a copy: {first}{' and '.join(steps)}."
+
+
 def duplicate_object(name, linked=False):
     """Duplicate an object, optionally as a linked duplicate."""
     obj = bpy.data.objects.get(name)
@@ -390,6 +474,7 @@ def duplicate_object(name, linked=False):
     if new_obj.animation_data and new_obj.animation_data.action:
         warnings.append(f"Both objects play the action '{new_obj.animation_data.action.name}': "
                         "changing its keyframes changes both.")
+    warnings.append(_follows_note(new_obj))
     reply = {
         "original": name,
         "new_name": new_obj.name,
@@ -447,6 +532,22 @@ def set_transform(name, location=None, rotation=None, scale=None):
        + [_offset_note(obj, location, rotation is not None or scale is not None), linked_note(obj)] if asked else [])
 
 
+def _off_animation(obj):
+    """The object or the parent of it that is not where its keyframes put it at this frame, or None."""
+    scene = bpy.context.scene
+    while obj:
+        ad = obj.animation_data
+        if ad and ad.action and ad.action_blend_type == 'REPLACE' and ad.action_influence == 1 and not ad.use_tweak_mode:
+            for fc in _own_curves(obj):
+                if fc.data_path not in export_utils._TRANSFORM_PROPS or fc.mute or fc.is_empty or getattr(fc.group, "mute", False):
+                    continue
+                now, keyed = getattr(obj, fc.data_path)[fc.array_index], fc.evaluate(scene.frame_current_final)
+                if abs(now - keyed) > 1e-4 * max(1.0, abs(keyed)):
+                    return obj
+        obj = obj.parent
+    return None
+
+
 def set_parent(child, parent):
     """Set a parent-child relationship between two objects. The child stays where it is."""
     child_obj = bpy.data.objects.get(child)
@@ -481,10 +582,13 @@ def set_parent(child, parent):
     child_obj.parent_type = 'OBJECT'
     child_obj.matrix_parent_inverse = to_parent.inverted() @ space
 
+    off, now = _off_animation(parent_obj), bpy.context.scene.frame_current
     return checks.with_warnings({
         "child": child_obj.name,
         "parent": parent_obj.name,
-    }, [_moved(child_obj, before, "constraints act on it"), linked_note(child_obj)])
+    }, [_moved(child_obj, before, "constraints act on it"), linked_note(child_obj),
+        off and f"'{off.name}' is not where its keyframes put it at frame {now}, so '{child}' moves with it at the next frame change. "
+                f"To keep '{child}' here: clear_parent(name='{child}'), set_frame(frame={now}), then set_parent again."])
 
 
 def clear_parent(name, keep_transform=True):
@@ -533,8 +637,12 @@ def create_collection(name):
     }, [checks.differs("name", name, collection.name)])
 
 
+def _scenes_of(obj):
+    return [s.name for s in bpy.data.scenes if any(o == obj for o in s.objects)]
+
+
 def move_to_collection(object_name, collection_name):
-    """Move an object to a target collection, unlinking from all current collections."""
+    """Move an object to a target collection, out of the others of this scene (and of the scenes that show the target)."""
     obj = bpy.data.objects.get(object_name)
     if not obj:
         return {"error": f"Object '{object_name}' not found"}
@@ -550,15 +658,29 @@ def move_to_collection(object_name, collection_name):
 
     layer = bpy.context.view_layer
     was_seen, was_listed = obj.visible_get(), layer.objects.get(object_name) == obj
+    shown_in = _scenes_of(obj)
+    here = set()        # the collections of the scenes that this move is about
+    for scene in bpy.data.scenes:
+        inside = {scene.collection, *scene.collection.children_recursive}
+        if scene == bpy.context.scene or target in inside:
+            here |= inside
     # first the new collection: an object that is in none loses its selection
     if target not in obj.users_collection:
         target.objects.link(obj)
     for col in list(obj.users_collection):
-        if col != target and col not in physics:
+        if col in here and col != target and col not in physics:
             col.objects.unlink(obj)
 
     layer.update()
     warnings = []
+    now_in = _scenes_of(obj)
+    lost = [name for name in shown_in if name not in now_in and name != bpy.context.scene.name]
+    if lost:
+        warnings.append(f"'{object_name}' is gone from other scenes too, because they share the collection it was in: {', '.join(lost)}.")
+    loose = [col.name for col in obj.users_collection if col not in here and col not in physics
+             and not any(col in {s.collection, *s.collection.children_recursive} for s in bpy.data.scenes)]
+    if loose:
+        warnings.append(f"'{object_name}' also stays in {', '.join(loose)}, which no scene holds: collection instances can show it.")
     if was_listed and layer.objects.get(object_name) != obj:
         warnings.append(f"'{object_name}' is not in the current view layer any more: '{collection_name}' is excluded "
                         "or belongs to another scene.")
@@ -568,6 +690,23 @@ def move_to_collection(object_name, collection_name):
         "object": obj.name,
         "collection": target.name,
     }, warnings)
+
+
+def _weights_note(target, others):
+    """None, or the sentence that names what will not follow the rig of the object that it is joined to."""
+    rig = next((m.object for m in target.modifiers if m.type == 'ARMATURE' and m.object and m.use_vertex_groups and not m.use_bone_envelopes), None)
+    if not rig or target.type != 'MESH':
+        return None
+    bones = {b.name for b in rig.data.bones if b.use_deform}
+    still = []
+    for obj in others:
+        groups = {g.index for g in obj.vertex_groups if g.name in bones}
+        if not groups or any(not any(g.weight > 0 and g.group in groups for g in v.groups) for v in obj.data.vertices):
+            still.append(obj.name)
+    if not still:
+        return None
+    return (f"{export_utils._names(still)} had vertices without weights for the bones of '{rig.name}': they stay behind when it moves. "
+            f"Undo, call parent_mesh_to_armature(mesh_name=..., armature_name='{rig.name}') for each, then join again.")
 
 
 def join_objects(object_names):
@@ -648,7 +787,8 @@ def join_objects(object_names):
         target.data = target.data.copy()
         warnings.append(f"'{target.name}' shared its data with {', '.join(sharing)} and got its own copy, "
                         "so those did not change.")
-    live = [m.name for m in target.modifiers if m.show_viewport or m.show_render]
+    warnings.append(_weights_note(target, others))
+    live = [m.name for m in target.modifiers if (m.show_viewport or m.show_render) and m.type != 'ARMATURE']
     if live:
         warnings.append(f"The modifiers of '{target.name}' ({', '.join(live)}) act on everything that was joined to it now. "
                         "Undo and call apply_modifier first if they should not.")
@@ -662,6 +802,8 @@ def join_objects(object_names):
         return obj.data
 
     uv = color = None
+    if target.type == 'CURVE':
+        warnings.append(_curve_note(target, others))
     if target.type == 'MESH':
         warnings.append(_colour_note(target, others))
         color = next(filter(None, (_draw_color(o.data) for o in objects)), None)

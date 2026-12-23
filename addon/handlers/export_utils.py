@@ -496,6 +496,7 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
     commit() to finish or rollback() to undo. On an error everything is rolled
     back and TransformError is raised.
     """
+    from .objects import is_evaluated, place_is_known, set_world_matrix, world_matrix
     levels = {}     # number of parents -> objects
     state = AppliedTransforms()
     for obj in dict.fromkeys(objects):
@@ -535,12 +536,18 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             if not todo:
                 continue
             bpy.context.view_layer.update()
-            sheared = [child for obj in todo for child in obj.children if _sheared(child.matrix_world)]
+            children = [(child, world_matrix(child)) for obj in todo for child in obj.children]
+            for child, _world in children:
+                if not place_is_known(child):
+                    raise TransformError(f"'{child.name}' is parented to '{child.parent.name}' and Blender does not calculate where it is, "
+                                         "because it is disabled, excluded or in another scene. Show it first.")
+            sheared = [child for child, world in children if _sheared(world)]
+            # Blender keeps children in place with the matrix it calculated last, which is an old one or none for these
+            unseen = [(child, world) for child, world in children if child not in sheared and not is_evaluated(child)]
             below = {}      # depth -> [(object, its world matrix)] of the sheared children and all below them
             for obj in dict.fromkeys(o for child in sheared for o in (child, *child.children_recursive)):
-                below.setdefault(len(_parents(obj)), []).append((obj, obj.matrix_world.copy()))
-            on_bones = [(child, child.matrix_world.copy()) for obj in todo if obj.type == 'ARMATURE'
-                        for child in obj.children if child.parent_type == 'BONE']
+                below.setdefault(len(_parents(obj)), []).append((obj, world_matrix(obj)))
+            on_bones = [(child, world) for child, world in children if child.parent.type == 'ARMATURE' and child.parent_type == 'BONE']
             for obj in todo:
                 before = obj.matrix_basis.copy()
                 mirrored = scale and obj.type == 'MESH' and obj.matrix_basis.determinant() < 0 and _winding(obj.data)
@@ -554,10 +561,10 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                 if _bends_normals(obj, before, obj.matrix_basis):
                     state.reshaded[obj.name] = True
                 state.applied.append(obj.name)
-            if on_bones:        # Blender keeps these in place with the bones as they were before
+            if on_bones or unseen:      # Blender keeps the ones on bones in place with the bones as they were before
                 bpy.context.view_layer.update()
-                for child, world in on_bones:
-                    child.matrix_world = world
+                for child, world in dict([*on_bones, *unseen]).items():
+                    set_world_matrix(child, world)
                 bpy.context.view_layer.update()
             for _depth, kept in sorted(below.items()):
                 for obj, world in kept:
@@ -573,12 +580,13 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
                                else "Include it in the objects") + ", or leave the transforms as they are")
                 bpy.context.view_layer.update()
                 for obj, world in kept:
-                    obj.matrix_world = world            # exact place; the shear is lost and goes into the mesh
+                    set_world_matrix(obj, world)        # exact place; the shear is lost and goes into the mesh
                 bpy.context.view_layer.update()
                 for obj, world in kept:
                     if obj.type == 'MESH':
-                        obj.data.transform(obj.matrix_world.inverted() @ world, shape_keys=True)
-                        if _bends_normals(obj, world, obj.matrix_world):
+                        now = world_matrix(obj)
+                        obj.data.transform(now.inverted() @ world, shape_keys=True)
+                        if _bends_normals(obj, world, now):
                             state.reshaded[obj.name] = True
         if state.applied and shapes:
             bpy.context.view_layer.update()

@@ -232,6 +232,14 @@ def remove_modifier(object_name, modifier_name):
             "message": f"Modifier '{modifier_name}' not found on '{object_name}'",
         }
 
+    if obj.override_library and modifier.is_override_data:
+        return {
+            "status": "error",
+            "message": f"Modifier '{modifier_name}' of '{object_name}' comes from the linked .blend file, so it would be back when this file "
+                       "is opened again. Set its show_viewport and show_render to False with set_modifier_param instead, or remove it in "
+                       "the linked file.",
+        }
+
     try:
         obj.modifiers.remove(modifier)
     except Exception as e:

@@ -29,7 +29,7 @@ def cleanup_scene(
         (remove_unused_node_groups, "node_groups", bpy.data.node_groups),
         (remove_unused_images, "images", bpy.data.images),
     ) if wanted]
-    removed = {key: 0 for key, _coll in kinds}
+    removed, names = {key: 0 for key, _coll in kinds}, {}
     if remove_empty_collections:
         removed["empty_collections"] = 0
 
@@ -39,12 +39,14 @@ def cleanup_scene(
         for key, coll in kinds:
             for item in list(coll):
                 if item.users == 0 and not (key == "images" and item.type in {'RENDER_RESULT', 'COMPOSITING'}):
+                    names.setdefault(key, []).append(item.name)
                     coll.remove(item)
                     removed[key] += 1
                     found = True
         if remove_empty_collections:
             for coll in list(bpy.data.collections):
                 if not coll.objects and not coll.children and not coll.use_fake_user and not coll.library:
+                    names.setdefault("empty_collections", []).append(coll.name)
                     bpy.data.collections.remove(coll)
                     removed["empty_collections"] += 1
                     found = True
@@ -54,6 +56,7 @@ def cleanup_scene(
     return {
         "status": "success",
         "removed": removed,
+        "removed_names": {key: found[:50] for key, found in names.items()},     # the first 50 of each
         "total_removed": total,
     }
 
@@ -163,9 +166,10 @@ def _pattern_changes(obj, turned):
 
 def _left_in_parents(objects, rotation, scale):
     """[(object, its parents outside the call)] of objects that are still turned or scaled in the world."""
+    from .objects import world_matrix
     found = []
     for obj in objects:
-        _place, turn, size = obj.matrix_world.decompose()
+        _place, turn, size = world_matrix(obj).decompose()
         parents = [p.name for p in export_utils._parents(obj) if p not in objects and export_utils._has_transform(p, False, rotation, scale)]
         if parents and (rotation and abs(turn.w) < 1 - 1e-6 or scale and any(abs(v - 1) > 1e-5 for v in size)):
             found.append((obj.name, parents))
