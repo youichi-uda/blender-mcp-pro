@@ -680,11 +680,12 @@ def _gltf_scope(objects, use_selection, one_scene=False):
             seen.add((collection, place))
             # Where the exporter starts: objects without a parent, and in child
             # collections also objects whose parent is in another collection
-            # (with use_selection only if they are selected).
+            # (with use_selection only if they are selected; 5.3: all of these).
             members = [o for o in collection.all_objects if o.parent is None]
-            members += [o for c in collection.children_recursive for o in c.objects
+            anywhere = bpy.app.version >= (5, 3)
+            members += [o for c in ([collection] if anywhere else []) + list(collection.children_recursive) for o in c.objects
                         if o.parent and o.parent.users_collection[:1] != o.users_collection[:1]
-                        and (not use_selection or o.select_get(view_layer=place[1]))]
+                        and (anywhere or not use_selection or o.select_get(view_layer=place[1]))]
             visited = set()
             while members:
                 member = members.pop()

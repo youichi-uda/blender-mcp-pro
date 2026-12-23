@@ -218,10 +218,13 @@ def _old_pictures(existing):
 
 def _is_older(image):
     path = bpy.path.abspath(image.filepath, library=image.library)
-    if image.source != 'FILE' or image.packed_file or not os.path.isfile(path):
+    if image.source != 'FILE' or not os.path.isfile(path):
         return False
     if image.is_dirty:
         return True
+    if image.packed_file:
+        with open(path, "rb") as f:
+            return f.read() != image.packed_file.data
     new = bpy.data.images.load(path)
     try:
         if tuple(new.size) != tuple(image.size) or new.channels != image.channels:
@@ -533,13 +536,14 @@ def _export(filepath, format, apply_modifiers, object_names=None, together=()):
             if format == "USD" and unicode:
                 options["allow_unicode"] = True
             with contextlib.ExitStack() as stack:
+                moves = stack.enter_context(export_files.moving(written)) if format == "USD" else \
+                    stack.enter_context(export_files.own_actions(written, reply["warnings"])) if format == "FBX" else {}
+                there = stack.enter_context(export_files.real_instances(format, written, apply_modifiers, reply["warnings"]))
                 if format in ("USD", "ABC"):
-                    stack.enter_context(export_files.unique_names(format, written, unicode, reply["warnings"]))
-                if format == "USD":
-                    options |= stack.enter_context(export_files.moving(written))
+                    stack.enter_context(export_files.unique_names(format, there, unicode, reply["warnings"]))
                 if format == "PLY":
                     stack.enter_context(export_files.flipped_mirrors(written, apply_modifiers, reply["warnings"]))
-                options |= stack.enter_context(export_files.pictures(format, written, path, reply["warnings"]))
+                options |= {**moves, **stack.enter_context(export_files.pictures(format, there, path, reply["warnings"]))}
                 folder = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.dirname(real))) if by_file else None
                 target = os.path.join(folder, f"file.{format.lower()}") if by_file else path
                 result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
@@ -574,6 +578,9 @@ def _export(filepath, format, apply_modifiers, object_names=None, together=()):
         reply["warnings"].append(f"The file holds {format} data, but its name ends in {os.path.splitext(path)[1]}. "
                                  "Other programs may refuse it.")
     result = {"status": "success", "filepath": filepath, "saved_to": path, "format": format}
+    note = export_files.together_note(written, format)
+    if note:
+        result["note"] = note
     if before:
         result["replaced_existing"] = True
     if by_name:

@@ -86,7 +86,12 @@ def unique_names(format, objects, unicode, warnings):
 # ============================================================
 
 def _materials(objects):
-    return list(dict.fromkeys(s.material for o in objects for s in o.material_slots if s.material))
+    found = [s.material for o in objects for s in o.material_slots]
+    made = [o for o in objects if o.type == 'MESH' and any(m.type == 'NODES' for m in export_utils.live_modifiers(o))]
+    if made:        # nodes can bring materials of other objects
+        graph = bpy.context.evaluated_depsgraph_get()
+        found += [m.original for o in made for m in o.evaluated_get(graph).data.materials if m]
+    return list(dict.fromkeys(m for m in found if m))
 
 
 def _trees(materials):
@@ -224,7 +229,13 @@ def pictures(format, objects, path, warnings):
             os.makedirs(place)
             return _write_picture(image, place, _stem(image))
         files = {image: file for i, image in enumerate(lost) if (file := written(image, os.path.join(temp, str(i))))}
-        if format == "FBX":
+        if format == "FBX":     # all pictures go into the file, and it tells them apart by their file names
+            taken, place = {}, os.path.join(temp, "names")
+            os.makedirs(place)
+            for image in [i for i in nodes if i not in files] + list(files):
+                file = files.get(image) or _on_disk(image)
+                if os.path.isfile(file) and (name := _free_name(file, place, taken)) != os.path.basename(file):
+                    files[image] = shutil.copyfile(file, os.path.join(place, name))
             with _shown_from(nodes, files):
                 yield {"path_mode": 'COPY', "embed_textures": True} if files else {}
             return
@@ -340,6 +351,142 @@ def place_gltf(source, target, warnings):
 
 
 # ============================================================
+# Geometry Nodes instances
+# ============================================================
+
+_POINT_LIMIT = 5_000_000
+_CURVES = {'CURVE', 'FONT', 'SURFACE'}
+
+
+def _instance_points(owners):
+    """{object: points of its instances when they are real geometry}."""
+    points = dict.fromkeys(owners, 0)
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+        if inst.is_instance and inst.parent and inst.parent.original in points and inst.object.type == 'MESH':
+            points[inst.parent.original] += len(inst.object.data.vertices)
+    return points
+
+
+_MAKES_INSTANCES = {"GeometryNodeInstanceOnPoints", "GeometryNodeGeometryToInstance", "GeometryNodeCollectionInfo", "GeometryNodeObjectInfo",
+                    "GeometryNodeStringToCurves"}
+
+
+def _makes_instances(tree, seen=()):
+    return tree is not None and tree not in seen and any(
+        n.bl_idname in _MAKES_INSTANCES or _makes_instances(getattr(n, "node_tree", None), (*seen, tree)) for n in tree.nodes if not n.mute)
+
+
+def _in_collections(objects):
+    """Objects inside of collection instances whose nodes make instances."""
+    todo, seen = [o.instance_collection for o in objects if o.instance_type == 'COLLECTION' and o.instance_collection], set()
+    while todo:
+        collection = todo.pop()
+        if collection not in seen:
+            seen.add(collection)
+            todo += [o.instance_collection for o in collection.all_objects if o.instance_type == 'COLLECTION' and o.instance_collection]
+    return sorted({o for c in seen for o in c.all_objects if (o.type in _CURVES or o.type == 'MESH')
+                   and any(m.type == 'NODES' and _makes_instances(m.node_group) for m in export_utils.live_modifiers(o))}, key=lambda o: o.name)
+
+
+@contextlib.contextmanager
+def real_instances(format, objects, apply_modifiers, warnings):
+    """Geometry Nodes instances as real geometry while the exporter runs. Yields the objects to write.
+
+    FBX leaves instances out. USD and Alembic write the object itself in the place of each instance. OBJ is right for meshes;
+    with curves it crashes Blender.
+    """
+    if format not in ("FBX", "USD", "ABC", "OBJ"):
+        yield objects
+        return
+    inside = [] if format == "FBX" and apply_modifiers is False else _in_collections(objects)
+    curves = [o.name for o in inside if o.type != 'MESH']
+    if curves and format == "OBJ":
+        raise ValueError(f"Blender crashes when it writes a collection instance with {_names(curves)} to OBJ, because Geometry Nodes put instances "
+                         "on these curves. Use GLB, or make the collection instance real first (bpy.ops.object.duplicates_make_real).")
+    inside = [o for o in inside if o.type == 'MESH' and not o.library and not o.override_library and o not in objects] if format != "OBJ" else []
+    if curves:
+        warnings.append(f"Geometry Nodes instances of {_names(curves)}, inside of a collection instance, are not right in the file. Use GLB, or make "
+                        "the collection instance real first (bpy.ops.object.duplicates_make_real).")
+    nodes = [o for o in objects if (o.type in _CURVES or o.type == 'MESH' and format != "OBJ")
+             and any(m.type == 'NODES' for m in export_utils.live_modifiers(o))]
+    if format == "FBX" and apply_modifiers is False or not nodes and not inside:
+        yield objects
+        return
+    layer = bpy.context.view_layer
+    scope = {o: [(bpy.context.scene, layer)] for o in nodes}
+    counts = export_utils._instances(nodes, scope)
+    if not counts and not inside:
+        yield objects
+        return
+    if format == "OBJ" and apply_modifiers is False:
+        hidden = [m for o in counts for m in export_utils.live_modifiers(o) if m.type == 'NODES']
+        try:
+            for mod in hidden:
+                mod.show_viewport = False
+            layer.update()
+            yield objects
+        finally:
+            for mod in hidden:
+                mod.show_viewport = True
+        return
+    holders = [o for o in objects if o.instance_type == 'COLLECTION'] if inside else []
+    big = {o: n for o, n in _instance_points([*counts, *holders]).items() if n > _POINT_LIMIT}
+    if big:
+        raise ValueError(f"The Geometry Nodes instances of {_names(o.name for o in big)} would become {sum(big.values()):,} points, because {format} "
+                         "export cannot write instances. Lower their number (density, count).")
+    local = [o for o in counts if not o.library and not o.override_library]
+    linked = [o.name for o in counts if o not in local]
+    if linked and format == "OBJ":
+        raise ValueError(f"Blender crashes when it writes the Geometry Nodes instances of the curve {_names(linked)} to OBJ. It is linked from "
+                         "another file: make it local, or leave it out.")
+    if linked:
+        warnings.append(f"Geometry Nodes instances of {_names(linked)} are not right in the file: the object is linked from another .blend "
+                        "file. Make it local first.")
+    replace = [o for o in local if o.type != 'MESH' and format != "FBX"]        # these exporters write the curve, not what nodes make of it
+    if local or inside:
+        warnings.append("Geometry Nodes instances were written as part of their object: "
+                        + ", ".join([f"'{o.name}' ({counts[o]} instances)" for o in local[:10]] + [f"'{o.name}'" for o in inside[:10]]) + ".")
+    group, stand_ins = export_utils._realize_group(), {}
+    baked = export_utils._bake_meshes(replace, scope)
+    with contextlib.ExitStack() as stack:
+        try:
+            for obj in [*local, *inside]:
+                if obj not in replace:
+                    stack.enter_context(export_utils._realized(obj, group))
+            for obj in replace:
+                stand_ins[obj] = _stand_in(obj, baked[obj])
+            layer.update()
+            yield [stand_ins[o][0] if o in stand_ins else o for o in objects]
+        finally:
+            stack.close()
+            for obj, (new, name, view, render, selected) in stand_ins.items():
+                bpy.data.objects.remove(new)
+                obj.name, obj.hide_viewport, obj.hide_render = name, view, render
+                layer.update()
+                obj.select_set(selected)
+            bpy.data.batch_remove(list(baked.values()))
+            bpy.data.node_groups.remove(group)
+            layer.update()
+
+
+def _stand_in(obj, mesh):
+    """A mesh object in the place of a curve, which is hidden meanwhile."""
+    name, world, selected = obj.name, obj.matrix_world.copy(), obj.select_get()
+    kept = (name, obj.hide_viewport, obj.hide_render, selected)
+    obj.name = "Export_Original"
+    new = bpy.data.objects.new(name, mesh)
+    for collection in obj.users_collection:
+        collection.objects.link(new)
+    new.parent, new.parent_type, new.parent_bone = obj.parent, obj.parent_type, obj.parent_bone
+    new.matrix_parent_inverse = obj.matrix_parent_inverse
+    bpy.context.view_layer.update()
+    new.matrix_world = world
+    new.select_set(selected)
+    obj.hide_viewport = obj.hide_render = True
+    return new, *kept
+
+
+# ============================================================
 # Mirrored objects in PLY
 # ============================================================
 
@@ -359,7 +506,7 @@ def flipped_mirrors(objects, apply_modifiers, warnings):
     """PLY export keeps the order of the corners, so a negative scale turns the faces inside out. Turn them around before."""
     mirrored = [o for o in objects if o.type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'META'} and o.matrix_world.determinant() < 0]
     can = [o for o in mirrored if o.type == 'MESH' and not o.library and not o.override_library
-           and hasattr(bpy.types.NodeTree, "interface")]
+           and bpy.app.version >= (4, 0)]
     rest = [o.name for o in mirrored if o not in can]
     if rest:
         warnings.append(f"The faces of {_names(rest)} point inward in the file: PLY export does not turn them around for a negative scale. "
@@ -522,13 +669,100 @@ def moving(objects):
             scene.frame_set(current[0], subframe=current[1])
 
 
+def _strips(obj):
+    animation = obj.animation_data
+    return [s for t in animation.nla_tracks if not t.mute for s in t.strips if s.action and not s.mute] if animation else []
+
+
+def _plain(strip):
+    """The strip plays its action as it is."""
+    first, last = strip.action.frame_range
+    return (strip.repeat == strip.scale == 1 and not strip.use_reverse and not strip.use_animated_influence
+            and not strip.use_animated_time and strip.blend_type == 'REPLACE' and not strip.blend_in and not strip.blend_out
+            and abs(strip.action_frame_start - first) < 1e-3 and abs(strip.action_frame_end - last) < 1e-3)
+
+
+@contextlib.contextmanager
+def own_actions(objects, warnings):
+    """FBX export plays every action of the file on every object where its channels exist, so a wheel gets the motion of the door too.
+
+    While it runs, actions of objects get a channel that only their own objects have. Actions of bones stay as they are: with
+    them a rig gets a clip for each. Yields options for the exporter.
+    """
+    animated = [o for o in objects if o.animation_data]
+    guards, props, unsure = [], [], []
+    for action in bpy.data.actions:
+        paths = [c.data_path for c in _get_fcurves(action)]
+        if not paths or any(p.startswith("pose.bones[") for p in paths) or 'OBJECT' not in export_utils._action_kinds(action):
+            continue
+        fits = [o for o in animated if export_utils._fits(o, action)]
+        made_for = {s.name_display for s in getattr(action, "slots", ()) if s.target_id_type == 'OBJECT'}
+        own = [o for o in fits if o.animation_data.action == action or any(s.action == action for t in o.animation_data.nla_tracks for s in t.strips)]
+        own += [o for o in fits if o not in own and o.name in made_for]
+        if len(own) == len(fits):
+            continue
+        if not own and len(fits) == 1 and not made_for:
+            continue
+        if action.library or not own and not made_for:
+            unsure.append(action.name)
+            continue
+        guards.append((action, own))
+    strips = [s for o in animated for s in _strips(o)]
+    twice = strips and all(_plain(s) for s in strips) and not _still(objects)
+    try:
+        for i, (action, own) in enumerate(guards):
+            name = f"export_owner_{i}"
+            for obj in own:
+                if not obj.library:
+                    obj[name] = 0.0
+                    props.append((obj, name))
+        added = []
+        for i, (action, own) in enumerate(guards):
+            for curves in [c for _slot, c in export_utils._curve_groups(action) if len(c)]:
+                added.append((curves, curves.new(f'["export_owner_{i}"]')))
+        yield {"bake_anim_use_nla_strips": False} if twice else {}      # or each is in the file two times
+    finally:
+        for curves, curve in added:
+            curves.remove(curve)
+        for obj, name in props:
+            del obj[name]
+    if unsure:
+        warnings.append(f"Action {_names(unsure)} is on every animated object in the file, because Blender does not know which one it was made for "
+                        "and FBX export plays it on all that it fits. Assign it to its object, or delete it if it is not needed.")
+
+
+def together_note(objects, format):
+    """A sentence when things that move at the same time are in clips of their own, or None."""
+    if format not in ("GLTF", "GLB", "FBX"):
+        return None
+    clips = {}
+    for obj in objects:
+        for block in (obj, getattr(obj.data, "shape_keys", None) if format != "FBX" else None):
+            animation = getattr(block, "animation_data", None)
+            if animation and animation.action and any(_changes(c) for c in _curves(block)):
+                clips.setdefault(animation.action.name, obj.name)
+    if len(clips) < 2:
+        return None
+    return (f"What moves at the same time is in {len(clips)} clips: " + ", ".join(f"'{a}' ({o})" for a, o in list(clips.items())[:10])
+            + ". Play them together in the engine.")
+
+
 def still_objects(objects, format):
     """A sentence about objects that move in Blender and not in a glTF or FBX file, or None."""
     if format not in ("GLTF", "GLB", "FBX"):
         return None
-    if format == "FBX" and any(s.action and not s.mute for o in objects if o.animation_data
-                               for t in o.animation_data.nla_tracks if not t.mute for s in t.strips):
+    if format == "FBX" and any(_strips(o) for o in objects):
         return None         # each strip is written with everything that moves meanwhile
+    found = _still(objects)
+    if not found:
+        return None
+    more = f" and {len(found) - 10} more" if len(found) > 10 else ""
+    return (f"These move in Blender but not in the file, because {format} export writes only keyframes: {', '.join(found[:10])}{more}. "
+            "Bake the motion to keyframes first (bpy.ops.nla.bake with visual_keying=True, bpy.ops.rigidbody.bake_to_keyframes); "
+            "for changing shapes use USD or ABC.")
+
+
+def _still(objects):
     motion, inside, found = Motion(), set(objects), []
     for obj in objects:
         why = motion.shape(obj)
@@ -538,12 +772,7 @@ def still_objects(objects, format):
                                              and f"its parent '{parent.name}', which is not in the file") or None
         if why:
             found.append(f"'{obj.name}' ({why})")
-    if not found:
-        return None
-    more = f" and {len(found) - 10} more" if len(found) > 10 else ""
-    return (f"These move in Blender but not in the file, because {format} export writes only keyframes: {', '.join(found[:10])}{more}. "
-            "Bake the motion to keyframes first (bpy.ops.nla.bake with visual_keying=True, bpy.ops.rigidbody.bake_to_keyframes); "
-            "for changing shapes use USD or ABC.")
+    return found
 
 
 # ============================================================
@@ -659,6 +888,9 @@ def losses(format, objects, by_name, together=()):
         if hidden:
             out.append(f"{_names(hidden)}: hidden in Blender, but in the file, because {format} export of a whole scene writes hidden objects too. "
                        "To leave them out, name the objects you want in export_object().")
+    floor = [o.name for o in objects if re.fullmatch(r"Studio_Ground(\.\d+)?", o.name)] if not by_name else []
+    if floor:
+        out.append(f"{_names(floor)}, the floor of setup_studio_render(), is in the file too. To leave it out, name the objects you want in export_object().")
     unit = bpy.context.scene.unit_settings
     if abs(unit.scale_length - 1) > 1e-6 and unit.system != 'NONE' and format not in ("FBX", "DAE"):
         out.append(f"The Unit Scale of the scene is {unit.scale_length:g}, and {format} export does not use it: a length of 1 unit "
