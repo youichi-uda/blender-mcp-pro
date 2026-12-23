@@ -301,7 +301,7 @@ def setup_studio_render(
         floor = framing.floor_under(subject, corners or [center - dims / 2, center + dims / 2])
         if floor:
             warnings.append(f"The subject already stands on '{floor.name}', so no ground was added.")
-            if transparent_background and not floor.is_shadow_catcher:
+            if transparent_background and not floor.is_shadow_catcher and (subject or floor in left):     # else it can be the subject
                 warnings.append(f"'{floor.name}' is in the picture. For a cut-out hide it in renders, or make it a shadow catcher (is_shadow_catcher).")
             elif floor.is_shadow_catcher and not transparent_background:
                 warnings.append(f"'{floor.name}' is a shadow catcher: only shadows show on it.")

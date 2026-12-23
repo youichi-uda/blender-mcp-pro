@@ -735,7 +735,24 @@ def _can_be_copied(obj):
     return obj.type in _GEOMETRY_TYPES or (obj.type == 'EMPTY' and obj.instance_type == 'COLLECTION' and obj.instance_collection is not None)
 
 
-def _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal):
+def _only_copies(obj):
+    """The names of what the object shows when that is only instances, without a face of its own; else an empty list."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    shown = obj.evaluated_get(graph)
+    try:
+        mesh = shown.data if obj.type == 'MESH' else shown.to_mesh()
+        if mesh is not None and len(getattr(mesh, "polygons", ())):
+            return []
+    except RuntimeError:        # no mesh can be made of it
+        pass
+    finally:
+        if obj.type != 'MESH':
+            shown.to_mesh_clear()
+    return sorted({(inst.object.data or inst.object).name for inst in graph.object_instances
+                   if inst.is_instance and inst.parent and inst.parent.original == obj})
+
+
+def _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal, on_copies=False):
     # Create sockets
     try:
         ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
@@ -763,10 +780,6 @@ def _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_n
     distribute.location = (-200, 0)
     distribute.distribute_method = 'POISSON'
 
-    # Only the mesh itself gets points, not the copies that an earlier setup put on it.
-    only_mesh = ng.nodes.new('GeometryNodeSeparateComponents')
-    only_mesh.location = (-400, 0)
-
     instance_on = ng.nodes.new('GeometryNodeInstanceOnPoints')
     instance_on.location = (100, 0)
 
@@ -790,8 +803,14 @@ def _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_n
     _set_default(_sock(random_val.inputs, 'Max'), scale_max)
 
     # Connect nodes (by socket name, enabled sockets only)
-    ng.links.new(_sock(group_in.outputs, 'Geometry'), only_mesh.inputs[0])
-    ng.links.new(_sock(only_mesh.outputs, 'Mesh'), _sock(distribute.inputs, 'Mesh'))
+    surface = _sock(group_in.outputs, 'Geometry')
+    if not on_copies:
+        # Only the mesh itself gets points, not the copies that an earlier setup put on it.
+        only_mesh = ng.nodes.new('GeometryNodeSeparateComponents')
+        only_mesh.location = (-400, 0)
+        ng.links.new(surface, only_mesh.inputs[0])
+        surface = _sock(only_mesh.outputs, 'Mesh')
+    ng.links.new(surface, _sock(distribute.inputs, 'Mesh'))
     ng.links.new(_sock(group_in.outputs, 'Density'), _sock(distribute.inputs, 'Density Max'))
     ng.links.new(_sock(group_in.outputs, 'Seed'), _sock(distribute.inputs, 'Seed'))
     ng.links.new(_sock(group_in.outputs, 'Seed'), _sock(random_val.inputs, 'Seed'))
@@ -848,8 +867,9 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
     align_to_normal = checks.flag("align_to_normal", align_to_normal)
 
     others = _instance_count(obj)
+    copies = _only_copies(obj) if others else []
     modifier = _add_setup(obj, "Scatter", f"Scatter_{instance_object}",
-                          lambda ng: _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal))
+                          lambda ng: _scatter_nodes(ng, inst_obj, density, seed, scale_min, scale_max, align_to_normal, bool(copies)))
     if modifier is None:
         return {"status": "error", "message": f"Object '{object_name}' ({obj.type}) cannot have a Geometry Nodes modifier"}
 
@@ -861,7 +881,10 @@ def create_scatter_setup(object_name, instance_object, density=10.0, seed=0, sca
                         "apply the scale first if that is not wanted.")
     if instances == 0:
         warnings.append("The result shows no instances. The target needs faces, must be visible, and the density must not be too low for its area."
-                        + (" Instances of earlier modifiers get no copies; a Realize Instances node there makes them real faces." if others else ""))
+                        + (" Instances of earlier modifiers get no copies; a Realize Instances node there makes them real faces."
+                           if others and not copies else ""))
+    elif len(copies) > 1:
+        warnings.append(f"'{object_name}' has no faces of its own, only instances, so the new copies are on all of them: {', '.join(copies[:10])}.")
 
     return checks.with_warnings({
         "status": "ok",

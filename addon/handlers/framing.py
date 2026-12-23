@@ -28,14 +28,18 @@ def hidden_note(obj):
 
 
 def floor_under(subject, corners):
-    """The object whose upward face carries the subject (an instance: what makes it), or None.
+    """The floor that carries the subject (an instance: what makes it), or None. subject None: the 2 m around the origin.
 
-    The face has to be under most of the box of the subject, at its lowest point. subject None: the 2 m around the origin.
+    A face that looks up (or a sheet, either way) has to be under most of the box of the subject, at its lowest point, and
+    go on around it. So a part, a copy, a pedestal or the packing of the subject is none.
     """
     center, size = center_and_size(corners)
     low, slack = center.z - size.z / 2, 0.01 * max(size)
     points = [Vector((center.x + size.x * (i / 4 - 0.5) * 0.98, center.y + size.y * (j / 4 - 0.5) * 0.98, low + slack))
               for i in range(5) for j in range(5)]
+    under = len(points)
+    points += [Vector((center.x + i / 2 * max(size), center.y + j / 2 * max(size), low + slack))
+               for i in range(-2, 3) for j in range(-2, 3) if 2 in (abs(i), abs(j))]
     own = {subject, *subject.children_recursive} if subject else set()
     rendered = io_handlers._rendered_objects(bpy.context.view_layer.layer_collection)
     hits = {}
@@ -48,14 +52,17 @@ def floor_under(subject, corners):
         if any(min(c[i] for c in box) > center[i] + size[i] / 2 or max(c[i] for c in box) < center[i] - size[i] / 2 for i in (0, 1)) \
                 or min(c.z for c in box) > low + slack or max(c.z for c in box) < low - slack or abs(matrix.determinant()) < 1e-12:
             continue
+        sheet = max(c.z for c in box) - min(c.z for c in box) < slack
         inverse = matrix.inverted()
         down = inverse.to_3x3() @ Vector((0, 0, -1))
         for i, point in enumerate(points):
             hit, place, normal, _index = obj.ray_cast(inverse @ point, down)
-            if hit and (matrix @ place).z >= low - slack and abs((inverse.to_3x3().transposed() @ normal).normalized().z) > 0.9:
+            up = (inverse.to_3x3().transposed() @ normal).normalized().z if hit else 0
+            if hit and (matrix @ place).z >= low - slack and (abs(up) if sheet else up) > 0.9:
                 hits.setdefault(maker, set()).add(i)
-    best = max(hits, key=lambda o: len(hits[o]), default=None)
-    return best if best and len(hits[best]) > len(points) * 0.6 else None
+    floors = [o for o, seen in hits.items() if sum(i < under for i in seen) > under * 0.6
+              and sum(i >= under for i in seen) > (len(points) - under) * 0.6]
+    return max(floors, key=lambda o: len(hits[o]), default=None)
 
 
 def center_and_size(corners):

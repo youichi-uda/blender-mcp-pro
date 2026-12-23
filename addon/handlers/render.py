@@ -159,7 +159,7 @@ def _behind_note(scene, materials):
     if not names:
         return None
     return (f"EEVEE does not show the objects behind glass ({', '.join(names[:5])}). It needs scene.eevee.use_raytracing and "
-            "use_raytrace_refraction of the material; or render with CYCLES.")
+            "use_raytrace_refraction of the material; or render with CYCLES. Glass behind other glass shows only in CYCLES.")
 
 
 def _compositor_changes(scene):
@@ -311,7 +311,8 @@ def _picture_path(name, value):
         same = {image for image in bpy.data.images if image.source == 'FILE' and image.filepath_raw
                 and os.path.normcase(os.path.abspath(bpy.path.abspath(image.filepath_raw, library=image.library))) == os.path.normcase(path)}
         for image, users in bpy.data.user_map(subset=same).items() if same else ():
-            names = [u.name for u in users if not isinstance(u, (bpy.types.Screen, bpy.types.WindowManager))]
+            names = [u.name for u in users if not isinstance(u, (bpy.types.Screen, bpy.types.WindowManager))
+                     and not (isinstance(u, (bpy.types.Material, bpy.types.NodeTree)) and not u.users)]      # a leftover that nothing uses
             if names:
                 raise ValueError(f"{path} is the picture of the image '{image.name}', which {', '.join(sorted(names)[:5])} uses. Choose another name.")
     return path
@@ -459,8 +460,9 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
         catchers = [obj.name for obj in scene.objects if obj.is_shadow_catcher and not obj.hide_render]
         if catchers:
             frame.warnings.append(f"EEVEE shows {', '.join(catchers[:5])} as an ordinary object: only Cycles knows a shadow catcher.")
-    frame.warnings.append(_behind_note(scene, dict.fromkeys(slot.material for obj in scene.objects if not obj.hide_render
-                                                            for slot in obj.material_slots if slot.material)))
+    worn = {(obj, slot.material) for obj in scene.objects if not obj.hide_render for slot in obj.material_slots if slot.material}
+    glass = _behind_note(scene, sorted({mat for _obj, mat in worn}, key=lambda mat: mat.name))
+    frame.warnings.append(glass)
     if ext and ext not in _FORMAT_OF:
         frame.warnings.append(f"'{ext}' is no picture format these tools write, so the file is a PNG.")
     reply = {
@@ -476,6 +478,10 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
         if abs(old_x / old_y - scene.render.resolution_x / scene.render.resolution_y) > 0.01:
             reply["note"] += (" The picture has another shape than before, so objects that were framed can be cut off: "
                               "call frame_selected_objects again and render again.")
+    if not glass and "EEVEE" in scene.render.engine and hasattr(scene.eevee, "use_raytracing"):
+        clear = {mat for _obj, mat in worn if _glass(mat)}
+        if sum(mat in clear for _obj, mat in worn) > 1:
+            reply["note"] = " ".join(filter(None, (reply.get("note"), "EEVEE does not show glass behind other glass (a drink in a glass); CYCLES does.")))
     return checks.with_warnings(reply, frame.warnings)
 
 

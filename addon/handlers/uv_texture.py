@@ -272,25 +272,45 @@ def _is_black(image):
 
 
 def _uv_notes(obj):
-    """What a bake into the active UV map of obj loses: faces outside of the picture, and all but one of the faces at one place."""
+    """What a bake into the active UV map of obj loses: faces outside of the picture, and all but one of the faces at one place.
+
+    Returns (warnings, note): the note is for faces that only modifiers put on one place, which is how mirrored parts are made.
+    """
     import numpy
     name = obj.data.uv_layers.active.name
     mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data      # a Mirror or Array lays its copies on one place
     if not isinstance(mesh, bpy.types.Mesh) or not mesh.polygons or name not in mesh.uv_layers:
         mesh = obj.data
-    uv = numpy.empty(len(mesh.loops) * 2, dtype=numpy.float32)
-    mesh.uv_layers[name].data.foreach_get("uv", uv)
-    uv = numpy.nan_to_num(uv.reshape(-1, 2), posinf=9.0, neginf=-9.0)
-    notes, count = [], len(mesh.polygons)
+    uv = _uv_of(mesh, name)
+    warnings, note, count = [], None, len(mesh.polygons)
     corners = numpy.empty(count, dtype=numpy.int32)
     mesh.polygons.foreach_get("loop_total", corners)
     face = numpy.repeat(numpy.arange(count), corners)
     outside = len(numpy.unique(face[((uv < -1e-3) | (uv > 1.001)).any(axis=1)]))
     if outside:
-        notes.append(f"{outside} of {count} faces are outside of 0 to 1 in the UV map '{name}', at least in part, and are not baked there.")
+        warnings.append(f"{outside} of {count} faces are outside of 0 to 1 in the UV map '{name}', at least in part, and are not baked there.")
+    percent = _overlap(mesh, uv)
+    own = _overlap(obj.data, _uv_of(obj.data, name)) if percent and mesh != obj.data else percent
+    if own:
+        warnings.append(f"Faces overlap in the UV map '{name}' (about {own}% of the area in use). There the picture has only "
+                        "the face that was baked last. If every face needs its own place, call unwrap_uv with SMART_PROJECT first.")
+    elif percent:
+        note = f"The modifiers put several faces on one place in the UV map '{name}' (as a Mirror or Array does), so those share one picture."
+    return warnings, note
 
+
+def _uv_of(mesh, name):
+    import numpy
+    uv = numpy.empty(len(mesh.loops) * 2, dtype=numpy.float32)
+    mesh.uv_layers[name].data.foreach_get("uv", uv)
+    return numpy.nan_to_num(uv.reshape(-1, 2), posinf=9.0, neginf=-9.0)
+
+
+def _overlap(mesh, uv):
+    """How much of the used part of the picture belongs to more than one face, in percent; 0 when it is next to nothing."""
+    import numpy
     # Which faces cover the points of a grid. The points are off the edges that faces like to share.
-    grid = 256
+    grid, count = 256, len(mesh.polygons)
     mesh.calc_loop_triangles()
     triangles, owner = (numpy.empty(len(mesh.loop_triangles) * n, dtype=numpy.int32) for n in (3, 1))
     mesh.loop_triangles.foreach_get("loops", triangles)
@@ -311,10 +331,7 @@ def _uv_notes(obj):
     pairs = numpy.unique((at[inside, 0] * grid + at[inside, 1]) * count + owner[index[inside]])
     covered = numpy.bincount(pairs // count)
     used, twice = (covered > 0).sum(), (covered > 1).sum()
-    if twice > 2 and twice > used * 0.005:
-        notes.append(f"Faces overlap in the UV map '{name}' (about {max(1, round(100 * twice / used))}% of the area in use). There the picture has only "
-                     "the face that was baked last. If every face needs its own place, call unwrap_uv with SMART_PROJECT first.")
-    return notes
+    return max(1, round(100 * twice / used)) if twice > 2 and twice > used * 0.005 else 0
 
 
 def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samples=16, margin=16):
@@ -453,7 +470,8 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
                 settings.append((owner, name, getattr(owner, name)))
                 setattr(owner, name, value)
         with _alone(obj):
-            warnings += _uv_notes(obj)
+            uv_warnings, uv_note = _uv_notes(obj)
+            warnings += uv_warnings
             done = bpy.ops.object.bake(type=bake_type)
         if 'FINISHED' not in done:
             raise RuntimeError("Blender cancelled the bake")
@@ -529,7 +547,8 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
         "bake_type": bake_type,
         "image": bake_image.name,
         "uv_map": obj.data.uv_layers.active.name,
-        "message": f"Texture baked and saved to {output_path}"
+        "message": f"Texture baked and saved to {output_path}",
+        **({"note": uv_note} if uv_note else {}),
     }, warnings)
 
 
