@@ -449,8 +449,9 @@ def _follows_note(new_obj):
     links = ([f"its Armature modifier '{rigs[leader]}' uses it"] if rigs else []) + (
         [f"it is on its bone '{new_obj.parent_bone}'" if on == 'BONE' else "it is its parent"] if parent == leader else [])
     own = _own_copy(leader, new_obj)
-    if not own and not rigs:        # one more wheel for the same car
-        return None, f"'{new_obj.name}' follows '{leader.name}' too: {links[0]}"
+    if not rigs and (not own or on != 'BONE'):      # one more wheel for the same car
+        return None, f"'{new_obj.name}' follows '{leader.name}' too: {links[0]}" + (
+            f". If it belongs to '{own.name}', call set_parent(child='{new_obj.name}', parent='{own.name}')" if own else "")
     to = repr(own.name) if own else f"<the copy of '{leader.name}'>"
     steps = [f"set_modifier_param(object_name='{new_obj.name}', modifier_name='{rigs[leader]}', param='object', value={to})"] if rigs else []
     if parent == leader:
@@ -554,7 +555,7 @@ def _off_animation(obj):
         ad = obj.animation_data
         if ad and ad.action and ad.action_blend_type == 'REPLACE' and ad.action_influence == 1 and not ad.use_tweak_mode:
             for fc in _own_curves(obj):
-                if fc.data_path not in export_utils._TRANSFORM_PROPS or fc.mute or fc.is_empty or getattr(fc.group, "mute", False):
+                if fc.data_path not in _moving_props(obj) or fc.mute or fc.is_empty or getattr(fc.group, "mute", False):
                     continue
                 now, keyed = getattr(obj, fc.data_path)[fc.array_index], fc.evaluate(scene.frame_current_final)
                 if abs(now - keyed) > 1e-4 * max(1.0, abs(keyed)):
@@ -606,15 +607,26 @@ def set_parent(child, parent):
                 f"To keep '{child}' here: clear_parent(name='{child}'), set_frame(frame={now}), then set_parent again."])
 
 
+def _moving_props(obj):
+    """The properties that decide where the object is. Not the rotations of the other rotation modes."""
+    rotation = {'QUATERNION': "rotation_quaternion", 'AXIS_ANGLE': "rotation_axis_angle"}.get(obj.rotation_mode, "rotation_euler")
+    delta = "delta_rotation_quaternion" if obj.rotation_mode == 'QUATERNION' else "delta_rotation_euler"
+    return "location", rotation, "scale", "delta_location", delta, "delta_scale"
+
+
 def _parent_acts_on(space, prop):
     """True if keyframes of this property give another result without the matrix of the parent."""
-    if prop.endswith("location"):
+    if prop == "location":
         return not _is_identity(space)
+    if prop == "delta_location":
+        return not _is_identity(space.to_3x3())
     turned = space.to_3x3()
     size = turned.col[0].length
     if size < 1e-9 or turned.determinant() < 0 or not _is_identity(turned.transposed() @ turned * (1 / size ** 2)):
         return True         # stretched or mirrored
-    return abs(size - 1) > 1e-5 if prop.endswith("scale") else not _is_identity(turned * (1 / size))
+    if prop.endswith("scale"):
+        return prop == "scale" and abs(size - 1) > 1e-5
+    return not _is_identity(turned * (1 / size))
 
 
 def clear_parent(name, keep_transform=True):
@@ -639,7 +651,7 @@ def clear_parent(name, keep_transform=True):
     if keep_transform:
         obj.matrix_world = own
         warnings.append(_moved(obj, before, "it has shear from its parent, or constraints"))
-        moving = [path for paths in _moved_by(obj) for path in paths if path in export_utils._TRANSFORM_PROPS and _parent_acts_on(space, path)]
+        moving = [path for paths in _moved_by(obj) for path in paths if path in _moving_props(obj) and _parent_acts_on(space, path)]
         if moving:
             warnings.append(f"{', '.join(dict.fromkeys(moving))} of '{name}' is animated, with values that start at the parent: from the next "
                             f"frame on it is in another place. Undo, select only '{name}', make it active and bake it without the parent instead: "

@@ -18,6 +18,9 @@ def _block(material_name=None, node_group=None):
 def _paint_kept(image, warnings):
     """Blender reads an image again when its color space is set; paint and bakes that are in no file yet would be gone."""
     tiled = image.source == 'TILED'
+    if tiled and image.packed_files and image.is_dirty:
+        raise ValueError(f"The tiles of the image '{image.name}' were painted after they were packed, and changing the color space would clear "
+                         "that. Pack the image again first.")
     if tiled and not image.packed_files and (image.is_dirty or not all(
             os.path.isfile(bpy.path.abspath(image.filepath_raw.replace("<UDIM>", str(tile.number)))) for tile in image.tiles)):
         raise ValueError(f"The image '{image.name}' has tiles that are not saved, and changing the color space would clear them. "
