@@ -334,13 +334,23 @@ def _bones_in(action):
     return {b[0] for b in (_bone_of(fc.data_path) for fc in _get_fcurves(action)) if b}
 
 
+def _made_for(action, armature_obj, renames):
+    """True when the slots (Blender 4.4+) of all curves with an old bone name carry the name of an object with this rig."""
+    mine = {o.name for o in bpy.data.objects if o.data == armature_obj.data}
+    slots = {s.handle: s for s in getattr(action, "slots", ())}
+    used = [slots.get(bag.slot_handle) for layer in (action.layers if slots else ()) for strip in layer.strips for bag in strip.channelbags
+            if any(_renamed(fc.data_path, renames) != fc.data_path for fc in bag.fcurves)]
+    return bool(used) and all(s and s.target_id_type == 'OBJECT' and s.name_display in mine for s in used)
+
+
 def _rename_in_actions(armature_obj, renames, before, warnings):
     """Actions that nothing uses follow the new names. before: {action: its bone names} from before the renaming.
 
     Blender itself renames in the actions that this rig uses. Returns {action name: number of F-curves}.
     """
-    changed = {}
+    changed, unsure, twins = {}, [], set()
     known = {b.name for b in armature_obj.data.bones} | set(renames)
+    rigs = [(a, {b.name for b in a.bones} & set(renames)) for a in bpy.data.armatures if a.users and a != armature_obj.data]
     for action, names in before.items():
         if not names & set(renames):
             continue
@@ -354,6 +364,11 @@ def _rename_in_actions(armature_obj, renames, before, warnings):
         elif action.users - action.use_fake_user or action.library:
             continue        # the action of another rig
         elif names <= known:
+            others = [a for a, old in rigs if names & old]
+            if others and not _made_for(action, armature_obj, renames):
+                unsure.append(action.name)
+                twins.update(next((o.name for o in bpy.data.objects if o.data == a), a.name) for a in others)
+                continue
             groups = {}
             for fc in _get_fcurves(action):
                 path = _renamed(fc.data_path, renames)
@@ -367,6 +382,10 @@ def _rename_in_actions(armature_obj, renames, before, warnings):
         else:
             warnings.append(f"Action '{action.name}', which nothing uses, has some of the old bone names and also bones that are not in this "
                             "rig. It was not changed.")
+    if unsure:
+        listed = [", ".join(map(repr, n[:10])) + (f" and {len(n) - 10} more" if len(n) > 10 else "") for n in (unsure, sorted(twins))]
+        warnings.append(f"Not changed, because nothing uses them and they can be for {listed[1]}, which has the same old bone names: "
+                        f"action(s) {listed[0]}. They no longer move the renamed bones of '{armature_obj.name}'; they follow when that rig gets the new names too.")
     return changed
 
 
@@ -417,7 +436,8 @@ def fix_bone_names(armature_name, convention="BLENDER"):
     them itself on meshes whose Armature modifier points to this rig; the
     other meshes parented to the rig are done here. Both are counted in
     vertex_groups_renamed. What names those groups or bones follows too:
-    modifiers, shape keys, drivers, and actions that nothing uses.
+    modifiers, shape keys, drivers, and actions that nothing uses
+    (not those that can be for another rig with the same bone names).
 
     convention:
     - BLENDER: Suffix .L / .R (default)
