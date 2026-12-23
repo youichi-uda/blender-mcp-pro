@@ -619,7 +619,14 @@ def _slots_as(obj, materials, bake_keys=False):
     """
     data, name = obj.data, obj.data.name
     kept = getattr(obj, "active_shape_key_index", 0), obj.active_material_index, [(s.link, s.material) for s in obj.material_slots]
-    copy, pinned = data.copy(), obj.show_only_shape_key
+    if bake_keys:       # shape_key_clear() on a copy leaves a broken data-block in Blender 4
+        with _unmodified([obj]):
+            graph = bpy.context.evaluated_depsgraph_get()
+            copy = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), preserve_all_data_layers=True, depsgraph=graph)
+        for key, value in data.items():
+            copy[key] = value
+    else:
+        copy = data.copy()
     try:
         if not data.library:
             data.name = "Export_Original"
@@ -633,17 +640,9 @@ def _slots_as(obj, materials, bake_keys=False):
         for slot, material in zip(obj.material_slots, materials):
             if slot.link == 'OBJECT':
                 slot.material = material
-        if bake_keys:
-            now = np.empty(len(copy.vertices) * 3, np.float32)
-            obj.shape_key_add(name="Export_Now", from_mix=True).data.foreach_get("co", now)     # only in the copy
-            obj.shape_key_clear()
-            copy.vertices.foreach_set("co", now)
-            copy.update()
         yield
     finally:
         obj.data = data
-        if obj.show_only_shape_key != pinned:
-            obj.show_only_shape_key = pinned
         for slot, (link, material) in zip(obj.material_slots, kept[2]):
             slot.link = link
             if link == 'OBJECT':
