@@ -40,6 +40,20 @@ def _slot_curves(action, slot):
             if bag.slot_handle == slot.handle for fc in bag.fcurves]
 
 
+def _strip_curves(strip):
+    """The F-curves that a strip plays: those of its own slot."""
+    if not strip.action:
+        return []
+    if not hasattr(strip, "action_slot"):
+        return list(_get_fcurves(strip.action))
+    return _slot_curves(strip.action, strip.action_slot) if strip.action_slot else []
+
+
+def _nla_curves(ad):
+    """[(strip, its curves)] of the strips that play."""
+    return [(s, _strip_curves(s)) for track in ad.nla_tracks if ad.use_nla and not track.mute for s in track.strips if not s.mute]
+
+
 def _animated_blocks(obj):
     """(path prefix from the object, data-block) of everything that insert_keyframe can animate."""
     blocks = [("", obj), ("data", obj.data)]
@@ -457,6 +471,7 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
     custom = name.startswith("[")
     old = checks.plain(struct[name[2:-2]] if custom else getattr(struct, name))
     had_animation = getattr(owner, "animation_data", None) is not None
+    had_action = had_animation and owner.animation_data.action
     warnings = []
 
     def assign(v):
@@ -488,6 +503,13 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
         if shared:
             warnings.append(f"'{owner.name}' is also used by {', '.join(shared[:10])}: it is animated there too.")
     warnings += [_shared_note(owner), _strip_note(owner)]
+    if not had_action:
+        ad = owner.animation_data
+        over = _over_nla(ad)
+        hidden = [s.name for s, own in _nla_curves(ad) if over & {_channel(fc) for fc in own}]
+        if hidden:
+            warnings.append(f"This made a new action '{ad.action.name}', which plays over the NLA tracks and hides {', '.join(map(repr, hidden[:10]))}. "
+                            "When all its keyframes are in, call push_action_to_nla and clear the active action (animation_data.action = None).")
     return checks.with_warnings({
         "status": "ok",
         "object": object_name,
@@ -721,26 +743,69 @@ def _new_strip(track, action, start, slot, span):
     return strip
 
 
+def _channel(fc):
+    return fc.data_path, fc.array_index
+
+
+def _paths(curves):
+    paths = list(dict.fromkeys(fc.data_path for fc in curves))
+    return ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+
+
+def _starts_at_default(owner, fc):
+    """True when the first key has the value that Blender gives a channel that no strip plays."""
+    base, _dot, name = fc.data_path.rpartition(".")
+    try:
+        prop = (owner.path_resolve(base) if base else owner).bl_rna.properties[name]
+    except (KeyError, ValueError):
+        return False        # a custom property, or nothing that exists
+    default = prop.default_array[fc.array_index] if getattr(prop, "is_array", False) else getattr(prop, "default", None)
+    return checks.same(fc.evaluate(fc.range()[0]), default)
+
+
+def _over_nla(ad):
+    """The channels in which the active action hides the NLA tracks, on every frame or after its first key."""
+    if not ad.action or any(tr.is_solo for tr in ad.nla_tracks) or ad.action_blend_type != "REPLACE" \
+            or not checks.same(ad.action_influence, 1.0) or ad.action_extrapolation == "NOTHING":
+        return set()
+    return {_channel(fc) for fc in _own_curves(ad.id_data) if not fc.mute and not getattr(fc.group, "mute", False) and not fc.is_empty}
+
+
 def _order_strip(ad, track, strip, curves):
     """A strip holds its first pose backwards and its last one forwards, over the tracks below.
 
-    An earlier strip must stay visible; the reply names later ones that the last pose hides.
+    An earlier strip that moves the same must stay visible; the reply names later ones that the last pose hides,
+    and what falls back to its default value where no strip plays it.
     """
+    def channels(strips):
+        return {_channel(fc) for s in strips for fc in _strip_curves(s)}
+
     tracks = list(ad.nla_tracks)
-    below = tracks[:tracks.index(track)]
-    if any(s != strip and s.frame_start < strip.frame_start for tr in [*below, track] for s in tr.strips):
+    below = [s for tr in tracks[:tracks.index(track)] if not tr.mute for s in tr.strips if not s.mute]
+    beside = [s for s in track.strips if s != strip and not s.mute]
+    own = {_channel(fc): fc for fc in curves}
+    start = strip.frame_start
+    before = channels(s for s in below + beside if s.frame_start < start)
+    lost = []
+    if before & own.keys():
         strip.extrapolation = "HOLD_FORWARD"
-    own = {(fc.data_path, fc.array_index) for fc in curves}
-    hidden = []
-    for s in (s for tr in below for s in tr.strips if s.action and s.frame_end > strip.frame_end):
-        slot = getattr(s, "action_slot", None)
-        theirs = _slot_curves(s.action, slot) if slot else _get_fcurves(s.action)
-        if own & {(fc.data_path, fc.array_index) for fc in theirs}:
-            hidden.append(repr(s.name))
+        lost = [fc for ch, fc in own.items() if ch not in before and not _starts_at_default(ad.id_data, fc)]
+        if lost:
+            yield (f"Before frame {start:g}, {_paths(lost)} has its default value: this strip leaves those frames to the clips before it, "
+                   "which do not move that. Key it in an earlier clip too, or push it as an action of its own.")
+    others = {_channel(fc): fc for s in beside for fc in _strip_curves(s)}
+    if any(s.frame_start < start for s in beside):
+        lost = [fc for ch, fc in own.items() if ch not in before and fc not in lost and not _starts_at_default(ad.id_data, fc)]
+    else:
+        lost = []
+    lost += [fc for ch, fc in others.items() if ch not in own and ch not in channels(below)]
+    if lost:
+        yield (f"A track plays one strip at a time: {_paths(lost)} has its default value while the other strips of '{track.name}' play. "
+               "Push clips that move different things with another track_name.")
+    hidden = [repr(s.name) for s in below if s.frame_end > strip.frame_end and channels([s]) & own.keys()]
     if hidden and strip.blend_type == "REPLACE":
-        return (f"The strip holds its last pose after frame {strip.frame_end:g} and hides {', '.join(hidden[:10])} in a track below. "
-                "Push the clips in the order of time, or set the extrapolation of this strip to NOTHING.")
-    return None
+        yield (f"The strip holds its last pose after frame {strip.frame_end:g} and hides {', '.join(hidden[:10])} in a track below. "
+               "Push the clips in the order of time, or set the extrapolation of this strip to NOTHING.")
 
 
 def push_action_to_nla(object_name, action_name=None, start_frame=None, track_name=None):
@@ -801,7 +866,7 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
     if getattr(action, "slots", None) and strip.action_slot is None:
         strip.action_slot = strip.action_suitable_slots[0]
 
-    warnings += [_order_strip(ad, track, strip, curves), *_misfits(curves, obj)]
+    warnings += [*_order_strip(ad, track, strip, curves), *_misfits(curves, obj)]
     if not curves:
         warnings.append(f"Action '{action.name}' has no keyframes.")
     if track.mute or not ad.use_nla:
@@ -817,7 +882,8 @@ def push_action_to_nla(object_name, action_name=None, start_frame=None, track_na
         if hidden:
             part = "" if len(hidden) == len(curves) else " on " + ", ".join(dict.fromkeys(fc.data_path for fc in hidden))
             warnings.append(f"'{ad.action.name}' is still the active action of '{object_name}' and plays over the NLA tracks, so the "
-                            f"strip is not seen{part}. To see it, clear the active action (animation_data.action = None).")
+                            f"strip is not seen{part}. To see it, clear the active action (animation_data.action = None). The next keyframe "
+                            "then makes a new action, which plays over the tracks again: push that one too, and clear it.")
 
     return checks.with_warnings({
         "status": "ok",

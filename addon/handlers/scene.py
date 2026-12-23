@@ -310,6 +310,24 @@ def _unsaved_images():
     return [i.name for i in bpy.data.images if i.is_dirty and i.users and i.type not in {'RENDER_RESULT', 'COMPOSITING'}]
 
 
+def _unused_note():
+    """None, or the sentence that names materials and actions that a .blend file leaves out because nothing uses them."""
+    def untouched(mat):     # the start scene: the brush material of Grease Pencil, and the grey one once the cube is gone
+        if mat.is_grease_pencil:
+            return mat.name == "Dots Stroke"
+        shader = mat.node_tree and mat.node_tree.nodes.get("Principled BSDF")
+        return mat.name == "Material" and shader and len(mat.node_tree.nodes) == 2 and not shader.inputs["Base Color"].is_linked \
+            and checks.same(list(shader.inputs["Base Color"].default_value)[:3], [0.8] * 3)
+
+    names = [i.name for i in [*bpy.data.materials, *bpy.data.actions]
+             if not i.users and not i.library and not (isinstance(i, bpy.types.Material) and untouched(i))]
+    if not names:
+        return None
+    more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+    return (f"Not in the file, because nothing uses them: {', '.join(map(repr, names[:10]))}{more} (materials and actions). To keep one, "
+            "assign it, or set its use_fake_user = True with execute_python, and save again.")
+
+
 def save_blend_copy(path, overwrite=False):
     """Save a copy of the open file to `path`; the open file and its path stay as they are."""
     import os
@@ -334,7 +352,8 @@ def save_blend_copy(path, overwrite=False):
         "current_file_dirty": bpy.data.is_dirty,
     }, [own and "This is the path of the open file itself: the file on disk was replaced by the current state.",
         images and f"The file does not have the changes of these images, which are only in memory: {', '.join(images)}. "
-                   "Save or pack them (image.save(), image.pack()) and save the copy again."])
+                   "Save or pack them (image.save(), image.pack()) and save the copy again.",
+        _unused_note()])
 
 
 def open_blend(path, discard_unsaved=False):

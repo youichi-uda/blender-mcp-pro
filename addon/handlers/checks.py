@@ -151,15 +151,14 @@ def animated_note(struct, prop, label):
     ad = getattr(struct.id_data, "animation_data", None)
     if ad is None:
         return None
-    from .animation import _get_fcurves, _own_curves
+    from .animation import _nla_curves, _own_curves
     try:
         path = struct.path_from_id(prop)
     except ValueError:
         return None
     if any(fc.data_path == path and not fc.mute for fc in ad.drivers):
         return f"{label} has a driver, which sets the value again. Remove or change the driver."
-    curves = [*_own_curves(struct.id_data), *(fc for track in ad.nla_tracks for strip in track.strips if strip.action
-                                              for fc in _get_fcurves(strip.action))]
+    curves = [*_own_curves(struct.id_data), *(fc for _strip, own in _nla_curves(ad) for fc in own)]
     if any(fc.data_path == path and not fc.mute for fc in curves):
         return f"{label} has keyframes, so this value is gone at the next frame change. Change the keyframes instead."
     return None
