@@ -139,6 +139,39 @@ def batch_rename(
     }, warnings)
 
 
+def _pattern_changes(obj, turned):
+    """Names of materials whose pattern is measured on the object, and changes when a transform goes into its mesh.
+
+    Object coordinates change with every transform; Generated ones, also what a texture without a
+    Vector uses, only when the object was turned or mirrored: they fit the box of the mesh.
+    """
+    found = []
+    for mat in dict.fromkeys(slot.material for slot in obj.material_slots if slot.material):
+        trees = [mat.node_tree] if mat.node_tree and mat.use_nodes else []
+        for tree in trees:      # grows: groups inside groups
+            for node in tree.nodes:
+                inner = getattr(node, "node_tree", None)
+                if inner and inner not in trees:
+                    trees.append(inner)
+                vector = node.inputs.get("Vector") if node.bl_idname in export_utils._PROCEDURAL - {"ShaderNodeTexWhiteNoise"} else None
+                if (node.bl_idname == "ShaderNodeTexCoord" and (node.outputs["Object"].is_linked and node.object is None
+                                                                or turned and node.outputs["Generated"].is_linked)
+                        or turned and vector and vector.enabled and not vector.is_linked and any(o.is_linked for o in node.outputs)):
+                    found.append(mat.name)
+    return found
+
+
+def _left_in_parents(objects, rotation, scale):
+    """[(object, its parents outside the call)] of objects that are still turned or scaled in the world."""
+    found = []
+    for obj in objects:
+        _place, turn, size = obj.matrix_world.decompose()
+        parents = [p.name for p in export_utils._parents(obj) if p not in objects and export_utils._has_transform(p, False, rotation, scale)]
+        if parents and (rotation and abs(turn.w) < 1 - 1e-6 or scale and any(abs(v - 1) > 1e-5 for v in size)):
+            found.append((obj.name, parents))
+    return found
+
+
 def apply_all_transforms(object_names=None, location=True, rotation=True, scale=True):
     """Apply transforms (location/rotation/scale) to objects.
 
@@ -167,19 +200,44 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
     if errors and not targets:
         return {"status": "error", "message": " ".join(errors), "errors": errors}
 
+    bpy.context.view_layer.update()
+    before = {obj.name: obj.matrix_basis.copy() for obj in targets}
     try:
         result = export_utils.apply_transforms(targets, location, rotation, scale)
     except export_utils.TransformError as e:
         return {"status": "error", "message": f"{e} Nothing was changed.", "errors": errors}
     result.commit()
     skipped = result.skipped + [name for name in result.kept if name not in result.applied]
+    warnings = result.warnings()
+    done = [obj for obj in targets if obj.name in result.applied]
+    patterns, origins = {}, []
+    for obj in done:
+        place, turn, size = before[obj.name].decompose()
+        turned = rotation and abs(turn.w) < 1 - 1e-6 or scale and before[obj.name].determinant() < 0
+        if location and place.length > 1e-6:
+            origins.append(obj.name)
+        if turned or location and place.length > 1e-6 or scale and any(abs(v - 1) > 1e-6 for v in size):
+            for name in _pattern_changes(obj, turned):
+                patterns.setdefault(name, []).append(obj.name)
+    if patterns:
+        warnings.append(f"The pattern of the materials {export_utils._names(patterns)} looks different now (other size, place or direction): it is "
+                        "measured on the object, and that changed. Adjust its Mapping node, or undo and leave these transforms as they are")
+    bpy.context.view_layer.update()
+    left = _left_in_parents([obj for obj in targets if obj.name not in skipped], rotation, scale)
+    if left:
+        parents = list(dict.fromkeys(p for _name, above in left for p in above))
+        warnings.append(f"{export_utils._names(name for name, _above in left)}: still turned or scaled in the world by parents that were not "
+                        f"in this call: {export_utils._names(parents)}. Undo and name the parents too in object_names")
+    note = {"note": f"The origin of {export_utils._names(origins)} moved to the origin of the world (or of the parent): a later rotation turns "
+                    "around that point. To keep origins in place, undo and pass location=False."} if origins else {}
 
     return {
         "status": "success",
         "applied_count": len(targets) - len(skipped),
         "objects": [obj.name for obj in targets if obj.name not in skipped],
         "skipped": skipped,
-        "warnings": result.warnings(),
+        "warnings": warnings,
+        **note,
         "made_single_user": sorted(result.unshared),
         "transforms": {"location": location, "rotation": rotation, "scale": scale},
         "errors": errors,
@@ -268,7 +326,7 @@ def analyze_mesh(object_name):
     - Non-manifold edges (not between exactly two faces; the open border of a surface counts)
     - Loose vertices (not connected to any edge)
     - Loose edges (not connected to any face)
-    - Duplicate vertices (within merge threshold)
+    - Duplicate vertices (within 0.1 mm, less on meshes under 1 m)
     - Degenerate faces (zero area, measured against the size of the mesh)
     - Ngons (faces with >4 vertices)
     - Flipped normals (closed parts that are inside out, neighbours that disagree)
@@ -323,6 +381,10 @@ def analyze_mesh(object_name):
     twice, after_merge = _joined(mesh)
     duplicate_verts = 0
     threshold = 0.0001
+    if face_count:      # a small model has good points closer than that
+        points = np.empty(vert_count * 3, np.float32)
+        mesh.vertices.foreach_get("co", points)
+        threshold = min(threshold, max(_size(mesh, points.reshape(-1, 3)) * 1e-4, 1e-12))
     if vert_count <= 50000:  # Skip for very large meshes
         from mathutils import kdtree
         kd = kdtree.KDTree(vert_count)
@@ -349,7 +411,8 @@ def analyze_mesh(object_name):
                         f"joins them (the UV map stays); then " + (f"{rest} of the {non_manifold_edges} non-manifold edges are left." if rest else
                                                                     f"none of the {non_manifold_edges} non-manifold edges is left: the surface is closed."))
 
-    inward_faces, _faces, mixed_edges = export_utils.flipped_normals(mesh)
+    cavities = []
+    inward_faces, _faces, mixed_edges = export_utils.flipped_normals(mesh, cavities)
 
     issues = []
     if loose_verts > 0:
@@ -375,6 +438,8 @@ def analyze_mesh(object_name):
         "status": "success",
         "object": object_name,
         **({"after_merge": after_merge} if after_merge else {}),
+        **({"note": f"{len(cavities)} closed part(s) with {sum(cavities)} faces lie inside another part and face inward, as the cavity of a "
+                    "hollow object does: not counted as flipped. Turn them if they are solid things."} if cavities else {}),
         "statistics": {
             "vertices": vert_count,
             "edges": edge_count,

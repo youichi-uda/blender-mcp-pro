@@ -38,6 +38,31 @@ def world_matrix(obj):
     return _parent_space(obj) @ obj.matrix_basis
 
 
+def from_parent(obj):
+    """Where the object is, measured from its parent. The location says something else when set_parent kept it in place."""
+    return obj.matrix_parent_inverse @ obj.matrix_basis
+
+
+def _offset_note(obj, location, turned):
+    """None, or the sentence that says that these values are not measured from the parent, and which location is."""
+    inverse = obj.matrix_parent_inverse
+    if not obj.parent or inverse == Matrix() or abs(inverse.determinant()) < 1e-20:
+        return None
+    if location is None:
+        plain = all(abs(a - b) < 1e-6 for x, y in zip(inverse.to_3x3(), Matrix.Identity(3)) for a, b in zip(x, y))
+        return None if plain or not turned else (
+            f"rotation and scale of '{obj.name}' are not measured from its parent '{obj.parent.name}': the parent was turned or "
+            "scaled when they were connected.")
+    place = inverse.inverted() @ Vector(location) - obj.delta_location
+    return (f"'{obj.name}' is now at {_rounded(from_parent(obj).translation)} from its parent '{obj.parent.name}': location does not "
+            f"start at the parent, because the object stayed in place when they were connected. For {_rounded(location)} from the "
+            f"parent use location={_rounded(place)}.")
+
+
+def _rounded(values):
+    return [float(f"{v:.7g}") + 0.0 for v in values]
+
+
 def dimensions_of(obj):
     bpy.context.view_layer.update()
     if is_evaluated(obj):
@@ -45,6 +70,21 @@ def dimensions_of(obj):
     corners = [Vector(c) for c in obj.bound_box]
     return [(max(c[i] for c in corners) - min(c[i] for c in corners)) * axis.length
             for i, axis in enumerate(world_matrix(obj).to_3x3().col)]
+
+
+def world_size_of(obj):
+    """The size along the axes of the world, with modifiers, or None for an object that shows nothing."""
+    bpy.context.view_layer.update()
+    if not is_evaluated(obj):
+        points = [world_matrix(obj) @ Vector(c) for c in obj.bound_box] if obj.type not in checks._NO_SIZE else []
+    elif obj.type in {'MESH', 'CURVE', 'SURFACE', 'FONT'} and not any(m.type == 'NODES' and m.show_viewport for m in obj.modifiers):
+        points = export_utils._shape(obj)       # the corners of a turned box would be too far out
+        points = [points.min(0).tolist(), points.max(0).tolist()] if len(points) else []
+    else:
+        points = checks.world_corners(obj)
+    if not points:
+        return None
+    return [max(p[i] for p in points) - min(p[i] for p in points) for i in range(3)]
 
 
 def linked_note(obj):
@@ -97,27 +137,152 @@ def _will_move(objects):
     return [o.name for o in objects if _moved(o, o.matrix_basis, "")]
 
 
+def _moved_by(obj):
+    """({property: driver}, {property: action}, {property: name of the NLA strip}) that set values of the object."""
+    anim = obj.animation_data
+    if not anim:
+        return {}, {}, {}
+
+    def paths(action, slot):
+        return {c.data_path for owner, curves in export_utils._curve_groups(action) if owner is None or owner == slot for c in curves}
+
+    strips = {path: strip.name for track in anim.nla_tracks if anim.use_nla and not track.mute for strip in track.strips
+              if strip.action and not strip.mute for path in paths(strip.action, getattr(strip, "action_slot", None))}
+    keyed = dict.fromkeys(paths(anim.action, getattr(anim, "action_slot", None)), anim.action) if anim.action else {}
+    return {c.data_path: c for c in anim.drivers}, keyed, strips
+
+
 def _not_kept(obj, names):
     """Sentences about the things that decide over a transform besides the values in the object."""
     notes = []
-    anim = obj.animation_data
-    if anim:
-        driven = {c.data_path for c in anim.drivers}
-        keyed = set()
-        if anim.action:
-            slot = getattr(anim, "action_slot", None)
-            for owner, curves in export_utils._curve_groups(anim.action):
-                if owner is None or owner == slot:
-                    keyed.update(c.data_path for c in curves)
-        for name in names:
-            if name in driven:
-                notes.append(f"{name} has a driver, which overrides this value.")
-            elif name in keyed:
-                notes.append(f"{name} is animated: its keyframes set it again. Insert a keyframe to keep a new value.")
+    driven, keyed, strips = _moved_by(obj)
+    for name in names:
+        if name in driven:
+            notes.append(f"{name} has a driver, which overrides this value.")
+        elif name in keyed:
+            notes.append(f"{name} is animated: its keyframes set it again. Insert a keyframe to keep a new value.")
+        elif name in strips:
+            notes.append(f"{name} is animated by the NLA strip '{strips[name]}', which sets it again. Change or mute that strip to keep a new value.")
     active = [c.name for c in obj.constraints if not c.mute and c.influence]
     if active:
         notes.append(f"Constraints act on top of these values: {', '.join(active)}.")
     return notes
+
+
+def _pointers(struct):
+    """(name, data-block) of everything a modifier, constraint, curve or camera setting points to."""
+    found = [(p.identifier, getattr(struct, p.identifier)) for p in struct.bl_rna.properties if p.type == 'POINTER' and p.identifier != "rna_type"]
+    found += [("targets", target.target) for target in getattr(struct, "targets", ())]
+    if getattr(struct, "type", "") == 'NODES':
+        found += [(key, value) for key, value in struct.items() if isinstance(value, bpy.types.ID)]
+    return found
+
+
+def _uses(user, gone):
+    """[(what of *user* points to one of the objects in *gone*, True for a modifier)]"""
+    found = []
+
+    def look(struct, words, modifier=False):
+        if any(value in gone for _name, value in _pointers(struct) if isinstance(value, bpy.types.Object)):
+            found.append((words, modifier))
+
+    if isinstance(user, bpy.types.Object):
+        for mod in user.modifiers:
+            look(mod, f"modifier '{mod.name}' of '{user.name}'", True)
+        for con in user.constraints:
+            look(con, f"constraint '{con.name}' of '{user.name}'")
+        for bone in user.pose.bones if user.pose else ():
+            for con in bone.constraints:
+                look(con, f"constraint '{con.name}' of bone '{bone.name}' in '{user.name}'")
+        if found or user.parent in gone and not user.animation_data:
+            return found
+    elif isinstance(user, bpy.types.Curve):
+        found += [(f"{key[:5]} of curve '{user.name}'", False) for key in ("bevel_object", "taper_object") if getattr(user, key) in gone]
+    elif isinstance(user, bpy.types.Camera):
+        look(user.dof, f"focus of camera '{user.name}'")
+    elif isinstance(user, bpy.types.Scene):
+        found += [(f"active camera of scene '{user.name}'", False)] if user.camera in gone else []
+        found += [(f"camera marker '{m.name}' of scene '{user.name}'", False) for m in user.timeline_markers if m.camera in gone]
+        return found
+    elif isinstance(user, (bpy.types.Collection, bpy.types.WindowManager, bpy.types.Screen, bpy.types.WorkSpace)):
+        return []
+    return found or [(f"{user.bl_rna.name.lower()} '{user.name}' (a driver, node or setting)", False)]
+
+
+def lost_by_users(gone):
+    """None, or the sentence that says what stops working when these objects are gone. Call it before."""
+    uses = {user for users in bpy.data.user_map(subset=gone).values() for user in users if user not in gone}
+    found = [use for user in sorted(uses, key=lambda u: u.name) for use in _uses(user, gone)]
+    if not found:
+        return None
+    names = [words for words, _modifier in found]
+    more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+    return (f"This was used by, and is missing now in: {', '.join(names[:10])}{more}."
+            + (" What a modifier made with it (the hole of a Boolean) is gone too: undo and call apply_modifier first to keep it."
+               if any(modifier for _words, modifier in found) else ""))
+
+
+# ------------------------------------------------------------------ join
+def _draw_uv(mesh):
+    """The UV map that a render uses, or None."""
+    return next((layer for layer in mesh.uv_layers if layer.active_render), None)
+
+
+def _asks_for_uv(obj, name):
+    """True if a material or modifier of the object names this UV map."""
+    trees = [slot.material.node_tree for slot in obj.material_slots if slot.material and slot.material.node_tree]
+    for tree in trees:      # grows: groups inside groups
+        for node in tree.nodes:
+            if name in (getattr(node, "uv_map", None), getattr(node, "attribute_name", None)):
+                return True
+            inner = getattr(node, "node_tree", None)
+            if inner and inner not in trees:
+                trees.append(inner)
+    return any(getattr(mod, p.identifier) == name for mod in obj.modifiers for p in mod.bl_rna.properties
+               if p.type == 'STRING' and p.identifier != "name")
+
+
+def _one_uv_map(target, others, own, warnings):
+    """Blender joins UV maps by name. Give the ones that a render uses one name; own(obj) is a mesh that may be changed."""
+    first = _draw_uv(target.data)
+    if first is None:
+        first = next((layer for o in others for layer in [_draw_uv(o.data)] if layer), None)
+        if first is None:
+            return None
+        warnings.append(f"'{target.name}' had no UV map: its faces all lie at one point of '{first.name}'. Unwrap them if they need a texture.")
+    main, renamed = first.name, []
+    for obj in others:
+        layer = _draw_uv(obj.data)
+        if layer is None or layer.name == main:
+            continue
+        name = layer.name
+        if main in obj.data.uv_layers or _asks_for_uv(obj, name):
+            warnings.append(f"The texture of '{obj.name}' uses the UV map '{name}', that of '{target.name}' uses '{main}'. They were not "
+                            f"put together, because '{obj.name}' " + (f"also has a '{main}'" if main in obj.data.uv_layers else
+                                                                     f"names '{name}' in a material or modifier") + ". Look at the texture; "
+                            "if it is wrong, undo and give both maps one name first.")
+            continue
+        own(obj).uv_layers[name].name = main
+        renamed.append(f"'{name}' of '{obj.name}'")
+    if renamed:
+        warnings.append(f"UV maps were put together under the name '{main}', so that all textures stay in place: {', '.join(renamed)}.")
+    return main
+
+
+def _draw_color(mesh):
+    """The name of the colour attribute that a render uses, or None."""
+    colors = mesh.color_attributes
+    return colors[colors.render_color_index].name if 0 <= colors.render_color_index < len(colors) else None
+
+
+def _colour_note(target, others):
+    """None, or the sentence about colour attributes that stay apart, because Blender joins them by name."""
+    main = _draw_color(target.data)
+    apart = [f"'{name}' of '{o.name}'" for o in others for name in [_draw_color(o.data)] if main and name and name != main]
+    if not apart:
+        return None
+    return (f"'{target.name}' has the colour attribute '{main}'; these stay apart from it, without colour on the other faces: "
+            f"{', '.join(apart)}. Undo and give them one name first if one material shows them.")
 
 
 # ------------------------------------------------------------------ tools
@@ -185,10 +350,21 @@ def delete_object(name):
     if moving:
         warnings.append(f"These children moved, because the transform of '{name}' does not act on them any more: "
                         f"{', '.join(moving)}. Undo and call clear_parent on them first to keep them in place.")
+    warnings.append(lost_by_users({obj}))
+
+    others = [s.name for s in bpy.data.scenes if s != bpy.context.scene and s.objects.get(name) == obj]
+    if others:
+        warnings.append(f"'{name}' was also in other scenes and is gone there too: {', '.join(others)}.")
 
     bpy.data.objects.remove(obj, do_unlink=True)
 
     return checks.with_warnings({"deleted": name}, warnings)
+
+
+def _physics_collections():
+    """The collections in which Blender keeps rigid bodies and their constraints. They are not a place in the scene."""
+    worlds = [s.rigidbody_world for s in bpy.data.scenes if s.rigidbody_world]
+    return [col for world in worlds for col in (world.collection, world.constraints) if col]
 
 
 def duplicate_object(name, linked=False):
@@ -203,21 +379,25 @@ def duplicate_object(name, linked=False):
     if obj.data and not linked:
         new_obj.data = obj.data.copy()
 
-    homes = [col for col in obj.users_collection if not col.library]
+    homes = [col for col in obj.users_collection if not col.library and col not in _physics_collections()]
     if not homes:
         homes = [bpy.context.scene.collection]
         warnings.append(f"'{name}' is in no collection of this file; the copy is in the scene collection.")
     for col in homes:
-        col.objects.link(new_obj)
+        if col not in new_obj.users_collection:
+            col.objects.link(new_obj)
 
     if new_obj.animation_data and new_obj.animation_data.action:
         warnings.append(f"Both objects play the action '{new_obj.animation_data.action.name}': "
                         "changing its keyframes changes both.")
-    return checks.with_warnings({
+    reply = {
         "original": name,
         "new_name": new_obj.name,
         "linked": linked,
-    }, warnings)
+    }
+    if any(slot.material for slot in new_obj.material_slots):
+        reply["note"] = f"materials are shared with '{name}'; for another colour create and assign a new material"
+    return checks.with_warnings(reply, warnings)
 
 
 def set_transform(name, location=None, rotation=None, scale=None):
@@ -255,13 +435,16 @@ def set_transform(name, location=None, rotation=None, scale=None):
         obj.scale = scale
         asked.append("scale")
 
+    wanted = {prop: checks.plain(getattr(obj, prop)) for prop in asked}
     bpy.context.view_layer.update()     # a driver sets its own value here
     return checks.with_warnings({
         "name": name,
         "location": list(obj.location),
         "rotation": rotation_of(obj),
         "scale": list(obj.scale),
-    }, _not_kept(obj, asked) + [linked_note(obj)] if asked else [])
+        "world_location": list(world_matrix(obj).translation),
+    }, _not_kept(obj, asked) + [checks.differs(prop, value, getattr(obj, prop)) for prop, value in wanted.items()]
+       + [_offset_note(obj, location, rotation is not None or scale is not None), linked_note(obj)] if asked else [])
 
 
 def set_parent(child, parent):
@@ -318,12 +501,18 @@ def clear_parent(name, keep_transform=True):
 
     bpy.context.view_layer.update()
     before = world_matrix(obj)
-    own = _parent_space(obj) @ obj.matrix_basis
+    basis = obj.matrix_basis.copy()
+    own = _parent_space(obj) @ basis
     obj.parent = None
     obj.parent_type = 'OBJECT'
     if keep_transform:
         obj.matrix_world = own
         warnings.append(_moved(obj, before, "it has shear from its parent, or constraints"))
+        moving = [path for paths in _moved_by(obj) for path in paths if path in export_utils._TRANSFORM_PROPS]
+        if moving and not checks.same([list(r) for r in own], [list(r) for r in basis]):
+            warnings.append(f"{', '.join(dict.fromkeys(moving))} of '{name}' is animated, with values that start at the parent: from the next "
+                            "frame on it is in another place. Undo and bake the animation without the parent instead "
+                            "(bpy.ops.nla.bake with visual_keying=True, clear_parents=True).")
     warnings.append(linked_note(obj))
 
     return checks.with_warnings({
@@ -354,6 +543,7 @@ def move_to_collection(object_name, collection_name):
     if not target:
         return {"error": f"Collection '{collection_name}' not found"}
 
+    physics = _physics_collections()
     fixed = [col.name for col in (target, *obj.users_collection) if col.library]
     if fixed:
         return {"error": f"Collection '{fixed[0]}' is linked from another .blend file and cannot be changed."}
@@ -364,7 +554,7 @@ def move_to_collection(object_name, collection_name):
     if target not in obj.users_collection:
         target.objects.link(obj)
     for col in list(obj.users_collection):
-        if col != target:
+        if col != target and col not in physics:
             col.objects.unlink(obj)
 
     layer.update()
@@ -430,6 +620,17 @@ def join_objects(object_names):
     lost = [f"{o.name}: {', '.join(m.name for m in o.modifiers)}" for o in others if o.modifiers]
     if lost:
         warnings.append(f"The modifiers of the joined objects are gone, not applied ({'; '.join(lost)}).")
+    lost = []
+    for obj in others:
+        own_keys = [key for key in obj.keys() if key not in obj.bl_rna.properties]
+        if obj.animation_data or own_keys:
+            lost.append(f"'{obj.name}' ({', '.join((['animation'] if obj.animation_data else []) + own_keys)})")
+    if lost:
+        warnings.append(f"Animation and custom properties of the joined objects are gone: {'; '.join(lost)}.")
+    mirrored = [o.name for o in objects if world_matrix(o).determinant() < 0]
+    if target.type == 'MESH' and 0 < len(mirrored) < len(objects):
+        warnings.append(f"{export_utils._names(mirrored)} had a mirrored (negative) scale and the others not, so some faces point inward now. "
+                        f"Undo and call apply_all_transforms(object_names={mirrored}, location=False, rotation=False) first.")
     children = [c for o in others for c in o.children if c not in objects]
     if children:
         moving = _will_move(children)
@@ -447,6 +648,29 @@ def join_objects(object_names):
         target.data = target.data.copy()
         warnings.append(f"'{target.name}' shared its data with {', '.join(sharing)} and got its own copy, "
                         "so those did not change.")
+    live = [m.name for m in target.modifiers if m.show_viewport or m.show_render]
+    if live:
+        warnings.append(f"The modifiers of '{target.name}' ({', '.join(live)}) act on everything that was joined to it now. "
+                        "Undo and call apply_modifier first if they should not.")
+    warnings.append(lost_by_users({o for o in others if not elsewhere(o)}))
+    before_join = {}        # object -> its mesh, where a copy is joined
+
+    def own(obj):
+        if obj not in before_join:
+            before_join[obj] = obj.data
+            obj.data = obj.data.copy()
+        return obj.data
+
+    uv = color = None
+    if target.type == 'MESH':
+        warnings.append(_colour_note(target, others))
+        color = next(filter(None, (_draw_color(o.data) for o in objects)), None)
+        uv = _one_uv_map(target, others, own, warnings)
+        if bpy.app.version < (4, 5) and any(o.material_slots for o in objects):     # it gives faces without a slot the material of another object
+            for obj in objects:
+                if not obj.material_slots:
+                    (target.data if obj == target else own(obj)).materials.append(None)
+    copies, before_join = [o.data for o in before_join], {o.as_pointer(): mesh for o, mesh in before_join.items()}
     count = len(objects)
     selected = [o for o in bpy.context.view_layer.objects if o.select_get()]
 
@@ -459,6 +683,10 @@ def join_objects(object_names):
 
     left = [pointers[o.as_pointer()] for o in bpy.context.scene.objects if o.as_pointer() in pointers]
     rest = {o.as_pointer() for o in bpy.data.objects}
+    for obj in bpy.data.objects:
+        if obj.as_pointer() in before_join:
+            obj.data = before_join[obj.as_pointer()]
+    bpy.data.batch_remove(copies)
     warnings += [f"'{pointers[p]}' " + ("stays as it was in: " if p in rest else "is gone from other scenes too: ") + f"{', '.join(scenes)}."
                  for p, scenes in shown.items()]
     if left:
@@ -469,6 +697,11 @@ def join_objects(object_names):
             obj.select_set(obj.as_pointer() in before)
         bpy.context.view_layer.objects.active = active
         return {"error": f"Blender did not join {', '.join(left)}."}
+    if uv and _draw_uv(target.data) is None:        # newer versions choose none when the first had none
+        target.data.uv_layers[uv].active_render = True
+        target.data.uv_layers.active = target.data.uv_layers[uv]
+    if color and _draw_color(target.data) is None:
+        target.data.color_attributes.render_color_index = target.data.color_attributes.find(color)
     for obj in bpy.context.view_layer.objects:
         if obj.as_pointer() in before:
             obj.select_set(True)

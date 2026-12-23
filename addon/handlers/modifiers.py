@@ -44,6 +44,42 @@ def _set_param(modifier, param, value, warnings):
     return checks.plain(actual)
 
 
+# {modifier: {parameter: (setting that decides if it is used, its values)}}
+_USED_WITH = {
+    "ARRAY": {"constant_offset_displace": ("use_constant_offset", (True,)), "relative_offset_displace": ("use_relative_offset", (True,)),
+              "offset_object": ("use_object_offset", (True,)), "merge_threshold": ("use_merge_vertices", (True,)),
+              "count": ("fit_type", ("FIXED_COUNT",)), "fit_length": ("fit_type", ("FIT_LENGTH",)), "curve": ("fit_type", ("FIT_CURVE",))},
+    "BEVEL": {"width": ("offset_type", ("OFFSET", "WIDTH", "DEPTH", "ABSOLUTE")), "width_pct": ("offset_type", ("PERCENT",)),
+              "angle_limit": ("limit_method", ("ANGLE",)), "vertex_group": ("limit_method", ("VGROUP",))},
+    "BOOLEAN": {"object": ("operand_type", ("OBJECT",)), "collection": ("operand_type", ("COLLECTION",))},
+    "DECIMATE": {"ratio": ("decimate_type", ("COLLAPSE",)), "iterations": ("decimate_type", ("UNSUBDIV",)),
+                 "angle_limit": ("decimate_type", ("DISSOLVE",)), "delimit": ("decimate_type", ("DISSOLVE",))},
+    "DISPLACE": {"texture_coords_object": ("texture_coords", ("OBJECT",)), "uv_layer": ("texture_coords", ("UV",))},
+    "EDGE_SPLIT": {"split_angle": ("use_edge_angle", (True,))},
+    "MIRROR": {"merge_threshold": ("use_mirror_merge", (True,))},
+    "REMESH": {"voxel_size": ("mode", ("VOXEL",)), "octree_depth": ("mode", ("BLOCKS", "SMOOTH", "SHARP")),
+               "scale": ("mode", ("BLOCKS", "SMOOTH", "SHARP")), "sharpness": ("mode", ("SHARP",))},
+    "SCREW": {"merge_threshold": ("use_merge_vertices", (True,))},
+    "SIMPLE_DEFORM": {"factor": ("deform_method", ("TAPER", "STRETCH")), "angle": ("deform_method", ("TWIST", "BEND"))},
+}
+_NEEDS_OBJECT = {"CURVE": "object", "LATTICE": "object", "SHRINKWRAP": "target"}
+
+
+def _unused_params(modifier, params):
+    """Sentences about parameters that have no effect with the other settings of the modifier."""
+    notes = []
+    for param in params:
+        switch, values = _USED_WITH.get(modifier.type, {}).get(param, (None, ()))
+        if getattr(modifier, param, None) in (None, "") or switch is None or getattr(modifier, switch, values[0]) in values:
+            continue
+        wanted = " or ".join(str(v).lower() if isinstance(v, bool) else v for v in values)
+        notes.append(f"{param} has no effect while {switch} is {checks.plain(getattr(modifier, switch))}: set {switch} to {wanted}.")
+    if (modifier.type == 'ARRAY' and {"use_constant_offset", "constant_offset_displace"} & set(params) and "use_relative_offset" not in params
+            and modifier.use_constant_offset and modifier.use_relative_offset and any(modifier.relative_offset_displace)):
+        notes.append("The relative offset is on too and is added to the constant one. Set use_relative_offset to false for the constant offset alone.")
+    return notes
+
+
 def add_modifier(object_name, type, name=None, **params):
     """Add a modifier to an object.
 
@@ -99,6 +135,9 @@ def add_modifier(object_name, type, name=None, **params):
 
     if type == "BOOLEAN" and not (modifier.collection if modifier.operand_type == 'COLLECTION' else modifier.object):
         warnings.append("BOOLEAN modifier requires an 'object' parameter for the cutter mesh.")
+    if type in _NEEDS_OBJECT and getattr(modifier, _NEEDS_OBJECT[type]) is None:
+        warnings.append(f"A {type} modifier does nothing without '{_NEEDS_OBJECT[type]}': give it the name of an object.")
+    warnings += _unused_params(modifier, params)
 
     if type == "MIRROR":
         existing_mirrors = [m for m in obj.modifiers if m.type == 'MIRROR' and m.name != modifier.name]
@@ -135,7 +174,7 @@ def set_modifier_param(object_name, modifier_name, param, value):
         "status": "ok",
         "message": f"Set '{param}' on modifier '{modifier_name}' of '{object_name}'",
         "value": actual,
-    }, warnings + [linked_note(obj)])
+    }, warnings + _unused_params(modifier, [param]) + [linked_note(obj)])
 
 
 def apply_modifier(object_name, modifier_name):

@@ -6,6 +6,7 @@
 """
 
 import contextlib
+import math
 import re
 from collections import Counter
 
@@ -308,6 +309,9 @@ def _shape_at_risk(moving):
     found = []
     for obj in bpy.context.view_layer.objects:
         names = _shape_modifiers(obj) if obj.type == 'MESH' else []
+        if obj.type == 'CURVE' and obj in moving and (obj.data.bevel_depth or obj.data.extrude or obj.data.bevel_object):
+            found.append(obj)
+            continue
         if names and (obj in moving or any(
                 m.type in _READS_SCENE or any(p.type == 'POINTER' and p.identifier != "rna_type" and getattr(m, p.identifier) is not None
                                               for p in m.bl_rna.properties)
@@ -320,8 +324,11 @@ def _shape(obj):
     """Positions of the evaluated vertices of the object in the world."""
     try:
         evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        points = np.empty(len(evaluated.data.vertices) * 3, np.float32)
-        evaluated.data.vertices.foreach_get("co", points)
+        mesh = evaluated.data if obj.type == 'MESH' else evaluated.to_mesh()
+        points = np.empty(len(mesh.vertices) * 3, np.float32)
+        mesh.vertices.foreach_get("co", points)
+        if obj.type != 'MESH':
+            evaluated.to_mesh_clear()
         turn, place = np.array(evaluated.matrix_world.to_3x3(), np.float32), np.array(evaluated.matrix_world.translation, np.float32)
         return points.reshape(-1, 3) @ turn.T + place
     except Exception as e:
@@ -361,6 +368,7 @@ class AppliedTransforms:
         self.skipped = []       # names of lights, cameras, collection instances, ...: nothing to apply their transform to
         self.kept = {}          # object name -> (transforms that were left, reason, how to apply them by hand)
         self.reshaped = {}      # object name -> modifiers that give another shape now
+        self.sections = []      # names of curves whose bevel or extrusion has another shape now
         self.reshaded = {}      # names of objects whose custom normals Blender bends
         self._transforms = []   # (object, {prop: value})
         self._data = []         # (object, holder of the original data, backup or None)
@@ -403,6 +411,10 @@ class AppliedTransforms:
             messages.append(f"Applying changed the shape of {', '.join(names[:10])}{more}: these modifiers work from the origin or "
                             "the scale of an object. If the new shape is wrong, undo, then apply these modifiers first "
                             "(apply_modifier) or leave the transforms as they are")
+        if self.sections:
+            messages.append(f"The bevel or extrusion of {_names(self.sections)} has another shape now: the scale went into the points of the "
+                            "curve, which cannot hold a cross-section that is stretched. If it is wrong, undo and convert the curve to a mesh "
+                            "first, or leave its scale")
         if self.reshaded:
             messages.append(f"The shading of {_names(self.reshaded)} can look different now: a mirrored or uneven scale changes "
                             "custom normals when Blender applies it. Look at it, and undo if it is wrong")
@@ -570,7 +582,11 @@ def apply_transforms(objects, location=True, rotation=True, scale=True):
             bpy.context.view_layer.update()
             while shapes:       # one at a time: a scene can have many large meshes
                 other, before = shapes.popitem()
-                if not _same_shape(before, _shape(other)):
+                if _same_shape(before, _shape(other)):
+                    continue
+                if other.type == 'CURVE':
+                    state.sections.append(other.name)
+                else:
                     state.reshaped[other.name] = _shape_modifiers(other)
     except TransformError:
         state.rollback()
@@ -1084,12 +1100,40 @@ def _components(vertex_count, edges):
         labels = new
 
 
-def flipped_normals(mesh):
+def _is_cavity(mesh, vertex_part, inner, low, high, volume, closed):
+    """True if the closed part *inner* lies in another closed part that faces outward, as the inside of a hollow wall does."""
+    around = np.flatnonzero(closed & (low < low[inner]).all(1) & (high > high[inner]).all(1))
+    if not len(around):
+        return False
+    points = np.empty(len(mesh.vertices) * 3, np.float32)
+    mesh.vertices.foreach_get("co", points)
+    points = points.reshape(-1, 3).astype(np.float64)
+    corners = np.empty(len(mesh.loop_triangles) * 3, np.int32)
+    mesh.loop_triangles.foreach_get("vertices", corners)
+    corners = corners.reshape(-1, 3)
+    tests = points[vertex_part == inner]
+    tests = tests[::max(1, len(tests) // 60)]
+    for outer in around[np.argsort(np.abs(volume[around]))]:       # the nearest one decides
+        a, b, c = (points[corners[vertex_part[corners[:, 0]] == outer]][:, i] for i in range(3))
+        for point in tests:     # the angle that the outer part covers: all around the point, or it is outside
+            u, v, w = a - point, b - point, c - point
+            lu, lv, lw = (np.linalg.norm(x, axis=1) for x in (u, v, w))
+            angle = 2 * np.arctan2(np.einsum("ij,ij->i", u, np.cross(v, w)), lu * lv * lw + np.einsum("ij,ij->i", u, v) * lw
+                                   + np.einsum("ij,ij->i", v, w) * lu + np.einsum("ij,ij->i", w, u) * lv).sum() / (4 * math.pi)
+            if abs(angle) < 0.5:
+                break
+        else:
+            return bool(volume[outer] > 0)
+    return False
+
+
+def flipped_normals(mesh, cavities=None):
     """Return (faces pointing inward, faces, edges where neighbouring faces disagree).
 
     A connected part counts as inward when it is closed or nearly closed and its
     signed volume is negative. Open surfaces such as planes and terrain have no
-    inside, so only disagreeing neighbours are counted there.
+    inside, so only disagreeing neighbours are counted there. The inside of a
+    hollow wall is right as it is: *cavities*, a list, gets the face count of each.
     """
     faces = len(mesh.polygons)
     if not faces:
@@ -1114,7 +1158,7 @@ def flipped_normals(mesh):
     mixed = (used == 2) & (np.abs(direction) == 2)
 
     labels = _components(len(mesh.vertices), edges)
-    _, part = np.unique(labels[loop_vert[starts]], return_inverse=True)
+    roots, part = np.unique(labels[loop_vert[starts]], return_inverse=True)
     parts = part.max() + 1
 
     def total(values):
@@ -1131,6 +1175,20 @@ def flipped_normals(mesh):
     if mixed.any():
         mixed_parts[part[np.isin(labels[loop_vert[starts]], labels[edges[mixed, 0]])]] = True
     inward = (openness < 0.3) & (volume < -threshold) & ~mixed_parts
+    closed = (openness < 1e-3) & ~mixed_parts
+    inner = np.flatnonzero(inward & closed)
+    if len(inner) and parts > 1 and len(inner) * faces < 5e6:       # more would take too long: those count as inward
+        mesh.calc_loop_triangles()
+        vertex_part = np.where(np.isin(labels, roots), np.searchsorted(roots, labels), -1)
+        low, high = np.full((parts, 3), np.inf), np.full((parts, 3), -np.inf)
+        points = read(mesh.vertices, "co", 3, np.float32)
+        np.minimum.at(low, vertex_part[loop_vert], points[loop_vert])
+        np.maximum.at(high, vertex_part[loop_vert], points[loop_vert])
+        for i in inner:
+            if _is_cavity(mesh, vertex_part, i, low, high, volume, closed):
+                inward[i] = False
+                if cavities is not None:
+                    cavities.append(int(np.count_nonzero(part == i)))
     return int(np.count_nonzero(inward[part])), faces, int(np.count_nonzero(mixed))
 
 

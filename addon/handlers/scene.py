@@ -3,7 +3,7 @@
 import bpy
 
 from . import checks
-from .objects import dimensions_of, rotation_of
+from .objects import dimensions_of, from_parent, rotation_of, world_matrix, world_size_of
 
 
 def get_scene_info():
@@ -14,6 +14,7 @@ def get_scene_info():
         - frame_range: start, end, current frame and fps
         - render_engine: active render engine identifier
         - render_resolution: x, y and percentage scale
+        - units: unit system, metres per Blender unit and the unit shown
         - objects: list of all objects with core properties
         - collections: list of all collections and their direct objects
         - materials: list of all material names
@@ -67,6 +68,11 @@ def get_scene_info():
         "frame_range": frame_info,
         "render_engine": scene.render.engine,
         "render_resolution": render_resolution,
+        "units": {
+            "system": scene.unit_settings.system,
+            "scale_length": round(scene.unit_settings.scale_length, 6),
+            "length_unit": scene.unit_settings.length_unit,
+        },
         "objects": objects,
         "collections": collections,
         "materials": materials,
@@ -102,7 +108,12 @@ def get_object_info(name):
         "parent": obj.parent.name if obj.parent else None,
         "children": [child.name for child in obj.children],
         "visible": obj.visible_get(),
+        "hide_render": obj.hide_render,
+        "world_location": list(world_matrix(obj).translation),
+        "world_size": world_size_of(obj),
     }
+    if obj.parent:
+        info["location_from_parent"] = list(from_parent(obj).translation)
 
     # --- Modifiers ---
     info["modifiers"] = [
@@ -221,6 +232,11 @@ def get_context_hints():
         warnings.extend(object_warnings)
 
     # --- Scene-level suggestions ---
+    units = scene.unit_settings
+    if units.system != 'NONE' and abs(units.scale_length - 1) > 1e-6:
+        suggestions.append(
+            f"Unit Scale is {units.scale_length:g}: one Blender unit is {units.scale_length:g} m. All tools take Blender units, "
+            f"so 2 m is {2 / units.scale_length:g}.")
     mesh_objects = [o for o in scene.objects if o.type == 'MESH']
     light_objects = [o for o in scene.objects if o.type == 'LIGHT']
     camera_objects = [o for o in scene.objects if o.type == 'CAMERA']
@@ -283,9 +299,15 @@ def _absolute(path):
     import os
 
     checks.text("path", path)
+    path = os.path.expanduser(path)
     if path.startswith("//") and not bpy.data.filepath:
         raise ValueError(f"{path} is relative to the open .blend file, which is not saved yet. Give a full path.")
     return os.path.abspath(bpy.path.abspath(path))
+
+
+def _unsaved_images():
+    """Names of images that were painted or baked and are neither saved nor packed since. A .blend file does not keep that."""
+    return [i.name for i in bpy.data.images if i.is_dirty and i.users and i.type not in {'RENDER_RESULT', 'COMPOSITING'}]
 
 
 def save_blend_copy(path, overwrite=False):
@@ -304,12 +326,15 @@ def save_blend_copy(path, overwrite=False):
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=True, check_existing=False)
     if not os.path.isfile(path):
         raise RuntimeError(f"Blender reported success but no file was written: {path}")
+    images = _unsaved_images()
     return checks.with_warnings({
         "saved": path,
         "size_bytes": os.path.getsize(path),
         "current_file": bpy.data.filepath,
         "current_file_dirty": bpy.data.is_dirty,
-    }, ["This is the path of the open file itself: the file on disk was replaced by the current state."] if own else [])
+    }, [own and "This is the path of the open file itself: the file on disk was replaced by the current state.",
+        images and f"The file does not have the changes of these images, which are only in memory: {', '.join(images)}. "
+                   "Save or pack them (image.save(), image.pack()) and save the copy again."])
 
 
 def open_blend(path, discard_unsaved=False):
@@ -321,19 +346,25 @@ def open_blend(path, discard_unsaved=False):
         raise ValueError(f"File not found: {path}")
     if not path.lower().endswith(".blend"):
         raise ValueError(f"Not a .blend file: {path}")
-    if bpy.data.is_dirty and not discard_unsaved:
+    images = _unsaved_images()
+    if (bpy.data.is_dirty or images) and not discard_unsaved:
         raise RuntimeError(
-            "The current file has unsaved changes. Save it (or save_blend_copy), "
-            "or pass discard_unsaved=True to drop them.")
+            ("The current file has unsaved changes. Save it (or save_blend_copy), " if bpy.data.is_dirty else "")
+            + (f"These images have unsaved changes, which a .blend file does not keep: {', '.join(images)}. Save or pack them "
+               "first (image.save(), or image.pack() and save the .blend), " if images else "")
+            + "or pass discard_unsaved=True to drop them.")
     bpy.ops.wm.open_mainfile(filepath=path, load_ui=False)
     scene = bpy.context.scene
     count = len(bpy.data.objects)
+    saved_by, this = tuple(bpy.data.version)[:2], bpy.app.version[:2]
     return checks.with_warnings({
         "opened": bpy.data.filepath,
         "scene": scene.name if scene else None,
         "object_count": count,
         "objects": [o.name for o in list(bpy.data.objects)[:50]],
-    }, [f"objects lists the first 50 of {count}."] if count > 50 else [])
+    }, [count > 50 and f"objects lists the first 50 of {count}.",
+        saved_by > this and f"The file was saved by a newer Blender ({saved_by[0]}.{saved_by[1]}) than this one ({this[0]}.{this[1]}): what this one "
+                            "does not know is lost, and saving over the file loses it for good. Save under another name."])
 
 
 HANDLERS = {

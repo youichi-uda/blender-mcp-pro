@@ -40,6 +40,8 @@ def _finalize_mesh(bm, name, location=(0, 0, 0), warnings=()):
         obj = bpy.data.objects.new(name, mesh)
         obj.location = mathutils.Vector(location)
         link_new(obj)
+        for other in bpy.context.view_layer.objects:
+            other.select_set(False)
         bpy.context.view_layer.objects.active = obj
         obj.select_set(True)
     warnings.append(checks.differs("name", name, obj.name))
