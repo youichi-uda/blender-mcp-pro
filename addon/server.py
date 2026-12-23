@@ -63,7 +63,9 @@ def recv_all(conn):
 def send_all(conn, data):
     encoded = data.encode("utf-8")
     header = struct.pack(">I", len(encoded))
-    conn.sendall(header + encoded)
+    if sys.platform == "darwin":        # Blender 4.2 would be ended by SIGPIPE when the client is gone
+        conn.setsockopt(socket.SOL_SOCKET, 0x1022, 1)       # SO_NOSIGPIPE
+    conn.sendall(header + encoded, getattr(socket, "MSG_NOSIGNAL", 0) if sys.platform == "linux" else 0)
 
 
 import os as _os
@@ -209,7 +211,7 @@ def _ensure_timer_alive():
 
 
 def _gone(conn):
-    """True when the other side has closed the connection."""
+    """True when the other side has closed the connection, or only its sending half (our server.py never does that)."""
     try:
         return bool(select.select([conn], [], [], 0)[0]) and conn.recv(1, socket.MSG_PEEK) == b""
     except OSError:

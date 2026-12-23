@@ -72,27 +72,23 @@ def set_world_matrix(obj, world):
 
 def from_parent(obj):
     """Where the object is, measured from its parent. The location says something else when set_parent kept it in place."""
-    return obj.matrix_parent_inverse @ obj.matrix_basis
+    return world_matrix(obj.parent).inverted_safe() @ world_matrix(obj)
 
 
-def _offset_note(obj, location, turned):
-    """None, or the sentence that says that these values are not measured from the parent, and which location is."""
-    inverse = obj.matrix_parent_inverse
-    if not obj.parent or inverse == Matrix() or abs(inverse.determinant()) < 1e-20:
+def _is_identity(matrix):
+    return all(abs(a - b) < 1e-5 for x, y in zip(matrix, Matrix.Identity(len(matrix))) for a, b in zip(x, y))
+
+
+def _offset_note(obj, asked):
+    """None, or the sentence that says that these values count neither from the world nor from the parent."""
+    if not obj.parent:
         return None
-    if location is None:
-        plain = all(abs(a - b) < 1e-6 for x, y in zip(inverse.to_3x3(), Matrix.Identity(3)) for a, b in zip(x, y))
-        return None if plain or not turned else (
-            f"rotation and scale of '{obj.name}' are not measured from its parent '{obj.parent.name}': the parent was turned or "
-            "scaled when they were connected.")
-    place = inverse.inverted() @ Vector(location) - obj.delta_location
-    return (f"'{obj.name}' is now at {_rounded(from_parent(obj).translation)} from its parent '{obj.parent.name}': location does not "
-            f"start at the parent, because the object stayed in place when they were connected. For {_rounded(location)} from the "
-            f"parent use location={_rounded(place)}.")
-
-
-def _rounded(values):
-    return [float(f"{v:.7g}") + 0.0 for v in values]
+    spaces = (_parent_space(obj), obj.matrix_parent_inverse)
+    names = [name for name in asked if not any(_is_identity(m if name == "location" else m.to_3x3()) for m in spaces)]
+    if not names:
+        return None
+    return (f"'{obj.name}' kept its place when it was connected to '{obj.parent.name}', so its {' and '.join(names)} count from neither "
+            "the world nor the parent. world_location is where it is now.")
 
 
 def dimensions_of(obj):
@@ -231,7 +227,16 @@ def _uses(user, gone):
         for bone in user.pose.bones if user.pose else ():
             for con in bone.constraints:
                 look(con, f"constraint '{con.name}' of bone '{bone.name}' in '{user.name}'")
-        if found or user.parent in gone and not user.animation_data:
+            if bone.custom_shape in gone:
+                found.append((f"shape of bone '{bone.name}' in '{user.name}'", False))
+        joint, drivers = user.rigid_body_constraint, user.animation_data.drivers if user.animation_data else ()
+        if joint and (joint.object1 in gone or joint.object2 in gone):
+            found.append((f"rigid body constraint of '{user.name}'", False))
+        if any(target.id in gone for d in drivers for v in d.driver.variables for target in v.targets):
+            found.append((f"driver of '{user.name}'", False))
+        if any(isinstance(value, bpy.types.Object) and value in gone for value in user.values()):
+            found.append((f"custom property of '{user.name}'", False))
+        if found or user.parent in gone:
             return found
     elif isinstance(user, bpy.types.Curve):
         found += [(f"{key[:5]} of curve '{user.name}'", False) for key in ("bevel_object", "taper_object") if getattr(user, key) in gone]
@@ -310,10 +315,12 @@ def _one_uv_map(target, others, own, warnings):
             continue
         name = layer.name
         if main in obj.data.uv_layers or _asks_for_uv(obj, name):
+            taken = main in obj.data.uv_layers
             warnings.append(f"The texture of '{obj.name}' uses the UV map '{name}', that of '{target.name}' uses '{main}'. They were not "
-                            f"put together, because '{obj.name}' " + (f"also has a '{main}'" if main in obj.data.uv_layers else
-                                                                     f"names '{name}' in a material or modifier") + ". Look at the texture; "
-                            "if it is wrong, undo and give both maps one name first.")
+                            f"put together, because '{obj.name}' " + (f"also has a '{main}'" if taken else f"names '{name}' in a material or modifier")
+                            + ". Look at the texture; if it is wrong, undo and "
+                            + (f"rename '{main}' of '{obj.name}' to another name, then '{name}' to '{main}'." if taken else
+                               f"rename '{name}' of '{obj.name}' to '{main}', in that material or modifier too."))
             continue
         own(obj).uv_layers[name].name = main
         renamed.append(f"'{name}' of '{obj.name}'")
@@ -433,22 +440,24 @@ def _own_copy(obj, copy):
 
 
 def _follows_note(new_obj):
-    """None, or the sentence that says that a copy still belongs to the parent or the rig of the original."""
+    """(warning, note), each None or the sentence that says that a copy still belongs to the parent or the rig of the original."""
     rigs = {m.object: m.name for m in new_obj.modifiers if m.type == 'ARMATURE' and m.object}
     parent, on = new_obj.parent, new_obj.parent_type
     leader = next(iter(rigs), parent)
     if leader is None:
-        return None
+        return None, None
     links = ([f"its Armature modifier '{rigs[leader]}' uses it"] if rigs else []) + (
         [f"it is on its bone '{new_obj.parent_bone}'" if on == 'BONE' else "it is its parent"] if parent == leader else [])
     own = _own_copy(leader, new_obj)
+    if not own and not rigs:        # one more wheel for the same car
+        return None, f"'{new_obj.name}' follows '{leader.name}' too: {links[0]}"
     to = repr(own.name) if own else f"<the copy of '{leader.name}'>"
     steps = [f"set_modifier_param(object_name='{new_obj.name}', modifier_name='{rigs[leader]}', param='object', value={to})"] if rigs else []
     if parent == leader:
         steps.append(f"set_parent(child='{new_obj.name}', parent={to})" if on == 'OBJECT'
                      else f"set the parent to {to} with execute_python (keep parent_type and parent_bone)")
     first = "" if own else f"duplicate_object(name='{leader.name}') if it has no copy yet, then "
-    return f"'{new_obj.name}' still follows '{leader.name}': {' and '.join(links)}. To make it follow a copy: {first}{' and '.join(steps)}."
+    return f"'{new_obj.name}' still follows '{leader.name}': {' and '.join(links)}. To make it follow a copy: {first}{' and '.join(steps)}.", None
 
 
 def duplicate_object(name, linked=False):
@@ -474,14 +483,18 @@ def duplicate_object(name, linked=False):
     if new_obj.animation_data and new_obj.animation_data.action:
         warnings.append(f"Both objects play the action '{new_obj.animation_data.action.name}': "
                         "changing its keyframes changes both.")
-    warnings.append(_follows_note(new_obj))
+    follows, note = _follows_note(new_obj)
+    warnings.append(follows)
     reply = {
         "original": name,
         "new_name": new_obj.name,
         "linked": linked,
     }
+    notes = [note] if note else []
     if any(slot.material for slot in new_obj.material_slots):
-        reply["note"] = f"materials are shared with '{name}'; for another colour create and assign a new material"
+        notes.append(f"materials are shared with '{name}'; for another colour create and assign a new material")
+    if notes:
+        reply["note"] = "; ".join(notes)
     return checks.with_warnings(reply, warnings)
 
 
@@ -522,14 +535,16 @@ def set_transform(name, location=None, rotation=None, scale=None):
 
     wanted = {prop: checks.plain(getattr(obj, prop)) for prop in asked}
     bpy.context.view_layer.update()     # a driver sets its own value here
+    note = _offset_note(obj, [key for key, value in (("location", location), ("rotation", rotation), ("scale", scale)) if value is not None])
     return checks.with_warnings({
         "name": name,
         "location": list(obj.location),
         "rotation": rotation_of(obj),
         "scale": list(obj.scale),
         "world_location": list(world_matrix(obj).translation),
+        **({"note": note} if note else {}),
     }, _not_kept(obj, asked) + [checks.differs(prop, value, getattr(obj, prop)) for prop, value in wanted.items()]
-       + [_offset_note(obj, location, rotation is not None or scale is not None), linked_note(obj)] if asked else [])
+       + [linked_note(obj)] if asked else [])
 
 
 def _off_animation(obj):
@@ -591,6 +606,17 @@ def set_parent(child, parent):
                 f"To keep '{child}' here: clear_parent(name='{child}'), set_frame(frame={now}), then set_parent again."])
 
 
+def _parent_acts_on(space, prop):
+    """True if keyframes of this property give another result without the matrix of the parent."""
+    if prop.endswith("location"):
+        return not _is_identity(space)
+    turned = space.to_3x3()
+    size = turned.col[0].length
+    if size < 1e-9 or turned.determinant() < 0 or not _is_identity(turned.transposed() @ turned * (1 / size ** 2)):
+        return True         # stretched or mirrored
+    return abs(size - 1) > 1e-5 if prop.endswith("scale") else not _is_identity(turned * (1 / size))
+
+
 def clear_parent(name, keep_transform=True):
     """Clear the parent of an object, optionally keeping its world transform."""
     obj = bpy.data.objects.get(name)
@@ -600,23 +626,25 @@ def clear_parent(name, keep_transform=True):
     if not obj.parent:
         return {"error": f"Object '{name}' has no parent"}
 
-    old_parent = obj.parent.name
+    old_parent, scene = obj.parent.name, bpy.context.scene
     warnings = []
 
     bpy.context.view_layer.update()
     before = world_matrix(obj)
     basis = obj.matrix_basis.copy()
-    own = _parent_space(obj) @ basis
+    space = _parent_space(obj)
+    own = space @ basis
     obj.parent = None
     obj.parent_type = 'OBJECT'
     if keep_transform:
         obj.matrix_world = own
         warnings.append(_moved(obj, before, "it has shear from its parent, or constraints"))
-        moving = [path for paths in _moved_by(obj) for path in paths if path in export_utils._TRANSFORM_PROPS]
-        if moving and not checks.same([list(r) for r in own], [list(r) for r in basis]):
+        moving = [path for paths in _moved_by(obj) for path in paths if path in export_utils._TRANSFORM_PROPS and _parent_acts_on(space, path)]
+        if moving:
             warnings.append(f"{', '.join(dict.fromkeys(moving))} of '{name}' is animated, with values that start at the parent: from the next "
-                            "frame on it is in another place. Undo and bake the animation without the parent instead "
-                            "(bpy.ops.nla.bake with visual_keying=True, clear_parents=True).")
+                            f"frame on it is in another place. Undo, select only '{name}', make it active and bake it without the parent instead: "
+                            f"bpy.ops.nla.bake(frame_start={scene.frame_start}, frame_end={scene.frame_end}, visual_keying=True, "
+                            "clear_parents=True, bake_types={'OBJECT'})")
     warnings.append(linked_note(obj))
 
     return checks.with_warnings({
@@ -698,15 +726,19 @@ def _weights_note(target, others):
     if not rig or target.type != 'MESH':
         return None
     bones = {b.name for b in rig.data.bones if b.use_deform}
-    still = []
+    still, partly = [], []
     for obj in others:
         groups = {g.index for g in obj.vertex_groups if g.name in bones}
-        if not groups or any(not any(g.weight > 0 and g.group in groups for g in v.groups) for v in obj.data.vertices):
-            still.append(obj.name)
-    if not still:
-        return None
-    return (f"{export_utils._names(still)} had vertices without weights for the bones of '{rig.name}': they stay behind when it moves. "
-            f"Undo, call parent_mesh_to_armature(mesh_name=..., armature_name='{rig.name}') for each, then join again.")
+        has = {any(g.weight > 0 and g.group in groups for g in v.groups) for v in obj.data.vertices} if groups else {False}
+        if False in has:
+            (partly if True in has else still).append(obj.name)
+    notes = []
+    if still:
+        notes.append(f"{export_utils._names(still)} had no weights for the bones of '{rig.name}': the vertices stay behind when it moves. "
+                     f"Undo, call parent_mesh_to_armature(mesh_name=..., armature_name='{rig.name}') for each, then join again.")
+    if partly:
+        notes.append(f"Some vertices of {export_utils._names(partly)} had no weights for the bones of '{rig.name}': those stay behind when it moves.")
+    return " ".join(notes) or None
 
 
 def join_objects(object_names):
@@ -767,9 +799,11 @@ def join_objects(object_names):
     if lost:
         warnings.append(f"Animation and custom properties of the joined objects are gone: {'; '.join(lost)}.")
     mirrored = [o.name for o in objects if world_matrix(o).determinant() < 0]
+    above = [o.name for o in objects if o.name in mirrored and o.matrix_basis.determinant() > 0]     # its parent mirrors it
     if target.type == 'MESH' and 0 < len(mirrored) < len(objects):
         warnings.append(f"{export_utils._names(mirrored)} had a mirrored (negative) scale and the others not, so some faces point inward now. "
-                        f"Undo and call apply_all_transforms(object_names={mirrored}, location=False, rotation=False) first.")
+                        "Undo and call " + "".join(f"clear_parent(name='{n}'), " for n in above)
+                        + f"apply_all_transforms(object_names={mirrored}, location=False, rotation=False) first.")
     children = [c for o in others for c in o.children if c not in objects]
     if children:
         moving = _will_move(children)

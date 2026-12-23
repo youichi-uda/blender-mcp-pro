@@ -16,6 +16,7 @@ import urllib.parse
 
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 from . import export_utils
 from .animation import _get_fcurves
@@ -198,12 +199,15 @@ def _stem(image):
     return re.sub(r'[<>:"/\\|?*%#\x00-\x1f\s]', "_", name).strip("._")[:60] or "image"
 
 
-def _free_name(path, folder, taken):
-    """A name for the file at path in folder: its own, or a numbered one when another picture has that. taken: {name: path}"""
+def _free_name(path, folder, taken, own=()):
+    """A name for the file at path in folder: its own, or a numbered one when another picture has that. taken: {name: path}
+
+    own: names in the folder that may be replaced.
+    """
     stem, ext = os.path.splitext(os.path.basename(path))
     number, name = 1, stem + ext
     while True:
-        there = [p for p in (taken.get(name.casefold()), os.path.join(folder, name)) if p and os.path.exists(p)]
+        there = [p for p in (taken.get(name.casefold()), None if name.casefold() in own else os.path.join(folder, name)) if p and os.path.exists(p)]
         if all(_same_file(p, path) for p in there):
             taken[name.casefold()] = path
             return name
@@ -240,21 +244,26 @@ def pictures(format, objects, path, warnings):
                 yield {"path_mode": 'COPY', "embed_textures": True} if files else {}
             return
         if format == "OBJ":     # the .mtl file names them, so they go next to it
-            taken, made, renamed = {}, [], []
+            taken, made, renamed, saved, own = {}, [], [], [], _own_pictures(path)
             try:
                 for image, file in files.items():
-                    name = _free_name(file, folder, taken)
+                    name = _free_name(file, folder, taken, own)
                     target = os.path.join(folder, name)
                     if name != os.path.basename(file):
                         renamed.append((os.path.basename(file), name))
                     if not os.path.exists(target):
                         made.append(target)
                         shutil.copyfile(file, target)
+                    elif not _same_file(file, target):
+                        saved.append((shutil.copyfile(target, os.path.join(temp, f"old{len(saved)}")), target))
+                        shutil.copyfile(file, target)
                     files[image] = target
                 with _shown_from(nodes, files):
                     yield {}
             except BaseException:
                 _remove(made)
+                for old, target in saved:
+                    shutil.copyfile(old, target)
                 raise
             try:
                 with open(os.path.splitext(path)[0] + ".mtl", encoding="utf-8", errors="replace") as f:
@@ -282,6 +291,29 @@ def pictures(format, objects, path, warnings):
         with _shown_from(nodes, swap):
             yield {}
         _tell_renamed([(old, new) for old, new in renamed if os.path.exists(os.path.join(place, new))], place, warnings)
+
+
+def _mtl_pictures(path):
+    """Names (small letters) of the pictures next to a .mtl file that it uses."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [line.strip() for line in f if line.lstrip().lower().startswith(("map_", "norm ", "bump ", "refl "))]
+    except OSError:
+        return set()
+    folder = os.path.dirname(path)
+    names = os.listdir(folder)
+    return {n.casefold() for n in names if any(line.endswith((" " + n, "/" + n, os.sep + n)) for line in lines)}
+
+
+def _own_pictures(path):
+    """Pictures that only the .obj file at path uses, from the last time it was written."""
+    mtl = os.path.splitext(path)[0] + ".mtl"
+    own = _mtl_pictures(mtl)
+    for name in os.listdir(os.path.dirname(path)) if own else ():
+        if name.lower().endswith(".mtl") and name.casefold() != os.path.basename(mtl).casefold():
+            own -= _mtl_pictures(os.path.join(os.path.dirname(path), name))
+    shown = {os.path.normcase(os.path.realpath(_on_disk(i))) for i in bpy.data.images if i.filepath and not i.packed_file}
+    return {n for n in own if os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(path), n))) not in shown}
 
 
 def _remove(paths):
@@ -312,9 +344,11 @@ def _pictures_of(gltf):
 def place_gltf(source, target, warnings):
     """Move source (a .gltf alone with its files in a folder) to target. Pictures of others are not replaced."""
     temp, folder = os.path.dirname(source), os.path.dirname(target)
-    others = [n for n in os.listdir(temp) if n != os.path.basename(source)]
     with open(source, encoding="utf-8") as f:
         data = json.load(f)
+    # A first try can have left files here that this one does not use
+    used = {urllib.parse.unquote(i["uri"]) for kind in ("images", "buffers") for i in data.get(kind, []) if "uri" in i}
+    others = [n for n in os.listdir(temp) if n in used]
     uris = {urllib.parse.unquote(i["uri"]): i for i in data.get("images", []) if "uri" in i and not i["uri"].startswith("data:")}
     own = set(_pictures_of(target))
     for name in os.listdir(folder) if own else ():
@@ -371,6 +405,21 @@ _MAKES_INSTANCES = {"GeometryNodeInstanceOnPoints", "GeometryNodeGeometryToInsta
                     "GeometryNodeStringToCurves"}
 
 
+def _copies_of_itself(objects, inside):
+    """Those whose instances have geometry of their own. USD export writes the object itself in the place of these; instances of objects
+    and collections (Object Info with As Instance, Collection Info) are right there."""
+    objects, own, levels = set(objects), set(), {}
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+        if not inst.is_instance or not inst.parent:
+            continue
+        made, parent = inst.object.original, inst.parent.original
+        if made == parent and parent in objects and (parent.type == 'MESH' or inst.matrix_world != inst.parent.matrix_world):
+            own.add(parent)
+        elif made in inside:        # deeper than the object itself: made by its nodes
+            levels.setdefault(made, set()).add(sum(i != 0x7fffffff for i in inst.persistent_id))
+    return own | {o for o, found in levels.items() if len(found) > 1}
+
+
 _MAKES_FACES = {"GeometryNodeCurveToMesh", "GeometryNodeFillCurve", "GeometryNodeConvexHull", "GeometryNodeVolumeToMesh"}
 
 
@@ -413,7 +462,8 @@ def _in_collections(objects, format):
 def real_instances(format, objects, apply_modifiers, warnings):
     """Geometry Nodes instances as real geometry while the exporter runs. Yields the objects to write.
 
-    FBX leaves instances out. USD and Alembic write the object itself in the place of each instance. OBJ is right for meshes;
+    FBX leaves instances out. USD (see _copies_of_itself()) and Alembic write the object itself in the place of each instance; Alembic
+    also loses instances of objects at times. OBJ is right for meshes;
     with curves it crashes Blender.
     """
     if format not in ("FBX", "USD", "ABC", "OBJ"):
@@ -439,6 +489,9 @@ def real_instances(format, objects, apply_modifiers, warnings):
                  and any(m.type == 'NODES' for m in export_utils.live_modifiers(o))]
         scope = {o: [(bpy.context.scene, layer)] for o in objects}
         counts = export_utils._instances(nodes, scope) if nodes else {}
+        if format == "USD":
+            own = _copies_of_itself(counts, inside)
+            counts, inside = {o: n for o, n in counts.items() if o in own}, [o for o in inside if o in own]
         solid = [o for o in _drawn_as_mesh(objects, format) if o not in counts] if format != "FBX" else []
         if not counts and not inside and not solid:
             yield objects
@@ -467,7 +520,7 @@ def real_instances(format, objects, apply_modifiers, warnings):
             warnings.append("Geometry Nodes instances were written as part of their object: "
                             + ", ".join([f"'{o.name}' ({counts[o]} instances)" for o in local[:10]] + [f"'{o.name}'" for o in inside[:10]]) + ".")
         motion = Motion()
-        frozen = [o.name for o in replace if format != "OBJ" and (motion.shape(o) or any(_changes(c) for c in _curves(o.data)))]
+        frozen = [o.name for o in replace if format != "OBJ" and (motion.shape(o) or _changing(o.data))]
         if frozen:
             warnings.append(f"The shape of {_names(frozen)} does not move in the file; it is the one of the current frame. Convert to a mesh first, "
                             "or use a mesh object for the nodes.")
@@ -498,17 +551,38 @@ def _unmodified(objects):
             mod.show_viewport = True
 
 
+def _path_offset(obj):
+    """Where a curve with "Path Animation" has its children, seen from the curve."""
+    probe = bpy.data.objects.new("Export_Probe", None)
+    try:
+        bpy.context.scene.collection.objects.link(probe)
+        probe.parent = obj
+        bpy.context.view_layer.update()
+        return obj.matrix_world.inverted_safe() @ probe.matrix_world
+    finally:
+        bpy.data.objects.remove(probe)
+
+
 @contextlib.contextmanager
 def _stand_in(obj, mesh):
     """A mesh object in the place of a curve, which is hidden meanwhile."""
     layer = bpy.context.view_layer
     name, view, render, hidden, selected = obj.name, obj.hide_viewport, obj.hide_render, obj.hide_get(), obj.select_get()
-    children = [] if getattr(obj.data, "use_path", False) else [
+    data = obj.data
+    for i, (slot, material, original) in enumerate(zip(obj.material_slots, list(mesh.materials), list(data.materials))):
+        if slot.link == 'OBJECT' and material == original:
+            mesh.materials[i] = slot.material
+    animation = data.animation_data
+    follow = getattr(data, "use_path", False) and animation and any(
+        c.data_path == "eval_time" for c in [*_curves(data), *animation.drivers])       # children move along the curve
+    children = [] if follow else [
         (c, c.matrix_parent_inverse.copy()) for c in obj.children if not c.library and not c.override_library and c.parent_type == 'OBJECT']
-    obj.name = "Export_Original"
+    offset = _path_offset(obj) if children and getattr(data, "use_path", False) else Matrix()
+    if not follow:
+        obj.name = "Export_Original"
     new = None
     try:
-        new = bpy.data.objects.new(name, mesh)
+        new = bpy.data.objects.new(f"{name}_mesh" if follow else name, mesh)
         for collection in obj.users_collection:
             collection.objects.link(new)
         new.parent, new.parent_type, new.parent_bone = obj.parent, obj.parent_type, obj.parent_bone
@@ -518,7 +592,7 @@ def _stand_in(obj, mesh):
         new.hide_viewport, new.hide_render = view, render
         for child, inverse in children:
             child.parent = new
-            child.matrix_parent_inverse = inverse
+            child.matrix_parent_inverse = offset @ inverse
         layer.update()
         new.hide_set(hidden)
         new.select_set(selected)
@@ -593,18 +667,20 @@ def flipped_mirrors(objects, apply_modifiers, warnings):
 # Motion
 # ============================================================
 
+def _played(user):
+    """F-curves of an action that is active or in an NLA strip."""
+    if not user.action:
+        return []
+    if hasattr(user.action, "slots"):
+        return [c for slot, curves in export_utils._curve_groups(user.action)
+                if slot and user.action_slot and slot.handle == user.action_slot.handle for c in curves]
+    return list(_get_fcurves(user.action))
+
+
 def _curves(block):
     """F-curves that play on a data-block now, those of NLA strips included."""
     animation = getattr(block, "animation_data", None)
-    found = []
-    if animation:
-        for user in (animation, *(s for t in animation.nla_tracks if not t.mute for s in t.strips if not s.mute)):
-            if user.action and hasattr(user.action, "slots"):
-                found += [c for slot, curves in export_utils._curve_groups(user.action)
-                          if slot and user.action_slot and slot.handle == user.action_slot.handle for c in curves]
-            elif user.action:
-                found += _get_fcurves(user.action)
-    return found
+    return [c for user in (animation, *_strips(block)) for c in _played(user)] if animation else []
 
 
 def _changes(curve):
@@ -612,6 +688,23 @@ def _changes(curve):
         return False
     values = [p.co.y for p in (curve.keyframe_points or curve.sampled_points)]
     return bool(values) and max(values) - min(values) > 1e-6 or any(m.type in {'NOISE', 'GENERATOR', 'FNGENERATOR'} for m in curve.modifiers)
+
+
+def _changing(block):
+    """Those of _curves() whose value changes with time: in the curve, or because NLA strips come, go and differ."""
+    found, strips = [c for c in _curves(block) if _changes(c)], _strips(block)
+    values = {}
+    for strip in strips:
+        comes = (strip.use_animated_influence or strip.use_auto_blend or strip.blend_in or strip.blend_out or strip.extrapolation != 'HOLD'
+                 or strip.blend_type != 'REPLACE')
+        for curve in _played(strip):
+            points = curve.keyframe_points or curve.sampled_points
+            if curve.mute or not points or curve in found:
+                continue
+            value = points[0].co.y
+            if comes or abs(values.setdefault((curve.data_path, curve.array_index), value) - value) > 1e-6:
+                found.append(curve)
+    return found
 
 
 _PLACE = re.compile(r"(delta_)?(location|rotation_\w+|scale)|constraints\[.*|pose\.bones\[.*")
@@ -630,7 +723,7 @@ class Motion:
         """True if the place of the object, or its pose, changes with time."""
         if obj not in self._moves:
             self._moves[obj] = False        # for circles
-            self._moves[obj] = (any(_PLACE.fullmatch(c.data_path) and _changes(c) for c in _curves(obj))
+            self._moves[obj] = (any(_PLACE.fullmatch(c.data_path) for c in _changing(obj))
                                 or bool(self.why(obj)) or bool(obj.parent and self.moves(obj.parent)))
         return self._moves[obj]
 
@@ -647,7 +740,7 @@ class Motion:
                     return True
                 if isinstance(target.id, bpy.types.Object) and self.moves(target.id):
                     return True
-                if target.id and any(c.data_path in target.data_path and _changes(c) for c in _curves(target.id)):
+                if target.id and any(c.data_path in target.data_path for c in _changing(target.id)):
                     return True
         return False
 
@@ -660,7 +753,7 @@ class Motion:
                 if con.mute or not con.influence:
                     continue
                 targets = [getattr(con, n, None) for n in ("target", "pole_target")] + [t.target for t in getattr(con, "targets", ())]
-                follows = con.type == 'FOLLOW_PATH' and con.target and any(_changes(c) for c in _curves(con.target.data))
+                follows = con.type == 'FOLLOW_PATH' and con.target and _changing(con.target.data)
                 if con.type == 'TRANSFORM_CACHE' or follows or any(self.moves(t) for t in targets if t and t != obj):
                     return f"constraint '{con.name}'"
         if self._rigid and obj.rigid_body and obj.rigid_body.type == 'ACTIVE' and obj.rigid_body.enabled and not obj.rigid_body.kinematic:
@@ -672,7 +765,7 @@ class Motion:
         for mod in export_utils.live_modifiers(obj):
             if mod.type in _SIMULATIONS and not (mod.type == 'FLUID' and mod.fluid_type != 'DOMAIN'):
                 return _SIMULATIONS[mod.type]
-        keyed = next((c for c in _curves(obj) if c.data_path.startswith("modifiers[") and _changes(c)), None)
+        keyed = next((c for c in _changing(obj) if c.data_path.startswith("modifiers[")), None)
         if keyed or self._driven(obj, re.compile(r"modifiers\[.*")):
             return "an animated modifier"
         return None
@@ -683,7 +776,7 @@ class Motion:
             keys = getattr(obj.data, "shape_keys", None)
             rigs = [m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object]
             if self.moves(obj) or self.shape(obj) or any(self.moves(r) for r in rigs) or keys and (
-                    any(_changes(c) for c in _curves(keys)) or self._driven(keys, re.compile(".*"))):
+                    _changing(keys) or self._driven(keys, re.compile(".*"))):
                 return True
         return False
 
@@ -720,7 +813,7 @@ def moving(objects):
 
 
 def _strips(obj):
-    animation = obj.animation_data
+    animation = getattr(obj, "animation_data", None)
     return [s for t in animation.nla_tracks if not t.mute for s in t.strips if s.action and not s.mute] if animation else []
 
 
@@ -758,27 +851,31 @@ def own_actions(objects, warnings):
             continue
         guards.append((action, own))
     strips = [s for o in animated for s in _strips(o)]
-    slots = [(o.data, len(o.data.materials)) for o in animated if hasattr(o.data, "materials") and not o.data.library]
+    bare = [o for o in animated if hasattr(o.data, "materials") and not o.data.library and not o.material_slots]
     twice = strips and all(_plain(s) for s in strips) and not _still(objects)
+    used, names, number = {k for o in bpy.data.objects for k in o.keys()}, [], 0
+    while len(names) < len(guards):
+        if f"export_owner_{number}" not in used:
+            names.append(f"export_owner_{number}")
+        number += 1
     try:
-        for i, (action, own) in enumerate(guards):
-            name = f"export_owner_{i}"
+        for name, (action, own) in zip(names, guards):
             for obj in own:
                 if not obj.library:
                     obj[name] = 0.0
                     props.append((obj, name))
-        for i, (action, own) in enumerate(guards):
+        for name, (action, own) in zip(names, guards):
             for curves in [c for _slot, c in export_utils._curve_groups(action) if len(c)]:
-                added.append((curves, curves.new(f'["export_owner_{i}"]')))
+                added.append((curves, curves.new(f'["{name}"]')))
         yield {"bake_anim_use_nla_strips": False} if twice else {}      # or each is in the file two times
     finally:
         for curves, curve in added:
             curves.remove(curve)
         for obj, name in props:
             del obj[name]
-        for data, count in slots:       # the exporter adds an empty slot to what moves and has none
-            while len(data.materials) > count:
-                data.materials.pop(index=len(data.materials) - 1)
+        for obj in bare:        # the exporter adds an empty slot to what moves and has none
+            if obj.material_slots:
+                obj.data.materials.clear()
     if unsure:
         warnings.append(f"Action {_names(unsure)} is on every animated object in the file, because Blender does not know which one it was made for "
                         "and FBX export plays it on all that it fits. Assign it to its object, or delete it if it is not needed.")
@@ -792,7 +889,7 @@ def together_note(objects, format):
     for obj in objects:
         for block in (obj, getattr(obj.data, "shape_keys", None) if format != "FBX" else None):
             animation = getattr(block, "animation_data", None)
-            if animation and animation.action and any(_changes(c) for c in _curves(block)):
+            if animation and animation.action and _changing(block):
                 clips.setdefault(animation.action.name, obj.name)
     if len(clips) < 2:
         return None

@@ -49,8 +49,7 @@ _USED_WITH = {
     "ARRAY": {"constant_offset_displace": ("use_constant_offset", (True,)), "relative_offset_displace": ("use_relative_offset", (True,)),
               "offset_object": ("use_object_offset", (True,)), "merge_threshold": ("use_merge_vertices", (True,)),
               "count": ("fit_type", ("FIXED_COUNT",)), "fit_length": ("fit_type", ("FIT_LENGTH",)), "curve": ("fit_type", ("FIT_CURVE",))},
-    "BEVEL": {"width": ("offset_type", ("OFFSET", "WIDTH", "DEPTH", "ABSOLUTE")), "width_pct": ("offset_type", ("PERCENT",)),
-              "angle_limit": ("limit_method", ("ANGLE",)), "vertex_group": ("limit_method", ("VGROUP",))},
+    "BEVEL": {"angle_limit": ("limit_method", ("ANGLE",)), "vertex_group": ("limit_method", ("VGROUP",))},
     "BOOLEAN": {"object": ("operand_type", ("OBJECT",)), "collection": ("operand_type", ("COLLECTION",))},
     "DECIMATE": {"ratio": ("decimate_type", ("COLLAPSE",)), "iterations": ("decimate_type", ("UNSUBDIV",)),
                  "angle_limit": ("decimate_type", ("DISSOLVE",)), "delimit": ("decimate_type", ("DISSOLVE",))},
@@ -60,7 +59,6 @@ _USED_WITH = {
     "REMESH": {"voxel_size": ("mode", ("VOXEL",)), "octree_depth": ("mode", ("BLOCKS", "SMOOTH", "SHARP")),
                "scale": ("mode", ("BLOCKS", "SMOOTH", "SHARP")), "sharpness": ("mode", ("SHARP",))},
     "SCREW": {"merge_threshold": ("use_merge_vertices", (True,))},
-    "SIMPLE_DEFORM": {"factor": ("deform_method", ("TAPER", "STRETCH")), "angle": ("deform_method", ("TWIST", "BEND"))},
 }
 _NEEDS_OBJECT = {"CURVE": "object", "LATTICE": "object", "SHRINKWRAP": "target"}
 
@@ -74,6 +72,9 @@ def _unused_params(modifier, params):
             continue
         wanted = " or ".join(str(v).lower() if isinstance(v, bool) else v for v in values)
         notes.append(f"{param} has no effect while {switch} is {checks.plain(getattr(modifier, switch))}: set {switch} to {wanted}.")
+    if modifier.type == 'BEVEL' and "width_pct" in params and modifier.offset_type != 'PERCENT':
+        notes.append(f"width_pct is the same value as width: with offset_type {modifier.offset_type} it is a length, not a percentage. "
+                     "Set offset_type to PERCENT for a percentage.")
     if (modifier.type == 'ARRAY' and {"use_constant_offset", "constant_offset_displace"} & set(params) and "use_relative_offset" not in params
             and modifier.use_constant_offset and modifier.use_relative_offset and any(modifier.relative_offset_displace)):
         notes.append("The relative offset is on too and is added to the constant one. Set use_relative_offset to false for the constant offset alone.")

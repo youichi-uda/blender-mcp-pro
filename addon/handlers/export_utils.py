@@ -984,8 +984,10 @@ def _instances(objects, scope):
             number = len(cloud.points) if cloud else 0
         except (AttributeError, RuntimeError, TypeError):   # older Blender
             if depsgraph not in listed:
-                listed[depsgraph] = Counter(i.parent.original for i in depsgraph.object_instances
-                                            if i.is_instance and i.parent)
+                # The faces of a curve are listed too, in the place of the curve itself
+                listed[depsgraph] = Counter(
+                    i.parent.original for i in depsgraph.object_instances if i.is_instance and i.parent and not (
+                        i.parent.type != 'MESH' and i.object.name == i.parent.name and i.matrix_world == i.parent.matrix_world))
             number = listed[depsgraph][obj]
         if number:
             counts[obj] = number
@@ -1099,7 +1101,7 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
             still = True
             reply = _write_gltf(objects, apply_modifiers, still, kwargs)
         else:
-            with _at_frame_0():
+            with _poses_kept(now), _at_frame_0():
                 first = _seen_now(now)
             other = [o.name for o in now if o.name not in animated and o in first and _looks_other(now[o], first[o])]
             if other:
@@ -1109,7 +1111,35 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
     return {**reply, "current_frame": still}
 
 
+@contextlib.contextmanager
+def _poses_kept(objects):
+    """The glTF exporter puts bones that have no keys in their rest place, and leaves other scenes at another frame."""
+    fields = ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale")
+    poses = [(bone, {f: tuple(getattr(bone, f)) for f in fields}) for o in objects if o.pose for bone in o.pose.bones]
+    keys = [(k, k.value) for o in objects if has_shape_keys(o) for k in o.data.shape_keys.key_blocks]
+    frames = [(s, s.frame_current, s.frame_subframe) for s in bpy.data.scenes]
+    try:
+        yield
+    finally:
+        for scene, frame, subframe in frames:
+            if (scene.frame_current, scene.frame_subframe) != (frame, subframe):
+                scene.frame_set(frame, subframe=subframe)
+        for bone, values in poses:
+            for field, value in values.items():
+                if tuple(getattr(bone, field)) != value:
+                    setattr(bone, field, value)
+        for key, value in keys:
+            if key.value != value:
+                key.value = value
+        bpy.context.view_layer.update()
+
+
 def _write_gltf(objects, apply_modifiers, still, kwargs):
+    with _poses_kept(_gltf_scope(objects, kwargs.get("use_selection", False), kwargs.get("use_active_scene", False))):
+        return _write_gltf_now(objects, apply_modifiers, still, kwargs)
+
+
+def _write_gltf_now(objects, apply_modifiers, still, kwargs):
     if still:
         kwargs = {**kwargs, "export_current_frame": True, "export_animations": False}
     if apply_modifiers is False:
@@ -1189,9 +1219,8 @@ def _components(vertex_count, edges):
         labels = new
 
 
-def _is_cavity(mesh, vertex_part, inner, low, high, volume, closed):
-    """True if the closed part *inner* lies in another closed part that faces outward, as the inside of a hollow wall does."""
-    around = np.flatnonzero(closed & (low < low[inner]).all(1) & (high > high[inner]).all(1))
+def _is_cavity(mesh, vertex_part, inner, around, volume):
+    """True if the closed part *inner* lies in one of the closed parts *around* that faces outward, as the inside of a hollow wall does."""
     if not len(around):
         return False
     points = np.empty(len(mesh.vertices) * 3, np.float32)
@@ -1273,8 +1302,14 @@ def flipped_normals(mesh, cavities=None):
         points = read(mesh.vertices, "co", 3, np.float32)
         np.minimum.at(low, vertex_part[loop_vert], points[loop_vert])
         np.maximum.at(high, vertex_part[loop_vert], points[loop_vert])
+        around = []         # the parts whose box holds the box of the inner one
         for i in inner:
-            if _is_cavity(mesh, vertex_part, i, low, high, volume, closed):
+            around.append(np.flatnonzero(closed & (low < low[i]).all(1) & (high > high[i]).all(1)))
+            if sum(map(len, around)) * (faces + 50000) > 1e9:       # too long as well
+                around = []
+                break
+        for i, outer in zip(inner, around):
+            if _is_cavity(mesh, vertex_part, i, outer, volume):
                 inward[i] = False
                 if cavities is not None:
                     cavities.append(int(np.count_nonzero(part == i)))

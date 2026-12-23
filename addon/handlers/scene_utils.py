@@ -165,12 +165,12 @@ def _pattern_changes(obj, turned):
 
 
 def _left_in_parents(objects, rotation, scale):
-    """[(object, its parents outside the call)] of objects that are still turned or scaled in the world."""
+    """[(object, its parents that still have a transform)] of objects that are still turned or scaled in the world."""
     from .objects import world_matrix
     found = []
     for obj in objects:
         _place, turn, size = world_matrix(obj).decompose()
-        parents = [p.name for p in export_utils._parents(obj) if p not in objects and export_utils._has_transform(p, False, rotation, scale)]
+        parents = [p for p in export_utils._parents(obj) if p not in objects and export_utils._has_transform(p, False, rotation, scale)]
         if parents and (rotation and abs(turn.w) < 1 - 1e-6 or scale and any(abs(v - 1) > 1e-5 for v in size)):
             found.append((obj.name, parents))
     return found
@@ -230,8 +230,16 @@ def apply_all_transforms(object_names=None, location=True, rotation=True, scale=
     left = _left_in_parents([obj for obj in targets if obj.name not in skipped], rotation, scale)
     if left:
         parents = list(dict.fromkeys(p for _name, above in left for p in above))
-        warnings.append(f"{export_utils._names(name for name, _above in left)}: still turned or scaled in the world by parents that were not "
-                        f"in this call: {export_utils._names(parents)}. Undo and name the parents too in object_names")
+        motion = export_utils._Motion(parents)
+        fixed = {p for p in parents if p in targets or p.library or p.type in export_utils._NO_TRANSFORM_DATA or motion.of(p)}
+        for stays in (False, True):
+            some = [(name, above) for name, above in left if bool(fixed & set(above)) == stays]
+            if some:
+                above = export_utils._names(dict.fromkeys(p.name for _name, parents in some for p in parents))
+                warnings.append(f"{export_utils._names(name for name, _above in some)}: still turned or scaled in the world by " + (
+                    f"what is above in the hierarchy: {above}. Not all of that can be applied (animation, drivers, constraints, or a "
+                    "camera, light or linked object)" if stays else
+                    f"parents that were not in this call: {above}. Undo and name the parents too in object_names"))
     note = {"note": f"The origin of {export_utils._names(origins)} moved to the origin of the world (or of the parent): a later rotation turns "
                     "around that point. To keep origins in place, undo and pass location=False."} if origins else {}
 
