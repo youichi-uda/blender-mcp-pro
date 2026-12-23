@@ -1,0 +1,675 @@
+"""What an exporter leaves out or changes without a word (no tool handlers of its own).
+
+- unique_names(), pictures(), flipped_mirrors(), moving(): change the scene while the exporter runs, and put it back.
+- place_gltf(): a .gltf and its images from a temporary folder to where they belong.
+- losses(), material_losses(), still_objects(), ...: read-only, sentences for the warnings of the reply.
+"""
+
+import contextlib
+import filecmp
+import json
+import os
+import re
+import shutil
+import tempfile
+import urllib.parse
+
+import bpy
+import numpy as np
+
+from . import export_utils
+from .animation import _get_fcurves
+
+_names = export_utils._names
+
+
+# ============================================================
+# Names
+# ============================================================
+
+def _file_name(name, unicode):
+    """The name as USD and Alembic write it."""
+    if not unicode:
+        name = "".join(c if c.isascii() else "_" * len(c.encode()) for c in name)
+    name = "".join(c if ("a" + c).isidentifier() else "_" for c in name) or "_"
+    if name[0].isidentifier():
+        return name
+    return "_" + (name if bpy.app.version >= (4, 5) else name[1:])
+
+
+@contextlib.contextmanager
+def unique_names(format, objects, unicode, warnings):
+    """Give other names to what would get the same name in a USD or Alembic file: one would replace the other."""
+    groups = {}     # each name can be there once in its group
+    inside = set(objects)
+    for obj in objects:
+        parent = obj.parent if obj.parent in inside else None
+        if bpy.app.version < (4, 5):        # newer versions number the objects themselves
+            groups.setdefault(("object", parent), []).append((obj, bpy.data.objects))
+        if format == "USD" and parent and parent.data:
+            family = groups.setdefault(("data", parent), [(parent.data, None)])
+            family.append((obj, bpy.data.objects))
+    if format == "USD":
+        groups["material"] = [(m, bpy.data.materials) for m in _materials(objects)]
+    renamed = []
+    try:
+        for key, members in groups.items():
+            members = list(dict.fromkeys(members))
+            taken = {_file_name(block.name, unicode) for block, _ in members}
+            used = {}
+            # Those that keep their name come first
+            for block, collection in sorted(members, key=lambda m: (m[1] is not None and not m[0].library, _file_name(m[0].name, unicode) != m[0].name)):
+                name = _file_name(block.name, unicode)
+                first = used.setdefault(name, block)
+                if first == block or key[0] == "data" and first != key[1].data:
+                    continue
+                if block.library:
+                    warnings.append(f"'{block.name}' and '{first.name}' have the same name in {format} files, so one of them is missing "
+                                    "there. They are linked: rename them in their own file.")
+                    continue
+                base, number = name[:40 if name.isascii() else 13], 2
+                while (new := f"{base}_{number}") in taken or new in collection:
+                    number += 1
+                old = block.name
+                block.name = new
+                renamed.append((block, old))
+                taken.add(new)
+                warnings.append(f"'{old}' is called '{new}' in the file: {format} would give it the same name as '{first.name}'.")
+        yield
+    finally:
+        for block, old in reversed(renamed):
+            block.name = old
+
+
+# ============================================================
+# Pictures
+# ============================================================
+
+def _materials(objects):
+    return list(dict.fromkeys(s.material for o in objects for s in o.material_slots if s.material))
+
+
+def _trees(materials):
+    todo, seen = [m.node_tree for m in materials if m.node_tree], set()
+    while todo:
+        tree = todo.pop()
+        if tree in seen:
+            continue
+        seen.add(tree)
+        yield tree
+        todo += [n.node_tree for n in tree.nodes if getattr(n, "node_tree", None)]
+
+
+def _picture_nodes(objects):
+    """{image: nodes that show it} of still pictures."""
+    found = {}
+    for tree in _trees(_materials(objects)):
+        for node in tree.nodes:
+            image = node.image if node.bl_idname == "ShaderNodeTexImage" else None
+            if image and image.source in {'FILE', 'GENERATED'}:
+                found.setdefault(image, []).append(node)
+    return found
+
+
+def _on_disk(image):
+    return bpy.path.abspath(image.filepath, library=image.library) if image.filepath else ""
+
+
+def only_in_blender(image):
+    """True if no file on the disk has the picture as it is now: packed, generated or painted on."""
+    if image.source == 'GENERATED' or image.packed_file or image.is_dirty:
+        return True
+    return not os.path.isfile(_on_disk(image)) and image.has_data and image.size[0] > 0
+
+
+_KINDS = ((b"\x89PNG", ".png"), (b"\xff\xd8\xff", ".jpg"), (b"\x76\x2f\x31\x01", ".exr"), (b"#?R", ".hdr"), (b"DDS ", ".dds"),
+          (b"BM", ".bmp"), (b"II*\0", ".tif"), (b"MM\0*", ".tif"), (b"RIFF", ".webp"))
+
+
+def _write_picture(image, folder, stem):
+    """Write the picture as it is now to folder; returns the path, or None when it has no pixels. The image stays as it is."""
+    if image.packed_file and not image.is_dirty:
+        data = image.packed_file.data
+        ext = next((e for start, e in _KINDS if data.startswith(start)), os.path.splitext(image.filepath)[1] or ".tga")
+        path = os.path.join(folder, stem + ext)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+    width, height = image.size
+    if not width or not height:
+        return None
+    channels = image.channels
+    pixels = np.empty(width * height * channels, np.float32)
+    image.pixels.foreach_get(pixels)
+    full = np.ones((width * height, 4), np.float32)
+    pixels = pixels.reshape(-1, channels)
+    if channels < 3:
+        full[:, :3] = pixels[:, :1]
+    else:
+        full[:, :channels] = pixels
+    copy = bpy.data.images.new("Export_Picture", width, height, alpha=bool((full[:, 3] < 1).any()), float_buffer=image.is_float)
+    try:
+        copy.colorspace_settings.name = image.colorspace_settings.name
+        copy.pixels.foreach_set(full.ravel())
+        path = os.path.join(folder, stem + (".exr" if image.is_float else ".png"))
+        copy.filepath_raw = path
+        copy.file_format = 'OPEN_EXR' if image.is_float else 'PNG'
+        copy.save()
+    finally:
+        bpy.data.images.remove(copy)
+    return path
+
+
+@contextlib.contextmanager
+def _shown_from(nodes, files):
+    """Let the nodes show the files instead of their images. files: {image: path}"""
+    stand_ins, changed = [], []
+    try:
+        for image, path in files.items():
+            new = bpy.data.images.load(path)
+            stand_ins.append((image, new, image.name))
+            new.colorspace_settings.name = image.colorspace_settings.name
+            new.alpha_mode = image.alpha_mode
+            if not image.library:
+                name = image.name
+                image.name = "Export_Original"
+                new.name = name
+            for node in nodes[image]:
+                changed.append((node, image))
+                node.image = new
+        yield
+    finally:
+        for node, image in changed:
+            node.image = image
+        for image, new, name in reversed(stand_ins):
+            bpy.data.images.remove(new)
+            if not image.library:
+                image.name = name
+
+
+def _stem(image):
+    name = os.path.basename(image.filepath.replace("\\", "/")) if image.filepath else image.name
+    name = re.sub(r"\.(png|jpe?g|tga|exr|hdr|tiff?|bmp|webp|dds)$", "", name, flags=re.IGNORECASE)
+    return re.sub(r'[<>:"/\\|?*%#\x00-\x1f\s]', "_", name).strip("._")[:60] or "image"
+
+
+def _free_name(path, folder, taken):
+    """A name for the file at path in folder: its own, or a numbered one when another picture has that. taken: {name: path}"""
+    stem, ext = os.path.splitext(os.path.basename(path))
+    number, name = 1, stem + ext
+    while True:
+        there = [p for p in (taken.get(name.casefold()), os.path.join(folder, name)) if p and os.path.exists(p)]
+        if all(_same_file(p, path) for p in there):
+            taken[name.casefold()] = path
+            return name
+        number += 1
+        name = f"{stem}_{number}{ext}"
+
+
+def _same_file(a, b):
+    return os.path.samefile(a, b) or filecmp.cmp(a, b, shallow=False)
+
+
+@contextlib.contextmanager
+def pictures(format, objects, path, warnings):
+    """Files for the pictures that the exporter would lose. Yields options for the exporter."""
+    nodes = _picture_nodes(objects) if format in ("FBX", "OBJ") or format == "USD" and not path.lower().endswith(".usdz") else {}
+    lost = [image for image in nodes if only_in_blender(image)]
+    if not lost and (format != "USD" or not nodes):
+        yield {}
+        return
+    folder = os.path.dirname(path)
+    with tempfile.TemporaryDirectory() as temp:
+        def written(image, place):
+            os.makedirs(place)
+            return _write_picture(image, place, _stem(image))
+        files = {image: file for i, image in enumerate(lost) if (file := written(image, os.path.join(temp, str(i))))}
+        if format == "FBX":
+            with _shown_from(nodes, files):
+                yield {"path_mode": 'COPY', "embed_textures": True} if files else {}
+            return
+        if format == "OBJ":     # the .mtl file names them, so they go next to it
+            taken, made, renamed = {}, [], []
+            try:
+                for image, file in files.items():
+                    name = _free_name(file, folder, taken)
+                    target = os.path.join(folder, name)
+                    if name != os.path.basename(file):
+                        renamed.append((os.path.basename(file), name))
+                    if not os.path.exists(target):
+                        made.append(target)
+                        shutil.copyfile(file, target)
+                    files[image] = target
+                with _shown_from(nodes, files):
+                    yield {}
+            except BaseException:
+                _remove(made)
+                raise
+            try:
+                with open(os.path.splitext(path)[0] + ".mtl", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                text = ""
+            _remove([p for p in made if os.path.basename(p) not in text])
+            _tell_renamed([(old, new) for old, new in renamed if new in text], folder, warnings)
+            return
+        # Blender copies the pictures to textures/, and keeps what has the same name there: another picture, or an old one
+        place, taken, swap, renamed = os.path.join(folder, "textures"), {}, {}, []
+        for i, image in enumerate(sorted(nodes, key=lambda im: im in files)):
+            file = files.get(image) or _on_disk(image)
+            if not os.path.isfile(file):
+                continue
+            name = _free_name(file, place, taken)
+            if name != os.path.basename(file):
+                other = os.path.join(temp, f"n{i}")
+                os.makedirs(other)
+                renamed.append((os.path.basename(file), name))
+                file = shutil.copyfile(file, os.path.join(other, name))
+            elif image not in files:
+                continue
+            swap[image] = file
+        with _shown_from(nodes, swap):
+            yield {}
+        _tell_renamed([(old, new) for old, new in renamed if os.path.exists(os.path.join(place, new))], place, warnings)
+
+
+def _remove(paths):
+    for path in paths:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+def _tell_renamed(renamed, folder, warnings):
+    if renamed:
+        warnings.append(f"{folder} already has other pictures with these names, which stay as they are. The file uses "
+                        + ", ".join(f"'{new}' instead of '{old}'" for old, new in renamed[:10]) + ".")
+
+
+def _pictures_of(gltf):
+    """Paths of the images that a .gltf file uses."""
+    try:
+        if os.path.getsize(gltf) > 100_000_000:
+            return []
+        with open(gltf, encoding="utf-8") as f:
+            images = json.load(f).get("images", [])
+        uris = [i["uri"] for i in images if isinstance(i.get("uri"), str) and not i["uri"].startswith("data:")]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return []
+    return [os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(gltf), urllib.parse.unquote(u)))) for u in uris]
+
+
+def place_gltf(source, target, warnings):
+    """Move source (a .gltf alone with its files in a folder) to target. Pictures of others are not replaced."""
+    temp, folder = os.path.dirname(source), os.path.dirname(target)
+    others = [n for n in os.listdir(temp) if n != os.path.basename(source)]
+    with open(source, encoding="utf-8") as f:
+        data = json.load(f)
+    uris = {urllib.parse.unquote(i["uri"]): i for i in data.get("images", []) if "uri" in i and not i["uri"].startswith("data:")}
+    own = set(_pictures_of(target))
+    for name in os.listdir(folder) if own else ():
+        path = os.path.join(folder, name)
+        if name.lower().endswith(".gltf") and os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.realpath(target)):
+            own -= set(_pictures_of(path))
+
+    def taken(place):
+        return [n for n in uris if n in others and os.path.exists(p := os.path.join(place, n))
+                and not _same_file(p, os.path.join(temp, n)) and os.path.normcase(os.path.realpath(p)) not in own]
+    place, conflict = folder, taken(folder)
+    if conflict:
+        base = os.path.splitext(os.path.basename(target))[0] + "_textures"
+        number, sub = 1, base
+        while taken(os.path.join(folder, sub)) or os.path.isfile(os.path.join(folder, sub)):
+            number += 1
+            sub = f"{base}_{number}"
+        place = os.path.join(folder, sub)
+        for name, image in uris.items():
+            image["uri"] = urllib.parse.quote(f"{sub}/{name}")
+        with open(source, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, ensure_ascii=False)
+        warnings.append(f"{folder} already has other pictures named {_names(conflict)}, which stay as they are. The pictures of this file "
+                        f"are in the folder {sub}.")
+    moves = [(os.path.join(temp, n), os.path.join(place if n in uris else folder, n)) for n in others] + [(source, target)]
+    for old, new in moves:
+        if os.path.exists(new):
+            with open(new, "r+b"):      # refuses what may not be written, before anything is replaced
+                pass
+            shutil.copymode(new, old)
+    os.makedirs(place, exist_ok=True)
+    for old, new in moves:
+        os.replace(old, new)
+
+
+# ============================================================
+# Mirrored objects in PLY
+# ============================================================
+
+def _flip_group():
+    """A node group that turns all faces around."""
+    group = bpy.data.node_groups.new("Export_Flip", 'GeometryNodeTree')
+    for in_out in ('INPUT', 'OUTPUT'):
+        group.interface.new_socket("Geometry", in_out=in_out, socket_type='NodeSocketGeometry')
+    start, flip, end = (group.nodes.new(t) for t in ('NodeGroupInput', 'GeometryNodeFlipFaces', 'NodeGroupOutput'))
+    group.links.new(start.outputs[0], flip.inputs["Mesh"])
+    group.links.new(flip.outputs["Mesh"], end.inputs[0])
+    return group
+
+
+@contextlib.contextmanager
+def flipped_mirrors(objects, apply_modifiers, warnings):
+    """PLY export keeps the order of the corners, so a negative scale turns the faces inside out. Turn them around before."""
+    mirrored = [o for o in objects if o.type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'META'} and o.matrix_world.determinant() < 0]
+    can = [o for o in mirrored if o.type == 'MESH' and not o.library and not o.override_library
+           and hasattr(bpy.types.NodeTree, "interface")]
+    rest = [o.name for o in mirrored if o not in can]
+    if rest:
+        warnings.append(f"The faces of {_names(rest)} point inward in the file: PLY export does not turn them around for a negative scale. "
+                        "Convert to a mesh and apply the scale, or use another format.")
+    if not can:
+        yield
+        return
+    group, swapped = None, []
+    with contextlib.ExitStack() as stack:
+        try:
+            if apply_modifiers is False:
+                for obj in can:
+                    mesh = obj.data.copy()
+                    swapped.append((obj, obj.data, mesh, obj.active_shape_key_index, obj.active_material_index))
+                    mesh.flip_normals()
+                    obj.data = mesh
+            else:
+                group = _flip_group()
+                for obj in can:
+                    stack.enter_context(export_utils._realized(obj, group))
+            bpy.context.view_layer.update()
+            yield
+        finally:
+            stack.close()
+            for obj, mesh, copy, key, slot in swapped:
+                obj.data = mesh
+                obj.active_shape_key_index, obj.active_material_index = key, slot
+                bpy.data.meshes.remove(copy)
+            if group:
+                bpy.data.node_groups.remove(group)
+
+
+# ============================================================
+# Motion
+# ============================================================
+
+def _curves(block):
+    """F-curves that play on a data-block now, those of NLA strips included."""
+    animation = getattr(block, "animation_data", None)
+    found = []
+    if animation:
+        for user in (animation, *(s for t in animation.nla_tracks if not t.mute for s in t.strips if not s.mute)):
+            if user.action and hasattr(user.action, "slots"):
+                found += [c for slot, curves in export_utils._curve_groups(user.action)
+                          if slot and user.action_slot and slot.handle == user.action_slot.handle for c in curves]
+            elif user.action:
+                found += _get_fcurves(user.action)
+    return found
+
+
+def _changes(curve):
+    if curve.mute:
+        return False
+    values = [p.co.y for p in (curve.keyframe_points or curve.sampled_points)]
+    return bool(values) and max(values) - min(values) > 1e-6 or any(m.type in {'NOISE', 'GENERATOR', 'FNGENERATOR'} for m in curve.modifiers)
+
+
+_PLACE = re.compile(r"(delta_)?(location|rotation_\w+|scale)|constraints\[.*|pose\.bones\[.*")
+_SIMULATIONS = {'CLOTH': "cloth", 'SOFT_BODY': "soft body", 'FLUID': "fluid", 'MESH_SEQUENCE_CACHE': "mesh cache", 'WAVE': "Wave modifier"}
+
+
+class Motion:
+    """What moves without own keyframes: the exporters of glTF and FBX write only keyframes."""
+
+    def __init__(self):
+        self._moves = {}
+        world = bpy.context.scene.rigidbody_world
+        self._rigid = world is not None and world.enabled
+
+    def moves(self, obj):
+        """True if the place of the object, or its pose, changes with time."""
+        if obj not in self._moves:
+            self._moves[obj] = False        # for circles
+            self._moves[obj] = (any(_PLACE.fullmatch(c.data_path) and _changes(c) for c in _curves(obj))
+                                or bool(self.why(obj)) or bool(obj.parent and self.moves(obj.parent)))
+        return self._moves[obj]
+
+    def _driven(self, block, path):
+        animation = getattr(block, "animation_data", None)
+        return any(path.fullmatch(c.data_path) and not c.mute and self._runs(c.driver) for c in animation.drivers) if animation else False
+
+    def _runs(self, driver):
+        if driver.type == 'SCRIPTED' and re.search(r"\bframe\b", driver.expression):
+            return True
+        for variable in driver.variables:
+            for target in variable.targets:
+                if re.search(r"\bframe_(current|float)", target.data_path) or variable.type == 'CONTEXT_PROP' and "frame" in target.data_path:
+                    return True
+                if isinstance(target.id, bpy.types.Object) and self.moves(target.id):
+                    return True
+                if target.id and any(c.data_path in target.data_path and _changes(c) for c in _curves(target.id)):
+                    return True
+        return False
+
+    def why(self, obj):
+        """What moves the object itself besides keyframes, or None."""
+        if self._driven(obj, _PLACE):
+            return "a driver"
+        for owner in (obj, *(obj.pose.bones if obj.pose else ())):
+            for con in owner.constraints:
+                if con.mute or not con.influence:
+                    continue
+                targets = [getattr(con, n, None) for n in ("target", "pole_target")] + [t.target for t in getattr(con, "targets", ())]
+                follows = con.type == 'FOLLOW_PATH' and con.target and any(_changes(c) for c in _curves(con.target.data))
+                if con.type == 'TRANSFORM_CACHE' or follows or any(self.moves(t) for t in targets if t and t != obj):
+                    return f"constraint '{con.name}'"
+        if self._rigid and obj.rigid_body and obj.rigid_body.type == 'ACTIVE' and obj.rigid_body.enabled and not obj.rigid_body.kinematic:
+            return "rigid body physics"
+        return None
+
+    def shape(self, obj):
+        """What changes the shape with time besides shape keys and armatures, or None."""
+        for mod in export_utils.live_modifiers(obj):
+            if mod.type in _SIMULATIONS and not (mod.type == 'FLUID' and mod.fluid_type != 'DOMAIN'):
+                return _SIMULATIONS[mod.type]
+        keyed = next((c for c in _curves(obj) if c.data_path.startswith("modifiers[") and _changes(c)), None)
+        if keyed or self._driven(obj, re.compile(r"modifiers\[.*")):
+            return "an animated modifier"
+        return None
+
+    def anything(self, objects):
+        """True if any of the objects, or what they hang on, changes with time."""
+        for obj in objects:
+            keys = getattr(obj.data, "shape_keys", None)
+            rigs = [m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object]
+            if self.moves(obj) or self.shape(obj) or any(self.moves(r) for r in rigs) or keys and (
+                    any(_changes(c) for c in _curves(keys)) or self._driven(keys, re.compile(".*"))):
+                return True
+        return False
+
+
+@contextlib.contextmanager
+def moving(objects):
+    """Options that make USD export write the motion, when there is any. The frame range covers the keyframes meanwhile."""
+    motion, scene = Motion(), bpy.context.scene
+    if not motion.anything(objects):
+        yield {}
+        return
+    blocks = []
+    for obj in objects:
+        rigs = [m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object]
+        for o in (obj, *rigs):
+            while o:
+                blocks += [o, getattr(o.data, "shape_keys", None)]
+                o = o.parent
+    ranges = [tuple(user.action.frame_range) if user == b.animation_data else (user.frame_start, user.frame_end)
+              for b in dict.fromkeys(blocks) if b and b.animation_data
+              for user in (b.animation_data, *(s for t in b.animation_data.nla_tracks if not t.mute for s in t.strips if not s.mute))
+              if user.action]
+    frames = scene.frame_start, scene.frame_end
+    if any(motion.why(o) or motion.shape(o) for o in objects) or not ranges:
+        ranges.append(frames)
+    current = scene.frame_current, scene.frame_subframe
+    try:
+        scene.frame_start, scene.frame_end = int(min(r[0] for r in ranges)), int(np.ceil(max(r[1] for r in ranges)))
+        yield {"export_animation": True}
+    finally:
+        scene.frame_start, scene.frame_end = frames
+        if (scene.frame_current, scene.frame_subframe) != current:
+            scene.frame_set(current[0], subframe=current[1])
+
+
+def still_objects(objects, format):
+    """A sentence about objects that move in Blender and not in a glTF or FBX file, or None."""
+    if format not in ("GLTF", "GLB", "FBX"):
+        return None
+    if format == "FBX" and any(s.action and not s.mute for o in objects if o.animation_data
+                               for t in o.animation_data.nla_tracks if not t.mute for s in t.strips):
+        return None         # each strip is written with everything that moves meanwhile
+    motion, inside, found = Motion(), set(objects), []
+    for obj in objects:
+        why = motion.shape(obj)
+        if not any(_PLACE.fullmatch(c.data_path) for c in _curves(obj)):       # else the exporter samples the whole motion
+            parent = obj.parent
+            why = motion.why(obj) or why or (parent and parent not in inside and motion.moves(parent)
+                                             and f"its parent '{parent.name}', which is not in the file") or None
+        if why:
+            found.append(f"'{obj.name}' ({why})")
+    if not found:
+        return None
+    more = f" and {len(found) - 10} more" if len(found) > 10 else ""
+    return (f"These move in Blender but not in the file, because {format} export writes only keyframes: {', '.join(found[:10])}{more}. "
+            "Bake the motion to keyframes first (bpy.ops.nla.bake with visual_keying=True, bpy.ops.rigidbody.bake_to_keyframes); "
+            "for changing shapes use USD or ABC.")
+
+
+# ============================================================
+# Materials
+# ============================================================
+
+_STORED = {     # nodes between a picture and the shader that a format can store
+    "FBX": set(), "OBJ": set(),
+    "USD": {"ShaderNodeSeparateColor", "ShaderNodeSeparateRGB"},
+    "GLB": {"ShaderNodeSeparateColor", "ShaderNodeSeparateRGB", "ShaderNodeRGB", "ShaderNodeValue", "ShaderNodeVertexColor",
+            "ShaderNodeAttribute"},
+}
+_STORED["GLTF"] = _STORED["GLB"]
+_TESTS = {'ROUND', 'LESS_THAN', 'GREATER_THAN', 'SUBTRACT', 'MULTIPLY'}     # Math nodes for alpha clipping
+
+
+def _is_stored(node, format, socket):
+    kind = node.bl_idname
+    if kind == "ShaderNodeTexImage" or kind in _STORED[format] or kind == "ShaderNodeNormalMap" and socket == "Normal":
+        return True
+    if kind == "ShaderNodeMath":
+        return format in ("GLB", "GLTF") and (node.operation == 'MULTIPLY' or socket == "Alpha" and node.operation in _TESTS) or (
+            format == "USD" and socket == "Alpha" and node.operation in _TESTS)
+    if kind in {"ShaderNodeMix", "ShaderNodeMixRGB"}:       # a color or vertex color times the picture
+        return format in ("GLB", "GLTF") and node.blend_type == 'MULTIPLY'
+    return False
+
+
+def changed_inputs(material, format):
+    """{input of the Principled BSDF: labels of the nodes that the format cannot store}."""
+    tree = material.node_tree if format in _STORED else None
+    output = tree.get_output_node('ALL') if tree else None
+    link = output.inputs["Surface"].links[0] if output and output.inputs["Surface"].is_linked else None
+    if not link or link.from_node.bl_idname != "ShaderNodeBsdfPrincipled":
+        return {}
+    found = {}
+    for start in link.from_node.inputs:
+        stack, seen = [(start, ())], set()
+        while stack:
+            socket, groups = stack.pop()
+            for link in socket.links:
+                node = link.from_node
+                if link.is_muted or (node, link.from_socket.identifier, groups) in seen:
+                    continue
+                seen.add((node, link.from_socket.identifier, groups))
+                kind = node.bl_idname
+                if kind in export_utils._PROCEDURAL:
+                    continue        # procedural_inputs() tells about these
+                if kind == "ShaderNodeGroup" and node.node_tree and not node.mute:
+                    inner = next((n for n in node.node_tree.nodes if n.bl_idname == "NodeGroupOutput" and n.is_active_output), None)
+                    stack += [(s, groups + (node,)) for s in (inner.inputs if inner else ()) if s.identifier == link.from_socket.identifier]
+                elif kind == "NodeGroupInput":
+                    stack += [(s, groups[:-1]) for s in (groups[-1].inputs if groups else ()) if s.identifier == link.from_socket.identifier]
+                elif kind != "ShaderNodeTexImage":      # what is behind a picture is only its place
+                    if kind != "NodeReroute" and not node.mute and not _is_stored(node, format, start.name):
+                        found.setdefault(start.name, []).append(node.bl_label)
+                    stack += [(s, groups) for s in node.inputs if s.is_linked]
+    return {name: list(dict.fromkeys(labels)) for name, labels in found.items()}
+
+
+def material_losses(objects, format):
+    """Sentences about materials that look different in the file."""
+    users, out = {}, []
+    for obj in objects:
+        for material in _materials([obj]):
+            users.setdefault(material, []).append(obj.name)
+    for material, names in users.items():
+        for socket, textures in export_utils.procedural_inputs(material).items():
+            out.append(f"Material '{material.name}' on {_names(names)}: '{socket}' comes from a procedural texture "
+                       f"({', '.join(sorted(textures))}). {format} files cannot store it, so the exported material loses it. "
+                       "Bake it to an image and connect the image instead")
+        changed = changed_inputs(material, format)
+        if changed:
+            what = ", ".join(f"'{socket}' ({', '.join(labels)})" for socket, labels in changed.items())
+            effect = "lose their picture or color" if format in ("FBX", "OBJ") else "look as without these nodes"
+            out.append(f"Material '{material.name}' on {_names(names)}: {format} files cannot store the nodes before {what}, so in the file "
+                       f"these inputs {effect}. Bake them to images and connect those instead")
+    clear = [m.name for m in users if format == "FBX" and _transmits(m)]
+    if clear:
+        out.append(f"Material {_names(clear)} is opaque in the file: FBX has no transmission. Use GLB, or lower Alpha instead")
+    return out
+
+
+def _transmits(material):
+    for node in material.node_tree.nodes if material.node_tree else ():
+        if node.bl_idname == "ShaderNodeBsdfPrincipled" and node.outputs[0].is_linked:
+            socket = node.inputs.get("Transmission Weight") or node.inputs.get("Transmission")
+            return socket is not None and not socket.is_linked and socket.default_value > 0
+    return False
+
+
+# ============================================================
+# Everything that is said after an export
+# ============================================================
+
+_SHAPES = {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'VOLUME', 'POINTCLOUD', 'GPENCIL', 'GREASEPENCIL'}
+
+
+def losses(format, objects, by_name, together=()):
+    """Sentences about the objects in the file. together: names that the same call writes to other files."""
+    out = []
+    if by_name:
+        inside = set(objects)
+        children = [c.name for o in objects for c in o.children_recursive if c not in inside and c.name not in together]
+        if children:
+            out.append(f"Not in the file: {_names(dict.fromkeys(children))}, the children of these objects. Add them to object_names if they belong to it.")
+        rigs = [m.object.name for o in objects for m in o.modifiers if m.type == 'ARMATURE' and m.object and m.object not in inside
+                and m.object.name not in children] if format in ("GLB", "GLTF", "FBX", "USD") else []
+        if rigs:
+            out.append(f"Not in the file: {_names(dict.fromkeys(rigs))}, so these meshes have no skeleton and weights there. Add the armature to object_names.")
+    elif format in ("GLB", "GLTF", "FBX"):
+        hidden = [o.name for o in objects if o.type in _SHAPES and (o.hide_render or not o.visible_get())]
+        if hidden:
+            out.append(f"{_names(hidden)}: hidden in Blender, but in the file, because {format} export of a whole scene writes hidden objects too. "
+                       "To leave them out, name the objects you want in export_object().")
+    unit = bpy.context.scene.unit_settings
+    if abs(unit.scale_length - 1) > 1e-6 and unit.system != 'NONE' and format not in ("FBX", "DAE"):
+        out.append(f"The Unit Scale of the scene is {unit.scale_length:g}, and {format} export does not use it: a length of 1 unit "
+                   f"({unit.scale_length:g} m) is written as 1. A program that reads meters shows the model {1 / unit.scale_length:g} times as large.")
+    out += material_losses(objects, format) if format in _STORED else []
+    still = still_objects(objects, format)
+    if still:
+        out.append(still)
+    if format in ("GLB", "GLTF", "FBX", "USD"):
+        reasons = {}
+        for name, reason in export_utils.lost_actions(objects, format):
+            reasons.setdefault(re.sub(r"^made for '.*?', ", "", reason), []).append(name)
+        out += [f"Not in the file: action {_names(names)}, {reason}." for reason, names in reasons.items()]
+    return out
