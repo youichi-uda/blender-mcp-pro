@@ -97,6 +97,17 @@ def create_shader_node(material_name, node_type, location=(0, 0)):
     }
 
 
+def _is_color(output, depth=0):
+    """True if the output gives a color, also through reroutes and mixes; False for a vector and for what is not known."""
+    node = output.node
+    if node.type != 'REROUTE' and (output.type != 'RGBA' or node.type in ('GROUP', 'GROUP_INPUT', 'ATTRIBUTE', 'COMBINE_COLOR', 'COMBRGB')):
+        return False
+    sources = [link.from_socket for inp in node.inputs if inp.type == 'RGBA' or node.type == 'REROUTE' for link in inp.links]
+    if not sources:
+        return node.type != 'REROUTE'
+    return depth < 20 and all(_is_color(source, depth + 1) for source in sources)
+
+
 def connect_shader_nodes(material_name, from_node, from_socket, to_node, to_socket):
     """Connect two shader nodes via their sockets."""
     tree, err = _get_tree(material_name)
@@ -117,6 +128,9 @@ def connect_shader_nodes(material_name, from_node, from_socket, to_node, to_sock
             and (inp.type in ('VALUE', 'VECTOR') or node_to.type == 'NORMAL_MAP')):
         warnings.append(f"The image '{node_from.image.name}' is sRGB, so its values are changed as colors. If it holds data (normals, roughness, "
                         "a mask), set the node property image.colorspace_settings.name to 'Non-Color'.")
+    if inp.type == 'VECTOR' and inp.name.endswith("Normal") and node_to.type != 'GROUP' and _is_color(output):
+        warnings.append(f"{to_node}[{inp.name}] needs a normal, not a color, so the shading will be wrong. Put a Normal Map node between them "
+                        "(ShaderNodeNormalMap; for a height picture ShaderNodeBump, input Height).")
     warnings.append(checks.used_note(_block(material_name)))
     return checks.with_warnings(
         {"status": "ok", "message": f"Connected {from_node}[{from_socket}] -> {to_node}[{to_socket}]"}, warnings)
