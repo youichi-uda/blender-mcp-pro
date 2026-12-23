@@ -24,7 +24,7 @@ Control Blender entirely from AI assistants (Claude Code, Claude Desktop, Cursor
 - **Python 3.10+** (for the MCP server)
 - MCP-compatible client (Claude Code / Claude Desktop / Cursor / Windsurf / OpenAI Codex CLI)
 
-**Platforms:** Windows, macOS and Linux. Version 1.4.3 was tested with Blender 5.2.3, 4.5.18 LTS and 4.2.23 LTS (the official builds from blender.org) on Windows 11, macOS 27 (Apple Silicon) and Ubuntu 26.04 (x86-64). Version 1.5.0 changes one tool (`analyze_mesh`) and adds a skill; it was tested with the same three Blender versions on Linux. The tests of all tools and skills also passed with Blender 5.3.0 on macOS 27 (Apple Silicon), without a window. Version 1.5.0 was not tested on Windows. Not tested: Intel Macs, other Linux distributions, Wayland sessions, and the Snap, Flatpak and Steam builds of Blender.
+**Platforms:** Windows, macOS and Linux. Version 1.5.1 was tested with the official builds from blender.org. On macOS 27 (Apple Silicon), without a window, the tests of all tools passed with Blender 5.3.0, 5.2.3, 4.5.18 LTS and 4.2.23 LTS. In the window, whole jobs with undo and export passed with Blender 5.2.3, 4.5.18 LTS and 4.2.23 LTS on Ubuntu 26.04 (x86-64), and with Blender 5.2.3 on Windows 11. Not tested: this version on Windows with Blender 4.5 and 4.2, importing the exported files into Unity and Unreal, Intel Macs, other Linux distributions, Wayland sessions, and the Snap, Flatpak and Steam builds of Blender.
 
 ## Installation
 
