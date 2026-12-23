@@ -293,16 +293,24 @@ def pictures(format, objects, path, warnings):
         _tell_renamed([(old, new) for old, new in renamed if os.path.exists(os.path.join(place, new))], place, warnings)
 
 
+_MTL_OPTION = re.compile(r"-(?:[ost](?:\s+[-+.\deE]+){1,3}|mm\s+\S+\s+\S+|[a-z]+\s+\S+)\s+", re.IGNORECASE)
+
+
 def _mtl_pictures(path):
-    """Names (small letters) of the pictures next to a .mtl file that it uses."""
+    """Names (small letters) of the pictures next to a .mtl file that it uses. Not of those in other folders."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            lines = [line.strip() for line in f if line.lstrip().lower().startswith(("map_", "norm ", "bump ", "refl "))]
+            lines = [line.split(None, 1) for line in f if line.lstrip().lower().startswith(("map_", "norm ", "bump ", "refl "))]
     except OSError:
         return set()
-    folder = os.path.dirname(path)
-    names = os.listdir(folder)
-    return {n.casefold() for n in names if any(line.endswith((" " + n, "/" + n, os.sep + n)) for line in lines)}
+    folder, names = os.path.dirname(path), set()
+    for file in (line[1].strip() for line in lines if len(line) > 1):
+        while option := _MTL_OPTION.match(file):
+            file = file[option.end():]
+        place, name = os.path.split(os.path.join(folder, file))
+        if os.path.normcase(os.path.realpath(place)) == os.path.normcase(os.path.realpath(folder)):
+            names.add(name.casefold())
+    return names
 
 
 def _own_pictures(path):
@@ -463,7 +471,11 @@ def tell_copies(path, copies, warnings):
         found = {}
     # A linked object can have the same name
     lost = [o for o, faces in found.items() if all(n == copies[o][1] for n in faces)]
-    _tell_written([text for o, (text, *_faces) in copies.items() if o not in lost], warnings)
+    unsure = [o for o in look.values() if o not in found]
+    _tell_written([text for o, (text, *_faces) in copies.items() if o not in lost and o not in unsure], warnings)
+    if unsure:
+        warnings.append(f"The Geometry Nodes instances of {_names(o.name for o in unsure)} should be in the file as part of their object, "
+                        "but that could not be checked. Import the file to be sure.")
     if lost:
         warnings.append(f"The Geometry Nodes instances of {_names(o.name for o in lost)} are NOT in the file: USD export left them out. "
                         "Use GLB or FBX, or apply the modifiers first.")
@@ -605,13 +617,11 @@ def real_instances(format, objects, apply_modifiers, warnings, usd=None):
             usd["copies"] = {o: (text, 0, 0) for o, text in told.items()} if local or inside else {}
         if format != "ABC":
             graph = bpy.context.evaluated_depsgraph_get()
-            made = {}
+            made, looks, other = {}, {}, []
             for obj in real:
-                mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
-                made[obj] = list(mesh.materials)
+                made[obj], looks[obj] = _made(obj, graph)
                 if format == "USD":
-                    usd["copies"][obj] = told[obj], own[obj][0], len(mesh.polygons)
-                bpy.data.meshes.remove(mesh)
+                    usd["copies"][obj] = told[obj], own[obj][0], len(looks[obj][1])
             bare = [o.name for o in bare if any(made[o] if o in made else baked[o].materials if o in baked else ())]
             if bare:
                 warnings.append(f"The instances on {_names(bare)} have no material, so they get the one of that object in the file. "
@@ -630,13 +640,36 @@ def real_instances(format, objects, apply_modifiers, warnings, usd=None):
                     still = "; its shape does not move in the file" if motion.changing_keys(keys) else ""
                     warnings.append(f"The shape keys of '{obj.name}' are not in the file, only its shape of now{still}: USD export cannot write "
                                     "them together with the Geometry Nodes instances.")
-                if keys or materials != [s.material for s in obj.material_slots]:
-                    stack.enter_context(_slots_as(obj, materials, bool(keys)))
+                slots = [s.material for s in obj.material_slots]
+                if materials != slots:
+                    with contextlib.ExitStack() as trial:
+                        trial.enter_context(_slots_as(obj, materials, bool(keys)))
+                        layer.update()
+                        if not export_utils._looks_other(_made(obj, bpy.context.evaluated_depsgraph_get())[1], looks[obj]):
+                            stack.push(trial.pop_all())
+                            continue
+                    other.append(obj.name)      # its nodes ask for a material, and make something else with these slots
+                if keys:
+                    stack.enter_context(_slots_as(obj, slots, True))
+            if other:
+                warnings.append(f"Check the materials of {_names(other)} in the file: its nodes select by material, so the slots stay as they are, "
+                                "and some faces can get the material of another slot. Use GLB, or apply the modifiers first.")
         moves, stays = Motion(), format == "ABC" and not hides_curves()
         stand_ins = {obj: stack.enter_context(_stand_in(obj, baked[obj], stays, moves.moves(obj)))
                      for obj in replace if obj in baked}
         layer.update()
         yield [stand_ins.get(o, o) for o in objects]
+
+
+def _made(obj, graph):
+    """(materials, (places of the points, material index of each face)) of the mesh that the modifiers make"""
+    mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
+    points, slots = np.empty(len(mesh.vertices) * 3, np.float32), np.empty(len(mesh.polygons), np.int32)
+    mesh.vertices.foreach_get("co", points)
+    mesh.polygons.foreach_get("material_index", slots)
+    materials = list(mesh.materials)
+    bpy.data.meshes.remove(mesh)
+    return materials, (points, slots)
 
 
 @contextlib.contextmanager
@@ -853,6 +886,9 @@ def _changes(curve):
     if curve.mute:
         return False
     values = [p.co.y for p in (curve.keyframe_points or curve.sampled_points)]
+    if values and max(values) - min(values) <= 1e-6:        # the handles can make an arc between equal keys
+        keys = list(curve.keyframe_points)
+        values += [y for a, b in zip(keys, keys[1:]) if a.interpolation == 'BEZIER' for y in (a.handle_right.y, b.handle_left.y)]
     return bool(values) and max(values) - min(values) > 1e-6 or any(m.type in {'NOISE', 'GENERATOR', 'FNGENERATOR'} for m in curve.modifiers)
 
 
@@ -993,6 +1029,15 @@ def _plain(strip):
             and abs(strip.action_frame_start - first) < 1e-3 and abs(strip.action_frame_end - last) < 1e-3)
 
 
+def _material_indices(data):
+    """(faces, letters or splines, the material index of each)"""
+    parts = next((p for p in (getattr(data, n, None) for n in ("polygons", "body_format", "splines")) if p), ())
+    indices = np.zeros(len(parts), np.int32)
+    if len(parts):
+        parts.foreach_get("material_index", indices)
+    return parts, indices
+
+
 @contextlib.contextmanager
 def own_actions(objects, warnings):
     """FBX export plays every action of the file on every object where its channels exist, so a wheel gets the motion of the door too.
@@ -1019,7 +1064,7 @@ def own_actions(objects, warnings):
             continue
         guards.append((action, own))
     strips = [s for o in animated for s in _strips(o)]
-    bare = [o for o in animated if hasattr(o.data, "materials") and not o.data.library and not o.material_slots]
+    bare = [(o, _material_indices(o.data)) for o in animated if hasattr(o.data, "materials") and not o.data.library and not o.material_slots]
     twice = strips and all(_plain(s) for s in strips) and not _still(objects)
     used, names, number = {k for o in bpy.data.objects for k in o.keys()}, [], 0
     while len(names) < len(guards):
@@ -1041,9 +1086,11 @@ def own_actions(objects, warnings):
             curves.remove(curve)
         for obj, name in props:
             del obj[name]
-        for obj in bare:        # the exporter adds an empty slot to what moves and has none
+        for obj, (parts, indices) in bare:      # the exporter adds an empty slot to what moves and has none
             if obj.material_slots:
-                obj.data.materials.clear()
+                obj.data.materials.clear()      # this sets the indices to 0, and nodes can read them
+                if indices.any():
+                    parts.foreach_set("material_index", indices)
     if unsure:
         warnings.append(f"Action {_names(unsure)} is on every animated object in the file, because Blender does not know which one it was made for "
                         "and FBX export plays it on all that it fits. Assign it to its object, or delete it if it is not needed.")

@@ -71,12 +71,10 @@ def _see_through(obj, face):
     if 0 <= face < len(faces) and len(slots):
         slots = [slots[min(faces[face].material_index, len(slots) - 1)]]
     trees = [slot.material.node_tree for slot in slots if slot.material and slot.material.node_tree]
-    if any(render._glass(slot.material) for slot in slots if slot.material):
-        return True
     for tree in trees:          # grows by the node groups
         for node in tree.nodes:
             alpha = node.inputs.get("Alpha") if node.type == 'BSDF_PRINCIPLED' else None
-            if node.type in ('BSDF_TRANSPARENT', 'BSDF_GLASS', 'BSDF_REFRACTION') or alpha and (alpha.is_linked or alpha.default_value < 1) \
+            if node.type == 'BSDF_TRANSPARENT' or render._glass_node(node) or alpha and (alpha.is_linked or alpha.default_value < 1) \
                     or node.type == 'OUTPUT_MATERIAL' and not node.inputs["Surface"].is_linked:
                 return True
             if node.type == 'GROUP' and node.node_tree and node.node_tree not in trees:

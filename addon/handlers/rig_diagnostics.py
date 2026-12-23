@@ -385,7 +385,7 @@ def _rename_in_actions(armature_obj, renames, before, warnings):
     if unsure:
         listed = [", ".join(map(repr, n[:10])) + (f" and {len(n) - 10} more" if len(n) > 10 else "") for n in (unsure, sorted(twins))]
         warnings.append(f"Not changed, because nothing uses them and they can be for {listed[1]}, which has the same old bone names: "
-                        f"action(s) {listed[0]}. They no longer move the renamed bones of '{armature_obj.name}'; they follow when that rig gets the new names too.")
+                        f"action(s) {listed[0]}. They no longer move the renamed bones of '{armature_obj.name}'; when that rig gets the new names too, those follow that have only bones of that rig.")
     return changed
 
 

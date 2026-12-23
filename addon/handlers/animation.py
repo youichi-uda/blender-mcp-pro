@@ -198,6 +198,14 @@ def _fills_strip(owner):
     return strip.action_frame_start - 0.01 <= first and last <= strip.action_frame_end + 0.01
 
 
+_told = set()       # (data-block, action, note) that insert_keyframe has already said
+
+
+def _uid(block):
+    """A number that no other data-block gets, not even in another file (Blender 3.6: nearly)."""
+    return getattr(block, "session_uid", None) or block.as_pointer()
+
+
 def _strip_note(owner):
     """The active action is a strip too: new keyframes change what was put into the NLA."""
     strip = _own_strip(owner)
@@ -521,19 +529,21 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
         if shared:
             warnings.append(f"'{owner.name}' is also used by {', '.join(shared[:10])}: it is animated there too.")
     # said once: not again at every key of the same channel
+    notes = [_shared_note(owner), _strip_note(owner)]
+    first = [note for note in notes if note and (_uid(owner), _uid(owner.animation_data.action), note) not in _told]
+    _told.update((_uid(owner), _uid(owner.animation_data.action), note) for note in first)
     new = {_channel(fc) for fc in _own_curves(owner)} - before
     if new:
         ad = owner.animation_data
         over = _over_nla(ad)
         both = [(s, over & {_channel(fc) for fc in own}) for s, own in _nla_curves(ad) if s.action != ad.action]
         hidden = [s.name for s, channels in both if channels and channels <= new]       # else it was hidden before this key
-        warnings.append(_shared_note(owner))
         if hidden:
             warnings.append((f"The action '{ad.action.name}' plays" if had_action else f"This made a new action '{ad.action.name}', which plays")
                             + f" over the NLA tracks and hides {', '.join(map(repr, hidden[:10]))}. "
                             "When all its keyframes are in, call push_action_to_nla and clear the active action (animation_data.action = None).")
-    if new or fills and not _fills_strip(owner):
-        warnings.append(_strip_note(owner))
+    again = new, new or fills and not _fills_strip(owner)
+    warnings += [note for note, more in zip(notes, again) if more or note in first]
     return checks.with_warnings({
         "status": "ok",
         "object": object_name,

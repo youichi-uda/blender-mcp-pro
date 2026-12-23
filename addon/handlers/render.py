@@ -139,11 +139,12 @@ def own_camera(scene):
 
 def _glass(mat):
     """True for a material through which other objects should be seen."""
-    for node in mat.node_tree.nodes if mat.node_tree else ():
-        weight = node.inputs.get("Transmission Weight") or node.inputs.get("Transmission") if node.type == 'BSDF_PRINCIPLED' else None
-        if node.type in ('BSDF_GLASS', 'BSDF_REFRACTION') or weight and (weight.is_linked or weight.default_value > 0):
-            return True
-    return False
+    return any(_glass_node(node) for node in mat.node_tree.nodes) if mat.node_tree else False
+
+
+def _glass_node(node):
+    weight = node.inputs.get("Transmission Weight") or node.inputs.get("Transmission") if node.type == 'BSDF_PRINCIPLED' else None
+    return node.type in ('BSDF_GLASS', 'BSDF_REFRACTION') or bool(weight and (weight.is_linked or weight.default_value > 0))
 
 
 def show_behind(mat):
@@ -438,16 +439,21 @@ def _cut_off(scene, camera, old_x, old_y):
 
     rendered = io_handlers._rendered_objects(bpy.context.view_layer.layer_collection)
     whole, cut = {}, {}
+    points_left = 30_000_000
     if len(graph.object_instances) > 20000:     # would take longer than many a render
         return []
     for inst in graph.object_instances:
         obj, maker = inst.object, (inst.parent or inst.object).original
-        if obj.type != 'MESH' or not whole.get(maker, True) or maker.hide_render or maker not in rendered or not obj.data.polygons:
+        if obj.type != 'MESH' or not whole.get(maker, True) or maker.hide_render or not maker.visible_camera or maker not in rendered \
+                or not obj.data.polygons:
             continue
         matrix = to_camera @ np.array(inst.matrix_world)
         points = np.array(obj.bound_box)
         for exact in (False, True):         # the box is enough when all of it is in both pictures
             if exact:
+                points_left -= len(obj.data.vertices)
+                if points_left < 0:
+                    return []
                 points = np.empty(len(obj.data.vertices) * 3, np.float32)
                 obj.data.vertices.foreach_get("co", points)
                 points = points.reshape(-1, 3)

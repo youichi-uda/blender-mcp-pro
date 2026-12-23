@@ -1113,9 +1113,12 @@ def export_gltf(objects, apply_modifiers=None, **kwargs):
 
 @contextlib.contextmanager
 def _poses_kept(objects):
-    """The glTF exporter puts bones that have no keys in their rest place, and leaves other scenes at another frame."""
+    """Objects, bones and shape keys keep their values of now, and scenes their frame.
+
+    The glTF exporter puts bones that have no keys in their rest place, and leaves other scenes at another frame.
+    """
     fields = ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale")
-    poses = [(bone, {f: tuple(getattr(bone, f)) for f in fields}) for o in objects if o.pose for bone in o.pose.bones]
+    poses = [(bone, {f: tuple(getattr(bone, f)) for f in fields}) for o in objects for bone in (o, *(o.pose.bones if o.pose else ()))]
     keys = [(k, k.value) for o in objects if has_shape_keys(o) for k in o.data.shape_keys.key_blocks]
     frames = [(s, s.frame_current, s.frame_subframe) for s in bpy.data.scenes]
     try:

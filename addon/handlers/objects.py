@@ -4,7 +4,7 @@ import re
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import checks, export_utils
+from . import checks, export_files, export_utils
 from .animation import _own_curves
 
 
@@ -645,13 +645,13 @@ def clear_parent(name, keep_transform=True):
     before = world_matrix(obj)
     basis = obj.matrix_basis.copy()
     space = _parent_space(obj)
-    own = space @ basis
+    own, carried = space @ basis, export_files.Motion().moves(obj.parent)
     obj.parent = None
     obj.parent_type = 'OBJECT'
     if keep_transform:
         obj.matrix_world = own
         warnings.append(_moved(obj, before, "it has shear from its parent, or constraints"))
-        moving = [path for paths in _moved_by(obj) for path in paths if path in _moving_props(obj) and _parent_acts_on(space, path)]
+        moving = [path for paths in _moved_by(obj) for path in paths if path in _moving_props(obj) and (carried or _parent_acts_on(space, path))]
         if moving:
             warnings.append(f"{', '.join(dict.fromkeys(moving))} of '{name}' is animated, with values that start at the parent: from the next "
                             f"frame on it is in another place. Undo, select only '{name}', make it active and bake it without the parent instead: "

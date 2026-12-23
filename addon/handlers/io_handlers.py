@@ -485,7 +485,8 @@ def _export(filepath, format, apply_modifiers, object_names=None, together=()):
     else:
         objects = list(bpy.context.scene.objects)
 
-    with export_utils.object_mode_and_selection(objects if by_name else None), _camera_kept():
+    # Exporters go through the frames, and there Blender drops what was moved by hand and has no keyframe yet
+    with export_utils.object_mode_and_selection(objects if by_name else None), _camera_kept(), export_utils._poses_kept(bpy.data.objects):
         def look(at_0):
             with export_utils._at_frame_0() if at_0 else contextlib.nullcontext():
                 return _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers)
@@ -542,7 +543,7 @@ def _export(filepath, format, apply_modifiers, object_names=None, together=()):
                     stack.enter_context(export_files.unique_names(format, there, unicode, reply["warnings"]))
                 if format == "PLY":
                     stack.enter_context(export_files.flipped_mirrors(written, apply_modifiers, reply["warnings"]))
-                options |= {**moves, **usd.get("options", {}), **stack.enter_context(export_files.pictures(format, there, path, reply["warnings"]))}
+                options |= {**moves, **{k: v for k, v in usd.get("options", {}).items() if k in has}, **stack.enter_context(export_files.pictures(format, there, path, reply["warnings"]))}
                 folder = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.dirname(real))) if by_file else None
                 target = os.path.join(folder, f"file.{format.lower()}") if by_file else path
                 result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
