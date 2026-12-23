@@ -199,15 +199,12 @@ def _stem(image):
     return re.sub(r'[<>:"/\\|?*%#\x00-\x1f\s]', "_", name).strip("._")[:60] or "image"
 
 
-def _free_name(path, folder, taken, own=()):
-    """A name for the file at path in folder: its own, or a numbered one when another picture has that. taken: {name: path}
-
-    own: names in the folder that may be replaced.
-    """
+def _free_name(path, folder, taken):
+    """A name for the file at path in folder: its own, or a numbered one when another picture has that. taken: {name: path}"""
     stem, ext = os.path.splitext(os.path.basename(path))
     number, name = 1, stem + ext
     while True:
-        there = [p for p in (taken.get(name.casefold()), None if name in own else os.path.join(folder, name)) if p and os.path.lexists(p)]
+        there = [p for p in (taken.get(name.casefold()), os.path.join(folder, name)) if p and os.path.lexists(p)]
         if all(os.path.exists(p) and _same_file(p, path) for p in there):       # not a link to nothing: a copy would make its target
             taken[name.casefold()] = path
             return name
@@ -244,26 +241,22 @@ def pictures(format, objects, path, warnings):
                 yield {"path_mode": 'COPY', "embed_textures": True} if files else {}
             return
         if format == "OBJ":     # the .mtl file names them, so they go next to it
-            taken, made, renamed, saved, own = {}, [], [], [], _own_pictures(path)
+            # Never over another picture, not even that of the last export: anything can use it by now
+            taken, made, renamed = {}, [], []
             try:
                 for image, file in files.items():
-                    name = _free_name(file, folder, taken, own)
+                    name = _free_name(file, folder, taken)
                     target = os.path.join(folder, name)
                     if name != os.path.basename(file):
                         renamed.append((os.path.basename(file), name))
                     if not os.path.exists(target):
                         made.append(target)
                         shutil.copyfile(file, target)
-                    elif not _same_file(file, target):
-                        saved.append((shutil.copyfile(target, os.path.join(temp, f"old{len(saved)}")), target))
-                        shutil.copyfile(file, target)
                     files[image] = target
                 with _shown_from(nodes, files):
                     yield {}
             except BaseException:
                 _remove(made)
-                for old, target in saved:
-                    shutil.copyfile(old, target)
                 raise
             try:
                 with open(os.path.splitext(path)[0] + ".mtl", encoding="utf-8", errors="replace") as f:
@@ -291,46 +284,6 @@ def pictures(format, objects, path, warnings):
         with _shown_from(nodes, swap):
             yield {}
         _tell_renamed([(old, new) for old, new in renamed if os.path.exists(os.path.join(place, new))], place, warnings)
-
-
-_MTL_OPTION = re.compile(r"-(?:[ost](?:\s+[-+.\deE]+){1,3}|mm\s+\S+\s+\S+|[a-z]+\s+\S+)\s+", re.IGNORECASE)
-
-
-def _mtl_pictures(path, there):
-    """Names of the pictures next to a .mtl file that it uses. Not of those in other folders. there: {name in small letters: names}"""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = [line.split(None, 1) for line in f]
-    except OSError:
-        return set()
-    folder, names = os.path.dirname(path), set()
-    kinds = {"norm", "bump", "disp", "decal", "refl"}
-    for file in (line[1].strip() for line in lines if len(line) > 1 and (line[0].lower() in kinds or line[0].lower().startswith("map_"))):
-        while option := _MTL_OPTION.match(file):
-            file = file[option.end():]
-        file = os.path.join(folder, file)
-        place, name = os.path.split(file)
-        if name.casefold() in there and os.path.isfile(file) and os.path.samefile(place, folder):
-            # a disk may tell a.png from A.png, or not
-            names.update(n for n in there[name.casefold()] if os.path.exists(p := os.path.join(folder, n)) and os.path.samefile(p, file))
-    return names
-
-
-def _own_pictures(path):
-    """Pictures that only the .obj file at path uses, from the last time it was written."""
-    mtl, folder, there = os.path.splitext(path)[0] + ".mtl", os.path.dirname(path), {}
-    if not os.path.isfile(mtl):
-        return set()
-    for name in os.listdir(folder):
-        there.setdefault(name.casefold(), []).append(name)
-    # What is written to a link, or to a file with a second name, changes a file somewhere else
-    own = {n for n in _mtl_pictures(mtl, there) if not os.path.islink(p := os.path.join(folder, n)) and os.stat(p).st_nlink == 1}
-    for name in [n for names in there.values() for n in names if n.lower().endswith(".mtl")]:
-        other = os.path.join(folder, name)
-        if own and os.path.exists(other) and not os.path.samefile(other, mtl):
-            own -= _mtl_pictures(other, there)
-    shown = {os.path.normcase(os.path.realpath(_on_disk(i))) for i in bpy.data.images if i.filepath and not i.packed_file}
-    return {n for n in own if os.path.normcase(os.path.realpath(os.path.join(folder, n))) not in shown}
 
 
 def _remove(paths):
