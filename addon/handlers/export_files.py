@@ -423,6 +423,17 @@ def _copies_of_itself(objects, inside):
 _MAKES_FACES = {"GeometryNodeCurveToMesh", "GeometryNodeFillCurve", "GeometryNodeConvexHull", "GeometryNodeVolumeToMesh"}
 
 
+def _without_material(objects):
+    """Those with a material whose instances have none."""
+    found = set()
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+        if inst.is_instance and inst.parent and inst.parent.original in objects and inst.object.type == 'MESH':
+            obj = inst.parent.original
+            if not len(inst.object.data.materials) and any(s.material for s in obj.material_slots):
+                found.add(obj)
+    return [o for o in objects if o in found]
+
+
 def _has_node(tree, kinds, seen=()):
     return tree is not None and tree not in seen and any(
         n.bl_idname in kinds or _has_node(getattr(n, "node_tree", None), kinds, (*seen, tree)) for n in tree.nodes if not n.mute)
@@ -529,10 +540,37 @@ def real_instances(format, objects, apply_modifiers, warnings):
         stack.callback(bpy.data.node_groups.remove, group)
         baked = export_utils._bake_meshes(replace, scope)
         stack.callback(bpy.data.batch_remove, list(baked.values()))
+        bare = _without_material([*local, *inside]) if format in ("FBX", "USD") else []
         for obj in [*local, *inside]:
             if obj not in replace:
                 stack.enter_context(export_utils._realized(obj, group))
-        stand_ins = {obj: stack.enter_context(_stand_in(obj, baked[obj])) for obj in replace if obj in baked}
+        layer.update()
+        if format != "ABC":
+            graph = bpy.context.evaluated_depsgraph_get()
+            made = {}
+            for obj in [*local, *inside]:
+                if obj not in replace:
+                    mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
+                    made[obj] = list(mesh.materials)
+                    bpy.data.meshes.remove(mesh)
+            bare = [o.name for o in bare if any(made[o] if o in made else baked[o].materials if o in baked else ())]
+            if bare:
+                warnings.append(f"The instances on {_names(bare)} have no material, so they get the one of that object in the file. "
+                                "Give the instanced object a material.")
+            lists = [*made.values(), *(baked[o].materials for o in replace if o in baked)]
+            if format != "OBJ" and any(any(m) and not all(m) for m in map(list, lists)):      # these exporters skip empty slots
+                empty = bpy.data.materials.new("Default")
+                stack.callback(bpy.data.materials.remove, empty)
+                for materials in lists:
+                    if any(materials):
+                        for i, material in enumerate(materials):
+                            materials[i] = material or empty
+            for obj, materials in made.items():
+                if materials != [s.material for s in obj.material_slots]:
+                    stack.enter_context(_slots_as(obj, materials))
+        moves, stays = Motion(), format == "ABC" and not hides_curves()
+        stand_ins = {obj: stack.enter_context(_stand_in(obj, baked[obj], stays, moves.moves(obj)))
+                     for obj in replace if obj in baked}
         layer.update()
         yield [stand_ins.get(o, o) for o in objects]
 
@@ -563,12 +601,56 @@ def _path_offset(obj):
         bpy.data.objects.remove(probe)
 
 
+def hides_curves():
+    """True if Alembic export can leave a hidden curve out: Blender 4 does it only for all hidden objects at once."""
+    return bpy.app.version >= (5, 0) or not any(not o.visible_get() and not o.hide_get() for o in bpy.context.view_layer.objects)
+
+
 @contextlib.contextmanager
-def _stand_in(obj, mesh):
-    """A mesh object in the place of a curve, which is hidden meanwhile."""
+def _slots_as(obj, materials):
+    """Give the object the material slots of what its nodes make: the exporters look at the slots."""
+    data, name = obj.data, obj.data.name
+    kept = getattr(obj, "active_shape_key_index", 0), obj.active_material_index, [(s.link, s.material) for s in obj.material_slots]
+    copy = data.copy()
+    try:
+        if not data.library:
+            data.name = "Export_Original"
+        copy.name = name
+        for i, material in enumerate(materials):
+            if i < len(copy.materials):
+                copy.materials[i] = material
+            else:
+                copy.materials.append(material)
+        obj.data = copy
+        for slot, material in zip(obj.material_slots, materials):
+            if slot.link == 'OBJECT':
+                slot.material = material
+        yield
+    finally:
+        obj.data = data
+        for slot, (link, material) in zip(obj.material_slots, kept[2]):
+            slot.link = link
+            if link == 'OBJECT':
+                slot.material = material
+        if obj.type == 'MESH':
+            obj.active_shape_key_index = kept[0]
+        obj.active_material_index = kept[1]
+        getattr(bpy.data, "meshes" if obj.type == 'MESH' else "curves").remove(copy)
+        if not data.library:
+            data.name = name
+
+
+@contextlib.contextmanager
+def _stand_in(obj, mesh, stays, moves):
+    """A mesh object in the place of a curve, which is hidden meanwhile. stays: the curve will be in the file too, so it keeps its name."""
     layer = bpy.context.view_layer
     name, view, render, hidden, selected = obj.name, obj.hide_viewport, obj.hide_render, obj.hide_get(), obj.select_get()
     data = obj.data
+    if bpy.app.version < (4, 5) and not mesh.materials:       # not copied there
+        for slot in obj.material_slots:
+            mesh.materials.append(slot.material)
+    if not any(mesh.materials):
+        mesh.materials.clear()      # OBJ export makes a material of an empty slot
     for i, (slot, material, original) in enumerate(zip(obj.material_slots, list(mesh.materials), list(data.materials))):
         if slot.link == 'OBJECT' and material == original:
             mesh.materials[i] = slot.material
@@ -578,17 +660,22 @@ def _stand_in(obj, mesh):
     children = [] if follow else [
         (c, c.matrix_parent_inverse.copy()) for c in obj.children if not c.library and not c.override_library and c.parent_type == 'OBJECT']
     offset = _path_offset(obj) if children and getattr(data, "use_path", False) else Matrix()
-    if not follow:
+    stays = stays or follow
+    if not stays:
         obj.name = "Export_Original"
     new = None
     try:
-        new = bpy.data.objects.new(f"{name}_mesh" if follow else name, mesh)
+        new = bpy.data.objects.new(f"{name}_mesh" if stays else name, mesh)
         for collection in obj.users_collection:
             collection.objects.link(new)
         new.parent, new.parent_type, new.parent_bone = obj.parent, obj.parent_type, obj.parent_bone
         new.matrix_parent_inverse = obj.matrix_parent_inverse
         new.matrix_basis = obj.matrix_basis
-        new.constraints.new('COPY_TRANSFORMS').target = obj      # it can move
+        if moves:
+            new.constraints.new('COPY_TRANSFORMS').target = obj
+        else:
+            layer.update()
+            new.matrix_world = obj.matrix_world
         new.hide_viewport, new.hide_render = view, render
         for child, inverse in children:
             child.parent = new

@@ -533,7 +533,10 @@ def _export(filepath, format, apply_modifiers, object_names=None, together=()):
             with contextlib.ExitStack() as stack:
                 moves = stack.enter_context(export_files.moving(written)) if format == "USD" else \
                     stack.enter_context(export_files.own_actions(written, reply["warnings"])) if format == "FBX" else {}
+                alone = export_files.hides_curves()
                 there = stack.enter_context(export_files.real_instances(format, written, apply_modifiers, reply["warnings"]))
+                if format == "ABC" and there != written and alone and "visible_objects_only" in has:
+                    options["visible_objects_only"] = True
                 if format in ("USD", "ABC"):
                     stack.enter_context(export_files.unique_names(format, there, unicode, reply["warnings"]))
                 if format == "PLY":

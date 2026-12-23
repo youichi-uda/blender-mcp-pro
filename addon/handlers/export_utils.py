@@ -1245,6 +1245,21 @@ def _is_cavity(mesh, vertex_part, inner, around, volume):
     return False
 
 
+def _open_parts(mesh, edges, used, part_of_vertex, parts):
+    """True for each part with an edge that has not two faces. An edge that is there twice, as at a UV seam of a glTF file, counts as one."""
+    points = np.empty(len(mesh.vertices) * 3, np.float32)
+    mesh.vertices.foreach_get("co", points)
+    single = np.flatnonzero(used == 1)
+    ends = edges[single]
+    _places, place = np.unique(points.reshape(-1, 3)[ends.ravel()], axis=0, return_inverse=True)
+    key = np.column_stack((part_of_vertex[ends[:, 0]], np.sort(place.reshape(-1, 2), 1)))
+    _keys, which, count = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    bad = np.concatenate((single[count[which.ravel()] != 2], np.flatnonzero(used > 2)))
+    found = np.zeros(parts, bool)
+    found[part_of_vertex[edges[bad, 0]]] = True
+    return found
+
+
 def flipped_normals(mesh, cavities=None):
     """Return (faces pointing inward, faces, edges where neighbouring faces disagree).
 
@@ -1302,6 +1317,7 @@ def flipped_normals(mesh, cavities=None):
         points = read(mesh.vertices, "co", 3, np.float32)
         np.minimum.at(low, vertex_part[loop_vert], points[loop_vert])
         np.maximum.at(high, vertex_part[loop_vert], points[loop_vert])
+        closed &= ~_open_parts(mesh, edges, used, vertex_part, parts)      # normals of a tube without ends cancel out too
         around = []         # the parts whose box holds the box of the inner one
         for i in inner:
             around.append(np.flatnonzero(closed & (low < low[i]).all(1) & (high > high[i]).all(1)))
