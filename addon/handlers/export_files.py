@@ -566,8 +566,13 @@ def real_instances(format, objects, apply_modifiers, warnings):
                         for i, material in enumerate(materials):
                             materials[i] = material or empty
             for obj, materials in made.items():
-                if materials != [s.material for s in obj.material_slots]:
-                    stack.enter_context(_slots_as(obj, materials))
+                keys = format == "USD" and getattr(obj.data, "shape_keys", None)
+                if keys and len(keys.key_blocks) > 1:
+                    still = "; its shape does not move in the file" if motion.changing_keys(keys) else ""
+                    warnings.append(f"The shape keys of '{obj.name}' are not in the file, only its shape of now{still}: USD export cannot write "
+                                    "them together with the Geometry Nodes instances.")
+                if keys or materials != [s.material for s in obj.material_slots]:
+                    stack.enter_context(_slots_as(obj, materials, bool(keys)))
         moves, stays = Motion(), format == "ABC" and not hides_curves()
         stand_ins = {obj: stack.enter_context(_stand_in(obj, baked[obj], stays, moves.moves(obj)))
                      for obj in replace if obj in baked}
@@ -607,11 +612,14 @@ def hides_curves():
 
 
 @contextlib.contextmanager
-def _slots_as(obj, materials):
-    """Give the object the material slots of what its nodes make: the exporters look at the slots."""
+def _slots_as(obj, materials, bake_keys=False):
+    """Give the object the material slots of what its nodes make: the exporters look at the slots.
+
+    bake_keys: also its shape of now instead of the shape keys, with which USD export drops the modifiers.
+    """
     data, name = obj.data, obj.data.name
     kept = getattr(obj, "active_shape_key_index", 0), obj.active_material_index, [(s.link, s.material) for s in obj.material_slots]
-    copy = data.copy()
+    copy, pinned = data.copy(), obj.show_only_shape_key
     try:
         if not data.library:
             data.name = "Export_Original"
@@ -625,9 +633,17 @@ def _slots_as(obj, materials):
         for slot, material in zip(obj.material_slots, materials):
             if slot.link == 'OBJECT':
                 slot.material = material
+        if bake_keys:
+            now = np.empty(len(copy.vertices) * 3, np.float32)
+            obj.shape_key_add(name="Export_Now", from_mix=True).data.foreach_get("co", now)     # only in the copy
+            obj.shape_key_clear()
+            copy.vertices.foreach_set("co", now)
+            copy.update()
         yield
     finally:
         obj.data = data
+        if obj.show_only_shape_key != pinned:
+            obj.show_only_shape_key = pinned
         for slot, (link, material) in zip(obj.material_slots, kept[2]):
             slot.link = link
             if link == 'OBJECT':
@@ -857,13 +873,15 @@ class Motion:
             return "an animated modifier"
         return None
 
+    def changing_keys(self, keys):
+        return bool(_changing(keys)) or self._driven(keys, re.compile(".*"))
+
     def anything(self, objects):
         """True if any of the objects, or what they hang on, changes with time."""
         for obj in objects:
             keys = getattr(obj.data, "shape_keys", None)
             rigs = [m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object]
-            if self.moves(obj) or self.shape(obj) or any(self.moves(r) for r in rigs) or keys and (
-                    _changing(keys) or self._driven(keys, re.compile(".*"))):
+            if self.moves(obj) or self.shape(obj) or any(self.moves(r) for r in rigs) or keys and self.changing_keys(keys):
                 return True
         return False
 
