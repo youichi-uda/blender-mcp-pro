@@ -415,7 +415,10 @@ def _cut_off(scene, camera, old_x, old_y):
         return []
     graph = bpy.context.evaluated_depsgraph_get()
     lens, flat = camera.evaluated_get(graph).data, camera.data.type == 'ORTHO'
-    to_camera = np.array(camera.evaluated_get(graph).matrix_world.normalized().inverted())
+    to_camera = camera.evaluated_get(graph).matrix_world.normalized()
+    if not to_camera.determinant():         # scale 0: Blender renders something, but nothing can be told about it
+        return []
+    to_camera = np.array(to_camera.inverted())
 
     def sides():
         frame = np.array(lens.view_frame(scene=scene))
