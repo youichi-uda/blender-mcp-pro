@@ -243,6 +243,7 @@ def add_geometry_node(node_group_name, node_type, location=(0, 0), name=None):
     node_group = bpy.data.node_groups.get(node_group_name)
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
+    checks.editable(node_group)
 
     location = checks.vector("location", location, 2)
     try:
@@ -269,6 +270,7 @@ def connect_gn_nodes(node_group_name, from_node, from_socket, to_node, to_socket
     node_group = bpy.data.node_groups.get(node_group_name)
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
+    checks.editable(node_group)
 
     src_node = node_group.nodes.get(from_node)
     if not src_node:
@@ -283,6 +285,7 @@ def connect_gn_nodes(node_group_name, from_node, from_socket, to_node, to_socket
         out_socket = checks.socket(src_node.outputs, from_socket, from_node, warnings)
         in_socket = checks.socket(dst_node.inputs, to_socket, to_node, warnings)
         checks.link_sockets(node_group, out_socket, in_socket, warnings)
+        warnings.append(checks.used_note(node_group))
     except (KeyError, ValueError) as e:
         return _fail(e)
 
@@ -297,6 +300,7 @@ def set_gn_node_input(node_group_name, node_name, input_name, value):
     node_group = bpy.data.node_groups.get(node_group_name)
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
+    checks.editable(node_group)
 
     node = node_group.nodes.get(node_name)
     if not node:
@@ -306,6 +310,7 @@ def set_gn_node_input(node_group_name, node_name, input_name, value):
     try:
         socket = checks.socket(node.inputs, input_name, node_name, warnings)
         actual = checks.set_socket(socket, value, f"Input '{socket.name}' on '{node_name}'", warnings)
+        warnings.append(checks.used_note(node_group))
     except (KeyError, ValueError, TypeError) as e:
         return _fail(e)
 
@@ -347,6 +352,7 @@ def add_gn_group_input(node_group_name, input_name, input_type, default_value=No
     node_group = bpy.data.node_groups.get(node_group_name)
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
+    checks.editable(node_group)
 
 
     socket_type = _SOCKET_TYPES.get(input_type)
@@ -399,6 +405,7 @@ def add_gn_group_output(node_group_name, output_name, output_type):
     node_group = bpy.data.node_groups.get(node_group_name)
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
+    checks.editable(node_group)
 
 
     socket_type = _SOCKET_TYPES.get(output_type)
@@ -549,10 +556,11 @@ def _realize_at_output(node_group):
     return undo
 
 
-def _besides_own(obj, modifier_name, realized=False):
+def _besides_own(obj, modifier_name, realized=False, uv_names=None):
     """Types of everything but its own mesh (or curves, or points) that this modifier alone makes: one entry per instance, and one per
     curves, points or volume part; realized: what is left after the instances became real geometry.
     Looked up on a copy, so that a hidden object counts too and nothing is changed.
+    uv_names: a set that gets the names of the UV maps with which the instances render.
     Refuses what would crash Blender."""
     trial = obj.copy()
     ng = None
@@ -571,8 +579,12 @@ def _besides_own(obj, modifier_name, realized=False):
         trial.update_tag()
         bpy.context.view_layer.update()
         graph = bpy.context.evaluated_depsgraph_get()
-        found = [inst.object.type for inst in graph.object_instances
-                 if inst.is_instance and inst.parent and inst.parent.original == trial]
+        found = []
+        for inst in graph.object_instances:
+            if inst.is_instance and inst.parent and inst.parent.original == trial:
+                found.append(inst.object.type)
+                if uv_names is not None and inst.object.type == 'MESH':
+                    uv_names.update(uv.name for uv in inst.object.data.uv_layers if uv.active_render)
         if obj.type == 'POINTCLOUD' and not found and bpy.app.version < (4, 5) and not len(trial.evaluated_get(graph).data.points):
             raise ValueError(f"Modifier '{modifier_name}' leaves no points on '{obj.name}', and this Blender version crashes when such a "
                              "modifier is applied")
@@ -610,7 +622,8 @@ def apply_geometry_nodes(object_name, modifier_name=None):
             return {"status": "error", "message": f"No Geometry Nodes modifier found on '{object_name}'"}
 
     mod_name = mod.name
-    parts = _besides_own(obj, mod_name) if obj.type in _KEEPS and mod.node_group else []
+    uv_names = {uv.name for uv in obj.data.uv_layers if uv.active_render} if obj.type == 'MESH' else set()
+    parts = _besides_own(obj, mod_name, uv_names=uv_names) if obj.type in _KEEPS and mod.node_group else []
     if parts and mod.node_group.library:
         return {"status": "error", "message": f"The node group '{mod.node_group.name}' is linked from another file and makes instances "
                                               "(or curves or points), which Blender drops when it applies the modifier. "
@@ -651,6 +664,9 @@ def apply_geometry_nodes(object_name, modifier_name=None):
     without = [kind for kind in parts if kind in ('LIGHT', 'CAMERA', 'EMPTY', 'SPEAKER', 'ARMATURE', 'LATTICE')]
     if len(parts) > len(without):
         warnings.append(f"The modifier made {len(parts) - len(without)} instances; they are real geometry of '{object_name}' now.")
+        if len(uv_names) > 1:
+            warnings.append(f"The UV maps of '{object_name}' and of the instances have different names ({', '.join(sorted(uv_names))}), and one mesh "
+                            "renders with one of them, so textures can look wrong. Undo, give the maps the same name and apply again.")
     if without:
         warnings.append(f"The modifier also made {len(without)} instances of {', '.join(sorted(set(without)))} objects; "
                         "those have no geometry and are gone.")
@@ -666,6 +682,7 @@ def remove_geometry_node(node_group_name, node_name):
     node_group = bpy.data.node_groups.get(node_group_name)
     if not node_group:
         return {"status": "error", "message": f"Node group '{node_group_name}' not found"}
+    checks.editable(node_group)
 
     node = node_group.nodes.get(node_name)
     if not node:
@@ -673,10 +690,10 @@ def remove_geometry_node(node_group_name, node_name):
 
     node_group.nodes.remove(node)
 
-    return {
+    return checks.with_warnings({
         "status": "ok",
         "message": f"Removed node '{node_name}' from '{node_group_name}'",
-    }
+    }, [checks.used_note(node_group)])
 
 
 def _add_setup(obj, modifier_name, group_name, build):
@@ -964,6 +981,8 @@ def create_array_along_curve(object_name, curve_name, count=10, scale=1.0, align
         "hint": f"The modifier is on '{curve_name}'. '{object_name}' itself stays where it is; hide it if only the copies should show.",
     }
     warnings = [_own_transform_note(obj)]
+    if any(abs(v - 1) > 1e-4 for v in curve_obj.matrix_world.to_scale()):
+        warnings.append(f"'{curve_name}' is scaled, and the copies are scaled with it; apply the scale first if that is not wanted.")
     if instances == 0:
         warnings.append("The curve evaluated to zero instances. Check that it is a visible CURVE object with at least one spline.")
     elif instances != count and obj.type == 'EMPTY':

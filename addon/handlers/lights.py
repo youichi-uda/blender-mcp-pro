@@ -77,6 +77,7 @@ def set_light_property(name, property, value):
     else:
         checks.number(property, value, low=None if property == "energy" else 0)
 
+    checks.editable(light_data)
     warnings = []
     actual = checks.assign(light_data, rna_name, value, property, warnings)
     if warnings and property == "spot_size":
@@ -85,6 +86,8 @@ def set_light_property(name, property, value):
     if rna_name == "shadow_soft_size" and light_data.type in ("SUN", "AREA"):
         other = "the angle of the sun" if light_data.type == "SUN" else "its size"
         warnings.append(f"{property} has no effect on a {light_data.type} light: the softness of its shadows comes from {other}.")
+    if property == "size" and light_data.shape in ("RECTANGLE", "ELLIPSE"):
+        warnings.append(f"size is only the width of a {light_data.shape} light; its height, size_y, is {light_data.size_y:.4g}.")
     warnings.append(checks.shared_note(obj))
 
     return checks.with_warnings({

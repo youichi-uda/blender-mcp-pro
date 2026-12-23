@@ -13,7 +13,7 @@ from . import checks, export_utils, framing, io_handlers, render
 
 
 def _output_folder(path):
-    folder = os.path.abspath(bpy.path.abspath(checks.text("output_dir", path)))
+    folder = io_handlers.full_path(checks.text("output_dir", path))
     if os.path.isfile(folder):
         raise ValueError(f"output_dir {folder} is a file, not a folder.")
     return folder
@@ -71,7 +71,7 @@ def batch_render(camera_names, output_dir, format="PNG", resolution_x=1920, reso
         for camera, name in _file_names(cameras).items():
             scene.camera = camera
             try:
-                rendered.append(render.render_still(scene, os.path.join(folder, name + render.EXTENSIONS[format]), format))
+                rendered.append(render.render_still(scene, os.path.join(folder, name + render.EXTENSIONS[format]), format, frame.warnings))
             except RuntimeError as e:
                 errors.append(f"{camera.name}: {str(e).strip()}")
         if not rendered:
@@ -169,7 +169,7 @@ def render_turntable(object_name, frames=36, output_dir="//turntable/", format="
             for i, angle in enumerate(angles):
                 place(angle, far)
                 path = os.path.join(folder, f"frame_{i:04d}{render.EXTENSIONS[format]}")
-                rendered.append(render.render_still(scene, path, format))
+                rendered.append(render.render_still(scene, path, format, frame.warnings))
         except Exception:
             frame.take_back(scene)
             raise
@@ -177,6 +177,10 @@ def render_turntable(object_name, frames=36, output_dir="//turntable/", format="
             bpy.data.objects.remove(camera, do_unlink=True)
             bpy.data.cameras.remove(data)
 
+    older = [n for n in os.listdir(folder) if (m := re.fullmatch(rf"frame_(\d{{4,}}){re.escape(render.EXTENSIONS[format])}", n)) and int(m[1]) >= frames]
+    if older:
+        frame.warnings.append(f"The folder also has {len(older)} pictures of an earlier turntable ({min(older)} to {max(older)}), "
+                              "which do not belong to this one.")
     reply = {
         "status": "success",
         "output_dir": folder,
@@ -205,14 +209,15 @@ def batch_import(directory, format=None, recursive=False):
     Returns:
         Dict with list of imported files and object names.
     """
-    folder = os.path.abspath(bpy.path.abspath(checks.text("directory", directory)))
+    folder = io_handlers.full_path(checks.text("directory", directory))
     if not os.path.isdir(folder):
         return {"status": "error", "message": f"Directory '{directory}' does not exist"}
     extensions = dict(io_handlers._EXTENSIONS)
     if format is not None:
         name = _format_name(format)
         if f".{name.lower()}" in extensions:
-            extensions = {f".{name.lower()}": name}
+            kinds = {"GLTF", "GLB"} if name == "GLTF" else {name}       # "usd" has several extensions too
+            extensions = {e: kind for e, kind in extensions.items() if kind in kinds} if name in ("GLTF", "USD") else {f".{name.lower()}": name}
         else:
             return {"status": "error", "message": f"Unsupported format '{format}'. Use one of "
                                                   f"{', '.join(e[1:] for e in extensions)}."}
@@ -282,7 +287,7 @@ def batch_export(object_names, directory, format="FBX", individual=True):
     ext = f".{_format_name(format).lower()}"
     if io_handlers._EXTENSIONS.get(ext) not in {*io_handlers._EXPORTERS, "GLTF", "GLB"}:
         return {"status": "error", "message": f"Unsupported export format: '{format}'"}
-    folder = os.path.abspath(bpy.path.abspath(checks.text("directory", directory)))
+    folder = io_handlers.full_path(checks.text("directory", directory))
 
     # Validate all object names
     objects = []
@@ -303,11 +308,16 @@ def batch_export(object_names, directory, format="FBX", individual=True):
         files = [(os.path.join(folder, "batch_export" + ext), [obj.name for obj in objects])]
     exported = []
     warnings = []
+    replaced = False
     for path, names in files:
-        result = io_handlers.export_object(names, path)
+        result = io_handlers.export_object(names, path, _together=[obj.name for obj in objects])
         if result["status"] == "success":
             exported.append(result["saved_to"])
             warnings += result["warnings"]
+            replaced = replaced or "replaced_existing" in result
+            if not individual and "replaced_existing" in result:
+                warnings.append(f"{path} was there already and is replaced: with individual=false the file always has this name. Use another "
+                                "directory, or export_object() with a file name.")
         else:
             errors.append(f"{', '.join(names)}: {result['message']}" if individual else result["message"])
 
@@ -319,6 +329,7 @@ def batch_export(object_names, directory, format="FBX", individual=True):
         "count": len(exported),
         "warnings": warnings,
         "errors": errors,
+        **({"replaced_existing": True} if replaced else {}),
     }
 
 
@@ -378,7 +389,7 @@ def apply_material_to_all(material_name, object_names=None):
     linked = [obj.name for obj in targets if obj.library or obj.data.library]
     if linked:
         errors.append(f"{export_utils._names(linked)}: linked from another .blend file, cannot be changed")
-        targets = [obj for obj in targets if obj.name not in linked]
+        targets = [obj for obj in targets if not (obj.library or obj.data.library)]
     if not targets:
         return {"status": "error", "message": "No object was changed. " + " ".join(errors or ["There are no mesh objects."]), "errors": errors}
 

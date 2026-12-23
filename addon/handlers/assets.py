@@ -384,9 +384,13 @@ def _import_polyhaven_texture(asset_id, files_data, resolution):
     tex_section = files_data.get("Diffuse") or files_data.get("diffuse", {})
     nor_section = files_data.get("nor_gl") or files_data.get("Normal", {})
     rough_section = files_data.get("Rough") or files_data.get("rough", {})
+    metal_section = files_data.get("Metal") or files_data.get("metal", {})
+    known = {"diffuse", "nor_gl", "normal", "rough", "metal", "nor_dx", "blend", "gltf", "mtlx", "usd", "fbx"}
+    unused = [k for k, v in files_data.items() if k.lower() not in known and isinstance(v, dict)]
 
     downloaded, used, warnings = {}, {}, []
-    for map_name, section in [("diffuse", tex_section), ("normal", nor_section), ("roughness", rough_section)]:
+    for map_name, section in [("diffuse", tex_section), ("normal", nor_section), ("roughness", rough_section),
+                              *([("metallic", metal_section)] if metal_section else [])]:
         entry, fmt, got = _pick_file(section, resolution, ("jpg", "png", "exr"))
         if entry is None:
             warnings.append(f"'{asset_id}' has no {map_name} map.")
@@ -424,6 +428,15 @@ def _import_polyhaven_texture(asset_id, files_data, resolution):
         rough_node.image.colorspace_settings.name = "Non-Color"
         links.new(rough_node.outputs["Color"], bsdf.inputs["Roughness"])
 
+    if "metallic" in downloaded:
+        metal_node = nodes.new(type="ShaderNodeTexImage")
+        metal_node.image = downloaded["metallic"]
+        metal_node.image.colorspace_settings.name = "Non-Color"
+        links.new(metal_node.outputs["Color"], bsdf.inputs["Metallic"])
+    elif "arm" in unused:
+        warnings.append(f"'{asset_id}' has no separate metallic map, so Metallic is 0. If this is a metal, set Metallic, or use the blue channel "
+                        "of its 'arm' map.")
+
     if "normal" in downloaded:
         nor_img_node = nodes.new(type="ShaderNodeTexImage")
         nor_img_node.image = downloaded["normal"]
@@ -440,6 +453,7 @@ def _import_polyhaven_texture(asset_id, files_data, resolution):
         "resolution": next(iter(used.values())),
         "material_name": mat.name,
         "maps_downloaded": list(downloaded.keys()),
+        "maps_not_used": unused,
         "message": f"Material '{mat.name}' created with maps: {', '.join(downloaded.keys())}.",
     }, warnings)
 

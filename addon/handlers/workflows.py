@@ -9,7 +9,7 @@ import math
 import bpy
 import mathutils
 
-from . import batch, checks, export_utils, framing, io_handlers, render
+from . import batch, checks, export_files, export_utils, framing, io_handlers, render
 
 
 # ============================================================
@@ -198,12 +198,11 @@ def create_pbr_material(preset, name=None, base_color=None, object_name=None):
         checks.assign(socket, "default_value", value, key, warnings)
         applied.append(key)
 
-    # Handle glass/water — need to set blend mode for EEVEE
+    # Glass and water: EEVEE needs settings to show what is behind them
     if params.get("transmission_weight", 0) > 0:
-        if hasattr(mat, "surface_render_method"):
-            pass  # Blender 4.x handles this automatically
-        elif hasattr(mat, "blend_method"):
+        if not hasattr(mat, "surface_render_method") and hasattr(mat, "blend_method"):
             mat.blend_method = 'HASHED'
+        warnings.append(render.show_behind(mat))
 
     result = {
         "status": "success",
@@ -264,9 +263,11 @@ def setup_studio_render(
         center = mathutils.Vector((0, 0, 0))
         dims = mathutils.Vector((2, 2, 0))
         corners = []
+        subject = None
     max_dim = max(dims)
     dist = max_dim * 3.0
     earlier = [obj.name for obj in scene.objects if obj.type == 'LIGHT' and obj.name.startswith("Studio_")]
+    left = [obj for obj in scene.objects if obj.type in ('CAMERA', 'MESH') and obj.name.startswith(("Studio_Camera", "Studio_Ground"))]
 
     # Style parameters
     styles = {
@@ -295,6 +296,18 @@ def setup_studio_render(
     if earlier:
         warnings.append(f"Lights of an earlier call are still in the scene and add to the new ones: {export_utils._names(earlier)}. "
                         "Delete them if you want only the new setup.")
+    floor = None
+    if style == "PRODUCT":
+        floor = framing.floor_under(subject, corners or [center - dims / 2, center + dims / 2])
+        if floor:
+            warnings.append(f"The subject already stands on '{floor.name}', so no ground was added.")
+            if transparent_background and not floor.is_shadow_catcher:
+                warnings.append(f"'{floor.name}' is in the picture. For a cut-out hide it in renders, or make it a shadow catcher (is_shadow_catcher).")
+            elif floor.is_shadow_catcher and not transparent_background:
+                warnings.append(f"'{floor.name}' is a shadow catcher: only shadows show on it.")
+    others = [obj.name for obj in left if obj != floor]
+    if others:
+        warnings.append(f"Also left from an earlier call: {export_utils._names(others)}. Delete what you do not need; the new camera is the active one.")
     if subject_name is not None and not 1 <= max_dim <= 4:
         warnings.append(f"The lights have the energy for a subject of about 2 m, and this one is {max_dim:.3g} m. For the same brightness "
                         f"multiply the energy of the three lights by {(max_dim / 2) ** 2:.3g}.")
@@ -393,7 +406,7 @@ def setup_studio_render(
     created_objects.append(cam_obj.name)
 
     # --- Ground plane (PRODUCT style only) ---
-    if style == "PRODUCT":
+    if style == "PRODUCT" and floor is None:
         half = max_dim * 5
         mesh = bpy.data.meshes.new("Studio_Ground")
         mesh.from_pydata([(-half, -half, 0), (half, -half, 0), (half, half, 0), (-half, half, 0)], [], [(0, 1, 2, 3)])
@@ -401,7 +414,9 @@ def setup_studio_render(
             loop.uv = uv
         ground = bpy.data.objects.new("Studio_Ground", mesh)
         scene.collection.objects.link(ground)
-        ground.location = (center.x, center.y, center.z - dims.z / 2)
+        # A hair lower than the subject: two faces at the same height render black in Cycles
+        ground.location = (center.x, center.y, center.z - dims.z / 2 - max_dim * 1e-4 * (1 + len(left)))
+        ground.is_shadow_catcher = bool(transparent_background)
         # White matte material
         ground_mat = bpy.data.materials.new("Studio_Ground_Mat")
         ground_mat.use_nodes = True
@@ -599,7 +614,6 @@ def _export_warnings(targets, format):
     """Read-only pre-export checks. Returns a list of messages."""
     warnings = []
     gltf = format in ("GLTF", "GLB")
-    materials = {}      # material -> names of the objects that use it
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
@@ -656,17 +670,32 @@ def _export_warnings(targets, format):
             warnings.append(f"'{obj.name}' has {vert_count:,} vertices — consider decimation for real-time use")
 
         for mat in dict.fromkeys(slot.material for slot in obj.material_slots if slot.material):
-            materials.setdefault(mat, []).append(obj.name)
             # GLTF specific
             if gltf and mat.node_tree and any(node.type == 'GROUP' for node in mat.node_tree.nodes):
                 warnings.append(f"'{obj.name}' material uses node groups — may not export to GLTF correctly")
 
-    for mat, names in materials.items():
-        for socket, textures in export_utils.procedural_inputs(mat).items():
-            warnings.append(
-                f"Material '{mat.name}' on {export_utils._names(names)}: '{socket}' comes from a procedural texture "
-                f"({', '.join(sorted(textures))}). {format} files cannot store it, so the exported material loses it. "
-                "Bake it to an image and connect the image instead")
+        # glTF keeps the four strongest bones of a vertex
+        bones = {b.name for m in obj.modifiers if m.type == 'ARMATURE' and m.object and m.object.type == 'ARMATURE' for b in m.object.data.bones}
+        groups = {g.index for g in obj.vertex_groups if g.name in bones} if gltf else set()
+        if len(groups) > 4 and any(sum(g.weight > 0 and g.group in groups for g in v.groups) > 4 for v in mesh.vertices):
+            warnings.append(f"'{obj.name}' has vertices with more than 4 bones. glTF export keeps the 4 strongest and drops the others, which "
+                            "can change the deformation. normalize_weights() limits them, so that you can check it in Blender")
+
+    scaled = {}         # parents that are not prepared themselves
+    for obj in targets:
+        parent = obj.parent
+        while parent:
+            if parent not in targets and any(abs(s - 1) > 1e-4 for s in parent.scale):
+                scaled.setdefault(parent, []).append(obj.name)
+            parent = parent.parent
+    for parent, names in scaled.items():
+        warnings.append(f"'{parent.name}', a parent of {export_utils._names(names)}, has scale ({', '.join(f'{s:g}' for s in parent.scale)}), "
+                        "which stays in the file. Apply it with apply_all_transforms() if the engine should see scale 1")
+
+    warnings += export_files.material_losses([o for o in targets if o.type == 'MESH'], format)
+    still = export_files.still_objects(targets, format)
+    if still:
+        warnings.append(still)
 
     for name, reason in export_utils.lost_actions(targets, format):
         message = f"Action '{name}' will not be exported: {reason}"

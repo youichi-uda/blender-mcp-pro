@@ -27,6 +27,37 @@ def hidden_note(obj):
     return None
 
 
+def floor_under(subject, corners):
+    """The object whose upward face carries the subject (an instance: what makes it), or None.
+
+    The face has to be under most of the box of the subject, at its lowest point. subject None: the 2 m around the origin.
+    """
+    center, size = center_and_size(corners)
+    low, slack = center.z - size.z / 2, 0.01 * max(size)
+    points = [Vector((center.x + size.x * (i / 4 - 0.5) * 0.98, center.y + size.y * (j / 4 - 0.5) * 0.98, low + slack))
+              for i in range(5) for j in range(5)]
+    own = {subject, *subject.children_recursive} if subject else set()
+    rendered = io_handlers._rendered_objects(bpy.context.view_layer.layer_collection)
+    hits = {}
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+        obj, maker = inst.object, (inst.parent or inst.object).original
+        if obj.type != 'MESH' or maker in own or maker.hide_render or maker not in rendered or not obj.data.polygons:
+            continue
+        matrix = inst.matrix_world.copy()
+        box = [matrix @ Vector(c) for c in obj.bound_box]
+        if any(min(c[i] for c in box) > center[i] + size[i] / 2 or max(c[i] for c in box) < center[i] - size[i] / 2 for i in (0, 1)) \
+                or min(c.z for c in box) > low + slack or max(c.z for c in box) < low - slack or abs(matrix.determinant()) < 1e-12:
+            continue
+        inverse = matrix.inverted()
+        down = inverse.to_3x3() @ Vector((0, 0, -1))
+        for i, point in enumerate(points):
+            hit, place, normal, _index = obj.ray_cast(inverse @ point, down)
+            if hit and (matrix @ place).z >= low - slack and abs((inverse.to_3x3().transposed() @ normal).normalized().z) > 0.9:
+                hits.setdefault(maker, set()).add(i)
+    best = max(hits, key=lambda o: len(hits[o]), default=None)
+    return best if best and len(hits[best]) > len(points) * 0.6 else None
+
+
 def center_and_size(corners):
     """(middle, (width, depth, height)) of the box around world space points."""
     low = Vector([min(c[i] for c in corners) for i in range(3)])

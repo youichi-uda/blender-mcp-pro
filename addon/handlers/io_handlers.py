@@ -6,12 +6,14 @@ import contextlib
 import functools
 import os
 import shutil
+import struct
 import tempfile
 import time
 
 import bpy
+import numpy as np
 
-from . import checks, export_utils
+from . import checks, export_files, export_utils
 
 
 # Operators that read or write each format, the preferred one first. Blender 3.x has
@@ -76,10 +78,15 @@ def _detect_format(filepath):
     return _EXTENSIONS.get(os.path.splitext(filepath)[1].lower())
 
 
+def full_path(path):
+    """Absolute path; "//" is the folder of the .blend file and "~" the home folder."""
+    return os.path.abspath(bpy.path.abspath(os.path.expanduser(path)))
+
+
 def _resolve(filepath, format):
     """(absolute path, format), or ValueError."""
     checks.text("filepath", filepath)
-    path = os.path.abspath(bpy.path.abspath(filepath))
+    path = full_path(filepath)
     if format is None:
         format = _detect_format(filepath)
         if format is None:
@@ -161,7 +168,71 @@ def import_file(filepath, format=None):
     if (scene.frame_start, scene.frame_end) != frames:
         reply.setdefault("warnings", []).append(f"The scene now has the frame range of the file: {scene.frame_start} to {scene.frame_end} "
                                                 f"instead of {frames[0]} to {frames[1]}.")
+    notes = _missing_files(path, format, existing) + _old_pictures(existing)
+    unit = scene.unit_settings
+    if abs(unit.scale_length - 1) > 1e-6 and unit.system != 'NONE' and format in ("OBJ", "STL", "PLY", "USD", "ABC"):
+        notes.append(f"The Unit Scale of the scene is {unit.scale_length:g}, and {format} import does not use it: a length of 1 in the file "
+                     f"became 1 unit, which is {unit.scale_length:g} m here.")
+    if notes:
+        reply["warnings"] = reply.get("warnings", []) + notes
     return reply
+
+
+_PICTURE_FILES = (".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".exr", ".hdr", ".bmp", ".webp", ".dds")
+
+
+def _missing_files(path, format, existing):
+    """A sentence about files that the imported file needs and that are not there."""
+    missing = [os.path.basename(i.filepath.replace("\\", "/")) or i.name for i in bpy.data.images
+               if i not in existing["images"] and i.source == 'FILE' and not i.packed_file
+               and not os.path.isfile(bpy.path.abspath(i.filepath))]
+    if format == "OBJ":
+        with open(path, "rb") as f:
+            for line in f.read(1_000_000).splitlines():
+                if line.startswith(b"mtllib "):
+                    name = line[7:].strip().decode("utf-8", "replace")
+                    if not os.path.isfile(os.path.join(os.path.dirname(path), name)):
+                        missing.append(name)
+    elif format == "USD":       # its importer makes no image for these
+        try:
+            from pxr import UsdUtils
+            unresolved = UsdUtils.ComputeAllDependencies(path)[2]
+        except Exception:
+            unresolved = []
+        missing += [os.path.basename(str(n)) for n in unresolved if str(n).lower().endswith(_PICTURE_FILES)]
+    if not missing:
+        return []
+    return [f"Files that this one needs were not found: {export_utils._names(dict.fromkeys(missing))}. The materials lack their pictures or "
+            "colors. Put the files where they belong, delete the imported objects and import again."]
+
+
+def _old_pictures(existing):
+    """A sentence about images that were in Blender already and are not as their files are now."""
+    nodes = export_files._picture_nodes([o for o in bpy.data.objects if o not in existing["objects"]])
+    old = [i.name for i in nodes if i in existing["images"] and _is_older(i)]
+    if not old:
+        return []
+    return [f"{export_utils._names(old)} was in Blender already, so the new objects show it as it is there, and its file has another picture "
+            "now. To take the one of the file: bpy.data.images[name].reload()."]
+
+
+def _is_older(image):
+    path = bpy.path.abspath(image.filepath, library=image.library)
+    if image.source != 'FILE' or image.packed_file or not os.path.isfile(path):
+        return False
+    if image.is_dirty:
+        return True
+    new = bpy.data.images.load(path)
+    try:
+        if tuple(new.size) != tuple(image.size) or new.channels != image.channels:
+            return True
+        new.colorspace_settings.name = image.colorspace_settings.name
+        pixels = [np.empty(len(i.pixels), np.float32) for i in (image, new)]
+        for i, values in zip((image, new), pixels):
+            i.pixels.foreach_get(values)
+        return not np.array_equal(*pixels)
+    finally:
+        bpy.data.images.remove(new)
 
 
 def _world_light():
@@ -186,8 +257,8 @@ def _remove_new(existing):
 _VIEWPORT_ONLY = {"LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"}
 _NO_SURFACE = _VIEWPORT_ONLY | {"ARMATURE", "LATTICE", "EMPTY", "GPENCIL", "GREASEPENCIL"}
 _NOT_WRITTEN = {
-    "OBJ": _NO_SURFACE, "STL": _NO_SURFACE, "PLY": _NO_SURFACE, "GLTF": _VIEWPORT_ONLY, "GLB": _VIEWPORT_ONLY,
-    "FBX": {"LATTICE", "SPEAKER", "LIGHT_PROBE"}, "USD": {"LATTICE", "SPEAKER", "LIGHT_PROBE"},
+    "OBJ": _NO_SURFACE, "STL": _NO_SURFACE, "PLY": _NO_SURFACE, "GLTF": _VIEWPORT_ONLY | {"META"}, "GLB": _VIEWPORT_ONLY | {"META"},
+    "FBX": {"LATTICE", "SPEAKER", "LIGHT_PROBE", "VOLUME", "POINTCLOUD", "CURVES", "GPENCIL", "GREASEPENCIL"}, "USD": {"LATTICE", "SPEAKER", "LIGHT_PROBE"},
     "ABC": {"FONT", "LIGHT", "SPEAKER", "LIGHT_PROBE"},
 }
 _NOT_WRITTEN["USD"] |= {kind for kind, since in (("POINTCLOUD", (4, 3)), ("FONT", (4, 5)), ("SURFACE", (5, 2))) if bpy.app.version < since}
@@ -290,12 +361,14 @@ def _left_out(format, objects, by_name, old=False, modifiers=None):
     for obj in objects:
         in_layer = obj.name in layer.objects and layer.objects[obj.name] == obj
         if obj.type in _NOT_WRITTEN.get(format, ()) and obj.instance_type == 'NONE':
-            found[obj.name] = "this export does not write lights, cameras and probes" if gltf else (
+            found[obj.name] = "glTF export writes only an empty node for metaballs (convert it to a mesh first)" if gltf and obj.type == "META" else \
+                "this export does not write lights, cameras and probes" if gltf else (
                 f"{format} files hold only geometry" if format in ("OBJ", "STL", "PLY") else f"{format} export does not write this type")
         elif not in_layer:
             if not gltf or by_name:
                 found[obj.name] = "it is in an excluded collection or another scene"
-        elif rendered is not None and (obj.hide_render or obj not in rendered):
+        elif rendered is not None and (obj.hide_render or obj not in rendered) and not (
+                format == "ABC" and _STL_BY_VIEW and any(export_utils._reads(o, {obj}) for o in objects)):   # written with its user
             found[obj.name] = f"it is disabled in renders, and {format} export skips that"
         elif by_name and not obj.select_get() or format == "FBX" and by_name and not obj.visible_get():
             found[obj.name] = "it is hidden in the viewport"
@@ -375,8 +448,8 @@ def _camera_kept():
         scene.camera = camera
 
 
-def _export(filepath, format, apply_modifiers, object_names=None):
-    """Write the named objects, or the whole scene, and check that the file is there."""
+def _export(filepath, format, apply_modifiers, object_names=None, together=()):
+    """Write the named objects, or the whole scene, and check that the file is there. together: see export_files.losses()."""
     path, format = _resolve(filepath, format)
     gltf = format in ("GLTF", "GLB")
     if gltf:        # the exporter goes by the extension, and adds one when there is none
@@ -414,8 +487,11 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         objects = list(bpy.context.scene.objects)
 
     with export_utils.object_mode_and_selection(objects if by_name else None), _camera_kept():
-        with export_utils._at_frame_0() if gltf else contextlib.nullcontext():
-            left_out = _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers)
+        def look(at_0):
+            with export_utils._at_frame_0() if at_0 else contextlib.nullcontext():
+                return _left_out(format, objects, by_name, operator in _OLD_EXPORTERS, apply_modifiers)
+        at_0 = gltf and export_utils.starts_at_frame_0(objects, by_name)
+        left_out = look(at_0)
         nothing = "Nothing to export. " + " ".join(_left_out_warnings(left_out)) if by_name and len(left_out) == len(objects) else None
         # Whether STL and PLY have anything in them is only certain in the file. Until then an older file stays.
         by_file = by_name and format in ("STL", "PLY")
@@ -430,9 +506,18 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         before = _stamp(path)
         options, old_options, reply = _modifier_option(format, [o for o in objects if o.name not in left_out], apply_modifiers)
+        written = [o for o in objects if o.name not in left_out]
         if gltf:
-            reply = export_utils.export_gltf(objects, apply_modifiers, filepath=path, use_selection=by_name,
-                                             export_format="GLB" if format == "GLB" else "GLTF_SEPARATE")
+            # A .gltf has its images next to it, where others may have the same name
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(real)) if format == "GLTF" else contextlib.nullcontext() as folder:
+                target = os.path.join(folder, os.path.basename(real)) if folder else path
+                reply = export_utils.export_gltf(objects, apply_modifiers, filepath=target, use_selection=by_name,
+                                                 export_format="GLB" if format == "GLB" else "GLTF_SEPARATE")
+                if folder:
+                    export_files.place_gltf(target, real, reply["warnings"])
+            if reply.pop("current_frame") == at_0:
+                left_out = look(not at_0)
+                written = [o for o in objects if o.name not in left_out]
         else:
             if format == "FBX" and reply["modifiers_applied"]:
                 graph = bpy.context.evaluated_depsgraph_get()
@@ -443,7 +528,19 @@ def _export(filepath, format, apply_modifiers, object_names=None):
                                              "viewport. Show them, then export again.")
             selected_only = dict(_EXPORTERS[format])[operator]
             options = old_options if operator in _OLD_EXPORTERS else options
-            with tempfile.TemporaryDirectory(dir=os.path.dirname(real)) if by_file else contextlib.nullcontext() as folder:
+            has = _operator(operator).get_rna_type().properties
+            unicode = format != "USD" or "allow_unicode" in has
+            if format == "USD" and unicode:
+                options["allow_unicode"] = True
+            with contextlib.ExitStack() as stack:
+                if format in ("USD", "ABC"):
+                    stack.enter_context(export_files.unique_names(format, written, unicode, reply["warnings"]))
+                if format == "USD":
+                    options |= stack.enter_context(export_files.moving(written))
+                if format == "PLY":
+                    stack.enter_context(export_files.flipped_mirrors(written, apply_modifiers, reply["warnings"]))
+                options |= stack.enter_context(export_files.pictures(format, written, path, reply["warnings"]))
+                folder = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.dirname(real))) if by_file else None
                 target = os.path.join(folder, f"file.{format.lower()}") if by_file else path
                 result = _operator(operator)(filepath=target, **({selected_only: True} if by_name else {}), **options)
                 if 'FINISHED' not in result:
@@ -467,6 +564,7 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         raise RuntimeError(f"Blender wrote no file at {path}")
 
     reply["warnings"] += _left_out_warnings(left_out)
+    reply["warnings"] += export_files.losses(format, written, by_name, together)
     if format == "STL" and _is_empty(format, path):
         reply["warnings"].append("The file has no triangles: with their modifiers, these objects have no faces.")
     others = [scene.name for scene in bpy.data.scenes if scene != bpy.context.scene and len(scene.objects)]
@@ -476,6 +574,8 @@ def _export(filepath, format, apply_modifiers, object_names=None):
         reply["warnings"].append(f"The file holds {format} data, but its name ends in {os.path.splitext(path)[1]}. "
                                  "Other programs may refuse it.")
     result = {"status": "success", "filepath": filepath, "saved_to": path, "format": format}
+    if before:
+        result["replaced_existing"] = True
     if by_name:
         result["exported_objects"] = [name for name in object_names if name not in left_out]
     return {**result, **reply}
@@ -493,7 +593,7 @@ def _stamp(path):
     return info.st_mtime_ns, info.st_size
 
 
-def export_object(object_names, filepath, format=None, apply_modifiers=None):
+def export_object(object_names, filepath, format=None, apply_modifiers=None, *, _together=()):
     """
     Export specific objects to a file.
 
@@ -522,7 +622,7 @@ def export_object(object_names, filepath, format=None, apply_modifiers=None):
     if object_names is None:
         return _error("object_names must not be empty.")
     try:
-        return _export(filepath, format, apply_modifiers, object_names)
+        return _export(filepath, format, apply_modifiers, object_names, _together)
     except ValueError as e:
         return _error(str(e))
     except Exception as e:
@@ -550,6 +650,33 @@ def export_scene(filepath, format=None, apply_modifiers=None):
         return _error(f"Export failed: {str(e).strip()}")
 
 
+def _is_transparent(image):
+    if image.channels != 4:
+        return False
+    pixels = np.empty(len(image.pixels), np.float32)
+    image.pixels.foreach_get(pixels)
+    return bool(pixels[3::4].min() < 1)
+
+
+def _exif_turn(path):
+    """Quarter turns to the right that a photo needs to stand upright, which Blender does not read."""
+    with open(path, "rb") as f:
+        data = f.read(200_000)
+    start = data.find(b"Exif\0\0", 0, 100_000) + 6
+    if not data.startswith(b"\xff\xd8") or start < 6:
+        return 0
+    order = "<" if data[start:start + 2] == b"II" else ">"
+    try:
+        entries = start + struct.unpack_from(order + "I", data, start + 4)[0]
+        for i in range(struct.unpack_from(order + "H", data, entries)[0]):
+            tag, _kind, _count, value = struct.unpack_from(order + "HHIH", data, entries + 2 + 12 * i)
+            if tag == 0x0112:
+                return {6: 1, 3: 2, 8: 3}.get(value, 0)
+    except struct.error:
+        pass
+    return 0
+
+
 def import_image_as_plane(filepath, location=(0, 0, 0)):
     """
     Import an image file as a textured plane in the scene.
@@ -565,7 +692,7 @@ def import_image_as_plane(filepath, location=(0, 0, 0)):
         dict with status and the created object name.
     """
     try:
-        path = os.path.abspath(bpy.path.abspath(checks.text("filepath", filepath)))
+        path = full_path(checks.text("filepath", filepath))
         location = checks.vector("location", location)
     except ValueError as e:
         return _error(str(e))
@@ -582,7 +709,8 @@ def import_image_as_plane(filepath, location=(0, 0, 0)):
     if width == 0 or height == 0:
         bpy.data.images.remove(img)
         return _error(f"Blender cannot read {filepath} as an image.")
-    aspect = width / height
+    turn = _exif_turn(path)
+    aspect = height / width if turn % 2 else width / height
 
     # Create plane mesh
     import bmesh
@@ -601,6 +729,7 @@ def import_image_as_plane(filepath, location=(0, 0, 0)):
     # Add UV layer
     uv_layer = bm.loops.layers.uv.new("UVMap")
     uvs = [(0, 0), (1, 0), (1, 1), (0, 1)]
+    uvs = uvs[turn:] + uvs[:turn]
     for loop, uv in zip(face.loops, uvs):
         loop[uv_layer].uv = uv
 
@@ -630,8 +759,8 @@ def import_image_as_plane(filepath, location=(0, 0, 0)):
     links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
     links.new(bsdf.outputs["BSDF"], output_node.inputs["Surface"])
 
-    # Connect alpha if the image has alpha
-    if img.channels == 4:
+    # Connect alpha if something in the image is transparent
+    if _is_transparent(img):
         mat.blend_method = 'BLEND' if hasattr(mat, 'blend_method') else mat.blend_method
         links.new(tex_node.outputs["Alpha"], bsdf.inputs["Alpha"])
 

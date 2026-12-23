@@ -1,10 +1,67 @@
+import contextlib
 import json
 import os
 import re
 
 import bpy
 
-from . import checks
+from . import checks, render
+
+
+def _block(material_name=None, node_group=None):
+    """The data-block that _get_tree() takes the nodes from."""
+    return bpy.data.node_groups.get(node_group) if node_group else bpy.data.materials.get(material_name)
+
+
+@contextlib.contextmanager
+def _paint_kept(image, warnings):
+    """Blender reads an image again when its color space is set; paint and bakes that are in no file yet would be gone."""
+    tiled = image.source == 'TILED'
+    if tiled and not image.packed_files and (image.is_dirty or not all(
+            os.path.isfile(bpy.path.abspath(image.filepath_raw.replace("<UDIM>", str(tile.number)))) for tile in image.tiles)):
+        raise ValueError(f"The image '{image.name}' has tiles that are not saved, and changing the color space would clear them. "
+                         "Save the image first.")
+    if tiled or not image.is_dirty:
+        yield
+        return
+    pixels = _pixels(image)
+    yield
+    image.pixels.foreach_set(pixels)
+    image.update()
+    warnings.append(f"The image '{image.name}' is not saved in a file or packed yet. Its pixels are kept, but save it before you close Blender.")
+
+
+def _pixels(image):
+    import numpy
+    pixels = numpy.empty(len(image.pixels), dtype=numpy.float32)
+    image.pixels.foreach_get(pixels)
+    return pixels
+
+
+def _read_again(image, path, warnings):
+    """An image that was loaded before keeps its old picture when the file changes."""
+    if image.source != 'FILE':
+        return
+    if image.is_dirty:
+        warnings.append(f"The image '{image.name}' was loaded before and has unsaved changes. They stay; the file was not read again.")
+        return
+    if not image.has_data and not image.packed_file:
+        image.reload()
+        return
+    new = bpy.data.images.load(path, check_existing=False)
+    try:
+        if new.size[0] == 0:
+            raise ValueError(f"'{path}' is not an image that Blender can read.")
+        new.colorspace_settings.name, new.alpha_mode = image.colorspace_settings.name, image.alpha_mode
+        if tuple(new.size) == tuple(image.size) and (_pixels(new) == _pixels(image)).all():
+            return
+    finally:
+        bpy.data.images.remove(new)
+    if image.packed_file:
+        warnings.append(f"The image '{image.name}' was loaded before and is packed. The packed picture stays; the file has another one.")
+        return
+    image.reload()
+    warnings.append(f"The file has changed since '{image.name}' was loaded, so it was read again, also for everything else that uses the image.")
 
 
 def create_shader_node(material_name, node_type, location=(0, 0)):
@@ -13,6 +70,7 @@ def create_shader_node(material_name, node_type, location=(0, 0)):
     if not mat:
         return {"error": f"Material '{material_name}' not found"}
     location = checks.vector("location", location, 2)
+    checks.editable(mat)
     if mat.node_tree is None:
         # Try the type elsewhere first: a node tree cannot be taken away from a material again.
         trial = bpy.data.materials.new(name="trial")
@@ -55,6 +113,11 @@ def connect_shader_nodes(material_name, from_node, from_socket, to_node, to_sock
     output = checks.socket(node_from.outputs, from_socket, from_node, warnings)
     inp = checks.socket(node_to.inputs, to_socket, to_node, warnings)
     checks.link_sockets(tree, output, inp, warnings)
+    if (node_from.type == 'TEX_IMAGE' and output.name == "Color" and node_from.image and node_from.image.colorspace_settings.name == "sRGB"
+            and (inp.type in ('VALUE', 'VECTOR') or node_to.type == 'NORMAL_MAP')):
+        warnings.append(f"The image '{node_from.image.name}' is sRGB, so its values are changed as colors. If it holds data (normals, roughness, "
+                        "a mask), set the node property image.colorspace_settings.name to 'Non-Color'.")
+    warnings.append(checks.used_note(_block(material_name)))
     return checks.with_warnings(
         {"status": "ok", "message": f"Connected {from_node}[{from_socket}] -> {to_node}[{to_socket}]"}, warnings)
 
@@ -76,6 +139,8 @@ def disconnect_shader_nodes(material_name, node_name, input_name):
         tree.links.remove(link)
     if not links_to_remove:
         warnings.append(f"{node_name}[{input_name}] had no link; nothing was changed.")
+    else:
+        warnings.append(checks.used_note(_block(material_name)))
     return checks.with_warnings(
         {"status": "ok", "message": f"Disconnected {len(links_to_remove)} link(s) from {node_name}[{input_name}]"}, warnings)
 
@@ -94,6 +159,7 @@ def set_shader_node_value(material_name, node_name, input_name, value):
     actual = checks.set_socket(inp, value, f"{node_name}[{input_name}]", warnings)
     if inp.hide_value and not inp.is_linked:
         warnings.append(f"{node_name}[{input_name}] is only used when a node is connected to it; its own value has no effect.")
+    warnings.append(checks.used_note(_block(material_name)))
 
     return checks.with_warnings(
         {"status": "ok", "message": f"Set {node_name}[{input_name}] = {value}", "value": actual}, warnings)
@@ -157,7 +223,8 @@ def delete_shader_node(material_name, node_name):
     if not node:
         return {"error": f"Node '{node_name}' not found"}
     tree.nodes.remove(node)
-    return {"status": "ok", "message": f"Deleted node '{node_name}' from '{material_name}'"}
+    return checks.with_warnings({"status": "ok", "message": f"Deleted node '{node_name}' from '{material_name}'"},
+                                [checks.used_note(_block(material_name))])
 
 
 def add_image_texture_node(material_name, image_path=None, image_name=None, width=1024, height=1024,
@@ -174,6 +241,7 @@ def add_image_texture_node(material_name, image_path=None, image_name=None, widt
         return {"error": f"Material '{material_name}' not found"}
     if not image_path and not image_name:
         return {"error": "Give image_path (load a file) or image_name (existing image, or a new blank one)"}
+    checks.editable(mat)
     if location is not None:
         location = checks.vector("location", location, 2)
     if node_name is not None:
@@ -189,13 +257,18 @@ def add_image_texture_node(material_name, image_path=None, image_name=None, widt
         abs_path = os.path.abspath(bpy.path.abspath(image_path))
         known = set(bpy.data.images)
         image = bpy.data.images.load(abs_path, check_existing=True)
+        if image in known:
+            _read_again(image, abs_path, warnings)
         if image.size[0] == 0:
             if image not in known:
                 bpy.data.images.remove(image)
             raise ValueError(f"'{abs_path}' is not an image that Blender can read.")
-        if image_name:
+        if image_name and image_name != image.name:
+            old_name, shared = image.name, image.users > image.use_fake_user
             image.name = image_name
             warnings.append(checks.differs("image_name", image_name, image.name))
+            if shared:
+                warnings.append(f"The image was loaded before as '{old_name}' and is used elsewhere; it is renamed there too.")
     else:
         image = bpy.data.images.get(image_name)
         if image is None:
@@ -205,9 +278,12 @@ def add_image_texture_node(material_name, image_path=None, image_name=None, widt
             created = True
 
     if color_space and color_space != image.colorspace_settings.name:
-        if image.users > image.use_fake_user:
+        checks.editable(image)
+        shared = image.users > image.use_fake_user
+        with _paint_kept(image, warnings):
+            image.colorspace_settings.name = color_space
+        if shared:
             warnings.append(f"The image '{image.name}' is also used elsewhere; its color space changed there too.")
-        image.colorspace_settings.name = color_space
 
     if not mat.use_nodes:
         mat.use_nodes = True
@@ -256,6 +332,8 @@ def _single_shader_material(name, node_type, output, values):
         checks.set_socket(node.inputs[key], value, key.lower(), warnings)
 
     tree.links.new(node.outputs[output], output_node.inputs["Surface"])
+    if node_type == "ShaderNodeBsdfGlass":
+        warnings.append(render.show_behind(mat))
     return checks.with_warnings({"material": mat.name}, warnings)
 
 
@@ -276,12 +354,14 @@ def _get_tree(material_name=None, node_group=None):
         ng = bpy.data.node_groups.get(node_group)
         if ng is None:
             return None, {"error": f"Node group '{node_group}' not found"}
+        checks.editable(ng)
         return ng, None
     mat = bpy.data.materials.get(material_name) if material_name else None
     if not mat:
         return None, {"error": f"Material '{material_name}' not found"}
     if mat.node_tree is None:
         return None, {"error": f"Material '{material_name}' does not use nodes"}
+    checks.editable(mat)
     return mat.node_tree, None
 
 
@@ -413,6 +493,7 @@ def set_color_ramp(material_name=None, node_name=None, stops=None, interpolation
             warnings.append("hue_interpolation has no effect in color_mode RGB; it needs HSV or HSL.")
     elif interpolation is not None:
         warnings.append(f"interpolation has no effect in color_mode {ramp.color_mode}; it needs RGB.")
+    warnings.append(checks.used_note(_block(material_name, node_group)))
     return checks.with_warnings({"status": "ok", "node": node.name, "color_ramp": _ramp_info(ramp)}, warnings)
 
 
@@ -494,16 +575,22 @@ def set_shader_node_property(material_name, node_name, property_name, value, nod
         owner, attr, idx = _resolve_path(node, property_name)
     except ValueError as e:
         return {"error": f"Node '{node_name}': {e}"}
+    notes = []
+    checks.editable(owner.id_data)
     if idx is not None:
         getattr(owner, attr)[idx] = value
     else:
         value = _coerce_pointer(owner, attr, value)
-        setattr(owner, attr, value)
+        space = isinstance(owner.id_data, bpy.types.Image) and isinstance(owner, bpy.types.ColorManagedInputColorspaceSettings)
+        with _paint_kept(owner.id_data, notes) if space else contextlib.nullcontext():
+            setattr(owner, attr, value)
     cur = getattr(owner, attr)
     if idx is not None:
         cur = cur[idx]
     cur = cur.name if hasattr(cur, "name") and not isinstance(cur, str) else checks.plain(cur)
-    warnings = [checks.unused_links(node)]
+    warnings = [*notes, checks.unused_links(node)]
+    if property_name.split("[")[0] not in ("name", "label", "location", "width", "select", "hide", "color", "use_custom_color"):
+        warnings.append(checks.used_note(_block(material_name, node_group)))
     if not isinstance(value, bpy.types.ID):
         warnings.append(checks.differs(property_name, value, cur))
     return checks.with_warnings(

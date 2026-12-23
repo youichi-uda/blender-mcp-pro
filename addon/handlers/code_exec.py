@@ -24,6 +24,7 @@ def execute_python(code: str) -> dict:
     stderr_capture = io.StringIO()
 
     namespace = {
+        "__name__": "__main__",     # scripts often start with if __name__ == "__main__"
         "bpy": bpy,
         "mathutils": mathutils,
         "math": math,

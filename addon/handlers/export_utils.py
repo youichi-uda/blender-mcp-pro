@@ -6,8 +6,10 @@
 """
 
 import contextlib
+import json
 import math
 import re
+import struct
 from collections import Counter
 
 import bpy
@@ -1018,16 +1020,94 @@ def _realized(obj, group):
         obj.modifiers.active = active
 
 
+def _one_scene(use_selection):
+    """glTF export options, or it adds what is selected in other scenes."""
+    has = "use_active_scene" in bpy.ops.export_scene.gltf.get_rna_type().properties
+    return {"use_active_scene": True} if use_selection and has else {}
+
+
+def starts_at_frame_0(objects, use_selection):
+    """True if a glTF file of the objects can hold animation, or several scenes, which can be at different frames."""
+    scope = _gltf_scope(objects, use_selection, bool(_one_scene(use_selection)))
+    if _several_scenes(scope):
+        return True
+    for obj in scope:
+        for block in (obj, getattr(obj.data, "shape_keys", None)):
+            animation = getattr(block, "animation_data", None)
+            if animation and (animation.action or any(len(t.strips) for t in animation.nla_tracks) or obj.type == 'ARMATURE'):
+                return True
+    return False
+
+
+def _several_scenes(scope):
+    return len({scene for places in scope.values() for scene, _layer in places}) > 1
+
+
+def _animated_nodes(path):
+    """Names of the nodes that a .glb or .gltf file animates."""
+    with open(path, "rb") as f:
+        head = f.read(20)
+        data = json.loads(f.read(struct.unpack("<I", head[12:16])[0]) if head[:4] == b"glTF" else head + f.read())
+    return {data["nodes"][c["target"]["node"]].get("name") for a in data.get("animations", ()) for c in a["channels"] if "node" in c["target"]}
+
+
+def _seen_now(objects):
+    """{object: (its place below its parent, its points)} for what may look different at frame 0."""
+    graph, found = bpy.context.evaluated_depsgraph_get(), {}
+    for obj in objects:
+        evaluated = obj.evaluated_get(graph)
+        if obj.parent_type == 'BONE' or not evaluated.is_evaluated:
+            continue
+        place = obj.parent.evaluated_get(graph).matrix_world.inverted_safe() @ evaluated.matrix_world if obj.parent else evaluated.matrix_world
+        points = np.empty(0, np.float32)
+        if obj.type == 'MESH' and live_modifiers(obj) and not has_shape_keys(obj) and not any(m.type == 'ARMATURE' for m in obj.modifiers):
+            points = np.empty(len(evaluated.data.vertices) * 3, np.float32)
+            evaluated.data.vertices.foreach_get("co", points)
+        found[obj] = np.array(place), points
+    return found
+
+
+def _looks_other(a, b):
+    return any(x.shape != y.shape or not np.allclose(x, y, rtol=1e-4, atol=1e-4) for x, y in zip(a, b))
+
+
 def export_gltf(objects, apply_modifiers=None, **kwargs):
-    """bpy.ops.export_scene.gltf with modifiers handled by modifier_plan(). Returns the reply fields."""
-    if kwargs.get("use_selection") and "use_active_scene" in bpy.ops.export_scene.gltf.get_rna_type().properties:
-        kwargs["use_active_scene"] = True       # or it adds what is selected in other scenes
+    """bpy.ops.export_scene.gltf with modifiers handled by modifier_plan(). Returns the reply fields.
+
+    A file with animation has everything at frame 0, as Blender's exporter does it. Without animation it has the current
+    frame ("current_frame" in the reply), as the other formats do.
+    """
+    scene = bpy.context.scene
+    kwargs.update(_one_scene(kwargs.get("use_selection")))
+    bpy.context.view_layer.update()
+    still = not starts_at_frame_0(objects, kwargs.get("use_selection", False))
+    now = None if still or not (scene.frame_current or scene.frame_subframe) else _seen_now(objects)
+    reply = _write_gltf(objects, apply_modifiers, still, kwargs)
+    if now is not None:
+        animated = _animated_nodes(kwargs["filepath"])
+        several = _several_scenes(_gltf_scope(objects, kwargs.get("use_selection", False), kwargs.get("use_active_scene", False)))
+        if not animated and not several:        # the actions hold nothing that glTF can store
+            still = True
+            reply = _write_gltf(objects, apply_modifiers, still, kwargs)
+        else:
+            with _at_frame_0():
+                first = _seen_now(now)
+            other = [o.name for o in now if o.name not in animated and o in first and _looks_other(now[o], first[o])]
+            if other:
+                reply["warnings"].append(
+                    f"{_names(other)}: in the file as at frame 0, not as at the current frame {scene.frame_current}, because a glTF file "
+                    f"with {'animation' if animated else 'several scenes'} starts there. For the look of now, export them alone or key it at frame 0.")
+    return {**reply, "current_frame": still}
+
+
+def _write_gltf(objects, apply_modifiers, still, kwargs):
+    if still:
+        kwargs = {**kwargs, "export_current_frame": True, "export_animations": False}
     if apply_modifiers is False:
         bpy.ops.export_scene.gltf(export_apply=False, **kwargs)
         return {"modifiers_applied": False, "warnings": []}
 
-    bpy.context.view_layer.update()
-    with _at_frame_0():
+    with contextlib.nullcontext() if still else _at_frame_0():
         scope = _gltf_scope(objects, kwargs.get("use_selection", False), kwargs.get("use_active_scene", False))
         export_apply, bake, warnings = modifier_plan(scope, apply_modifiers)
         modified = [o for o in scope if live_modifiers(o)]
@@ -1287,7 +1367,7 @@ def lost_actions(objects, fmt):
     on_keys = [ad for ad in on_keys if ad]
     animated = on_objects + on_keys
 
-    if fmt in ("OBJ", "STL", "PLY", "USD"):
+    if fmt in ("OBJ", "STL", "PLY"):
         names = {ad.action.name for ad in animated if ad.action}
         names |= {s.action.name for ad in animated for t in ad.nla_tracks for s in t.strips if s.action}
         return [(n, f"a {fmt} export writes no animation") for n in sorted(names)]
@@ -1296,7 +1376,7 @@ def lost_actions(objects, fmt):
             or any(_fits(o, a) for a in bpy.data.actions)
             for o in related.values() if o.animation_data):
         return []       # the FBX exporter writes every action that fits an object with animation data
-    if fmt not in ("FBX", "GLTF", "GLB"):
+    if fmt not in ("FBX", "GLTF", "GLB", "USD"):
         return []
 
     kept, known = set(), {}     # known: action name -> why it is left out
@@ -1305,7 +1385,9 @@ def lost_actions(objects, fmt):
             for action in [ad.action] + [s.action for t in ad.nla_tracks for s in t.strips]:
                 if action:
                     known[action.name] = "FBX export writes shape key animation only when the object itself is animated too"
-    for ad in animated if fmt != "FBX" else ():
+    if fmt == "USD":            # what plays in the scene, as one timeline
+        kept = {u.action.name for ad in animated for u in (ad, *(s for t in ad.nla_tracks for s in t.strips)) if u.action}
+    for ad in animated if fmt in ("GLTF", "GLB") else ():
         if ad.action and getattr(ad, "action_slot", True):
             kept.add(ad.action.name)
         for track in ad.nla_tracks:
@@ -1321,7 +1403,7 @@ def lost_actions(objects, fmt):
                 else:
                     known[strip.action.name] = (f"NLA track '{track.name}' holds several strips, "
                                                 "and glTF export only writes tracks with one strip")
-    rigs = [o for o in related.values() if o.type == 'ARMATURE'] if fmt != "FBX" else []
+    rigs = [o for o in related.values() if o.type == 'ARMATURE'] if fmt in ("GLTF", "GLB") else []
     if len(rigs) == 1 and rigs[0].animation_data:     # exporter option "Export all Armature Actions"
         kept |= {a.name for a in bpy.data.actions
                  if any(fc.data_path.startswith("pose.bones[") for fc in _get_fcurves(a))}

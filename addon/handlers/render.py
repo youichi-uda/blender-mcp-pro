@@ -136,6 +136,50 @@ def own_camera(scene):
         scene.camera = active
 
 
+def _glass(mat):
+    """True for a material through which other objects should be seen."""
+    for node in mat.node_tree.nodes if mat.node_tree else ():
+        weight = node.inputs.get("Transmission Weight") or node.inputs.get("Transmission") if node.type == 'BSDF_PRINCIPLED' else None
+        if node.type in ('BSDF_GLASS', 'BSDF_REFRACTION') or weight and (weight.is_linked or weight.default_value > 0):
+            return True
+    return False
+
+
+def show_behind(mat):
+    """Let EEVEE show what is behind a new glass material. Returns a sentence when the scene does not do that, or None."""
+    if hasattr(mat, "use_raytrace_refraction"):
+        mat.use_raytrace_refraction = True
+    return _behind_note(bpy.context.scene, [mat])
+
+
+def _behind_note(scene, materials):
+    if "EEVEE" not in scene.render.engine or not hasattr(scene.eevee, "use_raytracing"):
+        return None
+    names = [mat.name for mat in materials if _glass(mat) and not (scene.eevee.use_raytracing and getattr(mat, "use_raytrace_refraction", True))]
+    if not names:
+        return None
+    return (f"EEVEE does not show the objects behind glass ({', '.join(names[:5])}). It needs scene.eevee.use_raytracing and "
+            "use_raytrace_refraction of the material; or render with CYCLES.")
+
+
+def _compositor_changes(scene):
+    """True if the compositor does more than to hand the rendered picture on."""
+    if bpy.app.version >= (5, 0):
+        tree = getattr(scene, "compositing_node_group", None)
+    else:
+        tree = scene.node_tree if scene.use_nodes else None
+    if tree is None or not scene.render.use_compositing:
+        return False
+    for node in tree.nodes:
+        if node.type in ('COMPOSITE', 'GROUP_OUTPUT') and node.inputs and node.inputs[0].is_linked:
+            source = node.inputs[0].links[0].from_node
+            while source.type == 'REROUTE' and source.inputs[0].is_linked:
+                source = source.inputs[0].links[0].from_node
+            if source.type not in ('R_LAYERS', 'GROUP_INPUT'):
+                return True
+    return False
+
+
 def set_samples(scene, samples, warnings):
     """Set the render samples of the current engine. Returns what it has now."""
     engine = scene.render.engine
@@ -199,9 +243,20 @@ class Frame:
         return f"Also changed in the scene, and kept: {', '.join(changed)}." if changed else None
 
 
-def render_still(scene, path, format):
-    """Render one picture. Returns the path of the file Blender wrote."""
+def render_still(scene, path, format, warnings=None):
+    """Render one picture, with an alpha channel when the background is transparent. Returns the path of the file Blender wrote.
+
+    Call it inside output_settings_kept().
+    """
     set_file_format(scene, format)
+    settings = scene.render.image_settings
+    if scene.render.film_transparent and settings.color_mode == 'RGB':      # JPEG leaves it at RGB, also for the PNG after it
+        try:
+            settings.color_mode = 'RGBA'
+        except TypeError:
+            note = f"The background is transparent, but {format} has no alpha channel, so it is black in the file. Use PNG to keep it."
+            if warnings is not None and note not in warnings:
+                warnings.append(note)
     scene.render.filepath = path
     return _written(scene, path, lambda: bpy.ops.render.render(write_still=True))
 
@@ -252,6 +307,13 @@ def _picture_path(name, value):
         raise ValueError(f"{name} {path} is a folder. Add a file name.")
     if os.path.isfile(path) and ext and ext not in _FORMAT_OF:
         raise ValueError(f"{path} exists and '{ext}' is no picture format these tools write. Choose another name.")
+    if os.path.isfile(path):
+        same = {image for image in bpy.data.images if image.source == 'FILE' and image.filepath_raw
+                and os.path.normcase(os.path.abspath(bpy.path.abspath(image.filepath_raw, library=image.library))) == os.path.normcase(path)}
+        for image, users in bpy.data.user_map(subset=same).items() if same else ():
+            names = [u.name for u in users if not isinstance(u, (bpy.types.Screen, bpy.types.WindowManager))]
+            if names:
+                raise ValueError(f"{path} is the picture of the image '{image.name}', which {', '.join(sorted(names)[:5])} uses. Choose another name.")
     return path
 
 
@@ -376,7 +438,7 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
     with output_settings_kept(scene):
         frame.apply(scene)
         try:
-            written = render_still(scene, path, file_format)
+            written = render_still(scene, path, file_format, frame.warnings)
         except Exception:
             frame.take_back(scene)
             raise
@@ -388,9 +450,17 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
     if strips_render(scene):
         frame.warnings.append("The picture shows the Video Sequencer, because it has strips. Turn off Post Processing > Sequencer in the "
                               "output properties (scene.render.use_sequencer) to render the camera.")
-    elif used != camera:
+    elif _compositor_changes(scene):
+        frame.warnings.append("The compositor of the scene changed the picture. Set scene.render.use_compositing to False to render without it.")
+    if not strips_render(scene) and used != camera:
         frame.warnings.append(f"The picture is from camera '{used.name}', not from the active camera '{camera.name if camera else None}': "
                               "a timeline marker switches to it at this frame.")
+    if scene.render.film_transparent and "EEVEE" in scene.render.engine:
+        catchers = [obj.name for obj in scene.objects if obj.is_shadow_catcher and not obj.hide_render]
+        if catchers:
+            frame.warnings.append(f"EEVEE shows {', '.join(catchers[:5])} as an ordinary object: only Cycles knows a shadow catcher.")
+    frame.warnings.append(_behind_note(scene, dict.fromkeys(slot.material for obj in scene.objects if not obj.hide_render
+                                                            for slot in obj.material_slots if slot.material)))
     if ext and ext not in _FORMAT_OF:
         frame.warnings.append(f"'{ext}' is no picture format these tools write, so the file is a PNG.")
     reply = {
@@ -402,6 +472,10 @@ def render_image(output_path, resolution_x=1920, resolution_y=1080,
     }
     if frame.note(scene):
         reply["note"] = frame.note(scene)
+        _engine, old_x, old_y, _percent = frame._old
+        if abs(old_x / old_y - scene.render.resolution_x / scene.render.resolution_y) > 0.01:
+            reply["note"] += (" The picture has another shape than before, so objects that were framed can be cut off: "
+                              "call frame_selected_objects again and render again.")
     return checks.with_warnings(reply, frame.warnings)
 
 

@@ -279,10 +279,16 @@ def set_frame_range(start, end, fps=None):
     scene.frame_end = end
     warnings = [checks.differs("start", start, scene.frame_start), checks.differs("end", end, scene.frame_end)]
     if fps is not None:
+        old = scene.render.fps
         checks.assign(scene.render, "fps", fps, warnings=warnings)
+        if scene.render.fps != old and any(not fc.is_empty for action in bpy.data.actions for fc in _get_fcurves(action)):
+            warnings.append(f"Existing keyframes stay on their frames, so the animation now plays {scene.render.fps / old:.3g} times as fast.")
         if not checks.same(scene.render.fps_base, 1.0):
             warnings.append(f"The scene has an FPS base of {scene.render.fps_base:g}, so it plays at "
                             f"{scene.render.fps / scene.render.fps_base:.3f} frames per second.")
+    if scene.use_preview_range and (scene.frame_preview_start, scene.frame_preview_end) != (scene.frame_start, scene.frame_end):
+        warnings.append(f"The preview range {scene.frame_preview_start} to {scene.frame_preview_end} is on, so playback still uses that. "
+                        "Renders use the new range. Set scene.use_preview_range = False to play it.")
     return checks.with_warnings({
         "status": "ok",
         "frame_start": scene.frame_start,
@@ -458,7 +464,10 @@ def insert_keyframe(object_name, frame, data_path, value=None, index=-1):
             struct[name[2:-2]] = v
             owner.update_tag()      # else the animation does not reach a property that was made a moment ago
             return v
-        return checks.assign(struct, name, v, data_path, warnings)
+        setattr(struct, name, v)        # not checks.assign: it warns that the property has keyframes
+        actual = checks.plain(getattr(struct, name))
+        warnings.append(checks.differs(data_path, v, actual))
+        return actual
 
     try:
         if value is not None:

@@ -71,6 +71,7 @@ def set_camera_lens(camera_name, lens_type=None, focal_length=None, value=None,
         focus_obj = bpy.data.objects.get(dof_focus_object)
         if focus_obj is None:
             return {"status": "error", "message": f"DOF focus object '{dof_focus_object}' not found."}
+    checks.editable(cam)
 
     warnings = []
     if lens_type is not None:
@@ -166,6 +167,7 @@ def frame_selected_objects(camera_name, object_names):
 
     if obj in targets:
         return {"status": "error", "message": f"Camera '{camera_name}' cannot frame itself."}
+    checks.editable(obj)
 
     # Combined bounding box in world space
     bpy.context.view_layer.update()
@@ -206,7 +208,16 @@ def frame_selected_objects(camera_name, object_names):
     center = (bbox_min + bbox_max) / 2.0
     if (center - planned).length > 1e-4 * max(1.0, distance):
         warnings.append(f"Some of the objects move along with '{camera_name}' (they are parented to it), so it cannot frame them.")
-    if cam.type != 'PANO' and not _in_picture(cam, [matrix.normalized().inverted() @ c for c in all_coords]):
+    seen = [matrix.normalized().inverted() @ c for c in all_coords]
+    note = None
+    if cam.dof.use_dof:
+        target = cam.dof.focus_object
+        focus = -(matrix.normalized().inverted() @ target.matrix_world.translation).z if target else cam.dof.focus_distance
+        near, far = min(-p.z for p in seen), max(-p.z for p in seen)
+        if not near * 0.95 <= focus <= far * 1.05:
+            note = (f"The camera has depth of field and focuses at {focus:.4g}, but the objects are {near:.4g} to {far:.4g} away. "
+                    "Set dof_focus_distance or dof_focus_object with set_camera_lens.")
+    if cam.type != 'PANO' and not _in_picture(cam, seen):
         names = ", ".join(c.name for c in obj.constraints if not c.mute)
         warnings.append(f"Not all of the objects are in the picture of '{camera_name}'"
                         + (f": its constraints ({names}) move or turn it." if names else "."))
@@ -220,6 +231,7 @@ def frame_selected_objects(camera_name, object_names):
         "position": list(matrix.translation),
         "framed_objects": object_names,
         "bounding_box_center": list(center),
+        **({"note": note} if note else {}),
     }, warnings)
 
 
@@ -295,7 +307,13 @@ def add_camera_track_to(camera_name, target_object):
 
     if target == obj:
         return {"status": "error", "message": f"Camera '{camera_name}' cannot track itself."}
+    checks.editable(obj)
 
+    def all_seen():
+        bpy.context.view_layer.update()
+        return obj.data.type != 'PANO' and _in_picture(obj.data, [obj.matrix_world.normalized().inverted() @ c for c in _bounds([target])[0]])
+
+    seen = all_seen()
     constraint = obj.constraints.new(type='TRACK_TO')
     constraint.target = target
     constraint.track_axis = 'TRACK_NEGATIVE_Z'
@@ -312,6 +330,10 @@ def add_camera_track_to(camera_name, target_object):
     if to_target.length < 1e-6 or looks.angle(to_target) > 0.01:
         warnings.append(f"'{camera_name}' does not point at '{target_object}' now: they are at the same place, depend on each "
                         "other, or the camera is not in this view layer.")
+
+    elif seen and not all_seen():
+        warnings.append(f"All of '{target_object}' was in the picture, and now it is no longer: the camera aims at its origin, not at its middle. "
+                        "Track an empty in the middle of the object instead.")
 
     return checks.with_warnings({
         "status": "success",

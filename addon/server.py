@@ -3,6 +3,7 @@ import socket
 import json
 import threading
 import queue
+import select
 import struct
 import sys
 import time
@@ -207,6 +208,25 @@ def _ensure_timer_alive():
         _modal_alive_time = time.time()
 
 
+def _gone(conn):
+    """True when the other side has closed the connection."""
+    try:
+        return bool(select.select([conn], [], [], 0)[0]) and conn.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
+
+
+def _wait(event, conn, request_id):
+    """Wait for the result. A command that did not start is taken back when nobody waits for it any more."""
+    end = time.monotonic() + _RESULT_TIMEOUT
+    while not event.wait(timeout=min(0.5, max(0.0, end - time.monotonic()))) and time.monotonic() < end:
+        if _gone(conn):
+            with _results_lock:
+                if not _pending_results.get(request_id, {"started": True})["started"]:
+                    del _pending_results[request_id]
+                    raise ConnectionError("The client closed the connection before the command started.")
+
+
 def _handle_connection(conn):
     """Handle a single client connection in its own thread."""
     request_id = None
@@ -229,7 +249,7 @@ def _handle_connection(conn):
         _command_queue.put(cmd)
         _log(f"Enqueued {cmd.get('command')} (id={request_id[:8]}), queue size={_command_queue.qsize()}")
 
-        event.wait(timeout=_RESULT_TIMEOUT)
+        _wait(event, conn, request_id)
         with _results_lock:     # from here on a command that did not start will be skipped
             pending = _pending_results.pop(request_id, None) or {"result": _STOPPED}
         result = pending["result"]

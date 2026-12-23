@@ -92,7 +92,7 @@ def editable(*blocks):
     Give what really changes: the object, or its data, material or action. A library override is not linked itself.
     """
     for block in blocks:
-        if block is not None and block.library:
+        if getattr(block, "library", None):
             raise ValueError(f"{block.bl_rna.name} '{block.name}' is linked from {block.library.filepath}, so a change would be lost "
                              "when this file is opened again. Make it local or a library override first.")
 

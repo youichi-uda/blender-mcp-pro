@@ -159,10 +159,20 @@ def set_principled_bsdf(
 
     if normal_strength is not None and mat.node_tree is None:
         return {"error": f"normal_strength needs a Normal Map or Bump node; '{material_name}' does not use nodes"}
+    checks.editable(mat)
+    if base_color is not None and len(base_color) == 4 and base_color[3] != 1 and alpha is None:
+        warnings.append("The fourth value of base_color is not used. Set alpha to make the material transparent.")
+    first_nodes = mat.node_tree is None     # only before Blender 5.0
     had_nodes = mat.use_nodes
     if not had_nodes:
         mat.use_nodes = True
     node_tree = mat.node_tree
+    if first_nodes:
+        shader = next((n for n in node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if shader:
+            shader.inputs["Base Color"].default_value = (*mat.diffuse_color[:3], 1)
+            shader.inputs["Metallic"].default_value, shader.inputs["Roughness"].default_value = mat.metallic, mat.roughness
+            warnings.append(f"'{material_name}' had no nodes; they were added with the color, metallic and roughness that it had.")
 
     # Fix for Issue #190 - Find existing Principled BSDF node instead of
     # always creating a new one, which caused duplicate nodes.
@@ -221,6 +231,7 @@ def set_principled_bsdf(
     strength = principled_node.inputs.get("Emission Strength")
     if emission_color is not None and strength is not None and not strength.is_linked and strength.default_value == 0:
         warnings.append("The emission strength is 0, so the emission color is not visible. Set emission_strength too.")
+    warnings.append(checks.used_note(mat))
 
     return checks.with_warnings({"material_name": material_name, "set_values": set_values}, warnings)
 
@@ -275,8 +286,11 @@ def delete_material(name):
         return {"error": f"Material '{name}' not found"}
 
     users = [o.name for o in bpy.data.objects if any(s.material == mat for s in o.material_slots)]
+    others = [user.name for user in bpy.data.user_map(subset={mat}).get(mat, ()) if isinstance(user, bpy.types.NodeTree)]
     bpy.data.materials.remove(mat)
     warnings = []
+    if others:
+        warnings.append(f"The material was in use; its place is empty now in the node groups: {', '.join(others)}.")
     if users:
         warnings.append(f"The material was in use; its slots are empty now on: {', '.join(users)}.")
     return checks.with_warnings({"message": f"Material '{name}' deleted"}, warnings)

@@ -271,6 +271,52 @@ def _is_black(image):
     return not pixels.reshape(-1, image.channels)[:, :3].any()
 
 
+def _uv_notes(obj):
+    """What a bake into the active UV map of obj loses: faces outside of the picture, and all but one of the faces at one place."""
+    import numpy
+    name = obj.data.uv_layers.active.name
+    mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data      # a Mirror or Array lays its copies on one place
+    if not isinstance(mesh, bpy.types.Mesh) or not mesh.polygons or name not in mesh.uv_layers:
+        mesh = obj.data
+    uv = numpy.empty(len(mesh.loops) * 2, dtype=numpy.float32)
+    mesh.uv_layers[name].data.foreach_get("uv", uv)
+    uv = numpy.nan_to_num(uv.reshape(-1, 2), posinf=9.0, neginf=-9.0)
+    notes, count = [], len(mesh.polygons)
+    corners = numpy.empty(count, dtype=numpy.int32)
+    mesh.polygons.foreach_get("loop_total", corners)
+    face = numpy.repeat(numpy.arange(count), corners)
+    outside = len(numpy.unique(face[((uv < -1e-3) | (uv > 1.001)).any(axis=1)]))
+    if outside:
+        notes.append(f"{outside} of {count} faces are outside of 0 to 1 in the UV map '{name}', at least in part, and are not baked there.")
+
+    # Which faces cover the points of a grid. The points are off the edges that faces like to share.
+    grid = 256
+    mesh.calc_loop_triangles()
+    triangles, owner = (numpy.empty(len(mesh.loop_triangles) * n, dtype=numpy.int32) for n in (3, 1))
+    mesh.loop_triangles.foreach_get("loops", triangles)
+    mesh.loop_triangles.foreach_get("polygon_index", owner)
+    points = uv[triangles].reshape(-1, 3, 2) * grid - 0.4637
+    low = numpy.clip(numpy.ceil(points.min(axis=1)), 0, grid).astype(numpy.int64)
+    size = numpy.clip(numpy.floor(points.max(axis=1)), -1, grid - 1).astype(numpy.int64) - low + 1
+    cells = numpy.where((size > 0).all(axis=1), size[:, 0] * size[:, 1], 0)
+    some = numpy.flatnonzero(cells)
+    some = some[::int(cells.sum() // 5_000_000) + 1]        # many large faces: a sample shows it too
+    cells = cells[some]
+    index = numpy.repeat(some, cells)
+    step = numpy.arange(len(index)) - numpy.repeat(numpy.cumsum(cells) - cells, cells)
+    at = low[index] + numpy.stack((step % size[index, 0], step // size[index, 0]), axis=1)
+    a, b, c = (points[index, i] - at for i in range(3))
+    parts = numpy.stack([p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0] for p, q in ((a, b), (b, c), (c, a))])
+    inside = (parts > 1e-3).all(axis=0) | (parts < -1e-3).all(axis=0)
+    pairs = numpy.unique((at[inside, 0] * grid + at[inside, 1]) * count + owner[index[inside]])
+    covered = numpy.bincount(pairs // count)
+    used, twice = (covered > 0).sum(), (covered > 1).sum()
+    if twice > 2 and twice > used * 0.005:
+        notes.append(f"Faces overlap in the UV map '{name}' (about {max(1, round(100 * twice / used))}% of the area in use). There the picture has only "
+                     "the face that was baked last. If every face needs its own place, call unwrap_uv with SMART_PROJECT first.")
+    return notes
+
+
 def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samples=16, margin=16):
     """Bake a texture map for the specified object using Cycles.
 
@@ -308,6 +354,11 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
     if output_path is None:
         output_dir = bpy.path.abspath("//") or os.path.expanduser("~")
         output_path = os.path.join(output_dir, "".join("_" if c in '\\/:*?"<>|' else c for c in image_name) + ".png")
+        replaces = os.path.isfile(output_path)
+    else:
+        replaces = False        # the caller chose the file
+    if bpy.app.version < (5, 0):
+        image_name = image_name.encode()[:63].decode(errors="ignore")      # Blender cuts longer names
     checks.text("output_path", output_path)
     if output_path.startswith("//") or not os.path.isabs(output_path):
         output_path = os.path.abspath(bpy.path.abspath(output_path))
@@ -402,6 +453,7 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
                 settings.append((owner, name, getattr(owner, name)))
                 setattr(owner, name, value)
         with _alone(obj):
+            warnings += _uv_notes(obj)
             done = bpy.ops.object.bake(type=bake_type)
         if 'FINISHED' not in done:
             raise RuntimeError("Blender cancelled the bake")
@@ -461,6 +513,8 @@ def bake_texture(object_name, bake_type, resolution=1024, output_path=None, samp
         bpy.data.images.remove(old_image)
         bake_image.name = old_name
 
+    if replaces and old_image is None and not same_file:
+        warnings.append(f"{output_path} existed and was replaced; it can be the bake of another .blend file. Give output_path to keep both.")
     with_light = [n for n in ("direct", "indirect") if getattr(bake, f"use_pass_{n}", False)]
     if bake_type in ("DIFFUSE", "GLOSSY", "TRANSMISSION") and with_light:
         warnings.append(f"{bake_type} holds the light of the scene too ({' and '.join(with_light)}), not only the colour.")
@@ -497,6 +551,7 @@ def create_uv_map(object_name, name="UVMap"):
         return {"status": "error", "message": f"Object '{object_name}' is not a mesh"}
 
     checks.text("name", name)
+    checks.editable(obj.data)
     count = len(obj.data.uv_layers)
     obj.data.uv_layers.new(name=name)
     if len(obj.data.uv_layers) == count:
@@ -537,6 +592,7 @@ def set_active_uv_map(object_name, uv_map_name):
             "message": f"UV map '{uv_map_name}' not found on '{object_name}'. Available: {available}"
         }
 
+    checks.editable(obj.data)
     uv_layer.active = True
     warnings = [checks.shared_note(obj)]
     if not uv_layer.active_render:
@@ -619,6 +675,7 @@ def project_from_view(object_name, camera_name=None):
 
     if not obj.data.polygons:
         return {"status": "error", "message": f"Object '{object_name}' has no faces"}
+    checks.editable(obj.data)
 
     warnings = [checks.shared_note(obj)]
     with _alone(obj):
@@ -626,7 +683,11 @@ def project_from_view(object_name, camera_name=None):
         bpy.context.view_layer.update()
         mesh = obj.data
         # 0..1 is the picture of the camera at the render resolution; z is the distance in front of it.
-        points = [world_to_camera_view(scene, cam_obj, obj.matrix_world @ v.co) for v in mesh.vertices]
+        # Where shape keys, an armature or other deforming modifiers put the vertices; not when they add some.
+        shown = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        if len(shown.vertices) != len(mesh.vertices) or len(shown.loops) != len(mesh.loops):
+            shown = mesh
+        points = [world_to_camera_view(scene, cam_obj, obj.matrix_world @ v.co) for v in shown.vertices]
         if all(p.z <= 0 for p in points) and cam_obj.data.type != 'ORTHO':
             return {"status": "error", "message": f"Object '{object_name}' is behind camera '{cam_obj.name}'"}
         if not mesh.uv_layers:
